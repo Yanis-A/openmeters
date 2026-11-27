@@ -11,6 +11,7 @@ use crate::persistence::settings::BarAlignment;
 use crate::persistence::settings::{
     BarHeight, MainWindowSettings, PopoutWindowSettings, UiSettings, clamp_bar_height,
 };
+use crate::ui::config::ConfigTab;
 use crate::ui::widgets::scroll_glow::ScrollGlow;
 use crate::visuals::registry::VisualContent;
 use iced::{Size, Task, exit, window};
@@ -28,7 +29,8 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 
 pub(super) const APP_ID: &str = "openmeters-ui";
 pub(super) const WINDOW_MIN_SIZE: Size = Size::new(200.0, 150.0);
-const TOOL_WINDOW_SIZE: Size = Size::new(480.0, 600.0);
+// The settings window: a sidebar and a page.
+const TOOL_WINDOW_SIZE: Size = Size::new(780.0, 640.0);
 // How close to an edge an Alt drag resizes instead of moving, in logical pixels.
 #[cfg(windows)]
 pub(super) const RESIZE_MARGIN: f32 = 8.0;
@@ -263,8 +265,8 @@ pub(super) struct BarResizeState {
 
 pub(super) enum AppWindow<'a> {
     Main,
+    /// The settings window, whose visual pages show the panel in `settings_window`.
     Config,
-    Settings(&'a ActiveSettings),
     Popout(&'a VisualContent),
     Unknown,
 }
@@ -275,9 +277,6 @@ impl UiApp {
             AppWindow::Main
         } else if self.config_window == Some(id) {
             AppWindow::Config
-        } else if let Some((_, panel)) = self.settings_window.as_ref().filter(|(wid, _)| *wid == id)
-        {
-            AppWindow::Settings(panel)
         } else {
             self.popout_windows
                 .get(&id)
@@ -285,23 +284,37 @@ impl UiApp {
         }
     }
 
-    pub(super) fn open_settings_window(&mut self, kind: VisualKind) -> Task<Message> {
-        let previous = self.take_settings_if(|_| true);
-        let panel = ActiveSettings::open(kind, &self.settings_handle);
-        if let Some((id, previous_kind)) = previous
-            && previous_kind == kind
-        {
-            self.settings_window = Some((id, panel));
-            return Task::none();
-        }
+    /// Opens the settings window, if needed, on `tab`.
+    pub(super) fn show_tab(&mut self, tab: ConfigTab) -> Task<Message> {
+        let open = match self.config_window {
+            Some(_) => Task::none(),
+            None => self.toggle_config_window(),
+        };
+        let Some(config) = self.config_window else {
+            return open;
+        };
+        self.config_page.set_tab(tab);
+        self.sync_visual_page(config);
+        Task::batch([open, window::gain_focus(config)])
+    }
 
-        let (id, open) = open_tool_base_window(self.use_layershell);
-        self.settings_scroll = ScrollGlow::default();
-        self.settings_window = Some((id, panel));
-        match previous {
-            Some((old, _)) => Task::batch([window::close(old), open]),
-            None => open,
+    /// Keeps the panel of the visual page shown, and only that one.
+    pub(super) fn sync_visual_page(&mut self, config: window::Id) {
+        let ConfigTab::Visual(kind) = self.config_page.tab() else {
+            self.take_settings_if(|_| true);
+            return;
+        };
+        if self
+            .settings_window
+            .as_ref()
+            .is_some_and(|(_, panel)| panel.kind() == kind)
+        {
+            return;
         }
+        self.take_settings_if(|_| true);
+        self.settings_scroll = ScrollGlow::default();
+        let panel = ActiveSettings::open(kind, &self.settings_handle);
+        self.settings_window = Some((config, panel));
     }
 
     fn open_popout_base_window(&self, kind: VisualKind) -> (window::Id, Task<Message>) {
@@ -388,8 +401,7 @@ impl UiApp {
 
     pub(super) fn title(&self, window_id: window::Id) -> String {
         match self.window(window_id) {
-            AppWindow::Config => "Configuration - OpenMeters".into(),
-            AppWindow::Settings(panel) => format!("{} settings - OpenMeters", panel.kind().label()),
+            AppWindow::Config => "Settings - OpenMeters".into(),
             AppWindow::Popout(popout) => format!("{} - OpenMeters", popout.kind().label()),
             AppWindow::Main | AppWindow::Unknown => "OpenMeters".into(),
         }
@@ -398,7 +410,7 @@ impl UiApp {
     pub(super) fn theme(&self, window_id: window::Id) -> iced::Theme {
         let [fallback, visual, tool] = &self.config_page.window_themes;
         match self.window(window_id) {
-            AppWindow::Config | AppWindow::Settings(_) => tool,
+            AppWindow::Config => tool,
             AppWindow::Main | AppWindow::Popout(_) => visual,
             AppWindow::Unknown => fallback,
         }
@@ -448,7 +460,7 @@ impl UiApp {
         use super::context_menu::MenuChoice::*;
         let settings = &self.settings_handle;
         match choice {
-            VisualSettings => return self.open_settings_window(kind),
+            VisualSettings => return self.show_tab(ConfigTab::Visual(kind)),
             Configuration => {
                 return match self.config_window {
                     Some(id) => window::gain_focus(id),

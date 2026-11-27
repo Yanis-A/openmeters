@@ -2,14 +2,15 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{TOAST_DISPLAY_DURATION, UiApp, windowing::AppWindow};
-use crate::ui::config::ConfigMessage;
+use crate::ui::config::{ConfigMessage, ConfigTab};
 use crate::ui::outputs::BarOutputEvent;
 use crate::ui::settings::SettingsMessage;
+use crate::ui::theme;
 use crate::ui::visuals::{VisualsMessage, visual_area};
 use crate::ui::widgets::{fill, page, scroll_glow::ScrollEvent};
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key};
-use iced::widget::text;
+use iced::widget::{column, row, text};
 use iced::{Element, Size, Task, mouse, touch, window};
 #[cfg(target_os = "linux")]
 use iced_exwlshell::actions::IcedXdgWindowSettings;
@@ -187,12 +188,13 @@ pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
 fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
     match msg {
         Message::Config(ConfigMessage::Quit) => return app.quit(),
+        Message::Config(ConfigMessage::TabSelected(tab)) => return app.show_tab(tab),
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(kind)) => {
             #[cfg(windows)]
             return app.show_context_menu(kind);
             #[cfg(not(windows))]
-            return app.open_settings_window(kind);
+            return app.show_tab(crate::ui::config::ConfigTab::Visual(kind));
         }
         #[cfg(windows)]
         Message::MenuPicked(kind, Some(choice)) => return app.on_menu_choice(kind, choice),
@@ -297,18 +299,36 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
         AppWindow::Config => {
             let manager = app.visual_manager.borrow();
             let bar_outputs = app.bar_supported().then_some(&app.bar_outputs);
-            let content = app.config_page.view(&manager, bar_outputs);
-            page(content.map(Message::Config)).into()
-        }
-        AppWindow::Settings(panel) => {
-            let content = panel
-                .view()
-                .map(move |message| Message::Settings(window_id, message));
-            page(
-                app.settings_scroll
-                    .vertical(content, Message::SettingsScrolled),
-            )
-            .into()
+            let sidebar = app
+                .config_page
+                .sidebar(&manager, bar_outputs.is_some())
+                .map(Message::Config);
+            let visual_page = match (app.config_page.tab(), &app.settings_window) {
+                (ConfigTab::Visual(kind), Some((_, panel))) if panel.kind() == kind => {
+                    Some((kind, panel))
+                }
+                _ => None,
+            };
+            let content = match visual_page {
+                Some((kind, panel)) => {
+                    let enabled = manager.slots().any(|s| s.kind() == kind && s.enabled);
+                    let header = app
+                        .config_page
+                        .visual_header(kind, enabled)
+                        .map(Message::Config);
+                    let body = panel
+                        .view()
+                        .map(move |message| Message::Settings(window_id, message));
+                    let content = column![header, body].spacing(theme::SECTION_GAP);
+                    app.settings_scroll
+                        .vertical(content, Message::SettingsScrolled)
+                }
+                None => app
+                    .config_page
+                    .page(&manager, bar_outputs)
+                    .map(Message::Config),
+            };
+            page(row![sidebar, content].spacing(theme::SECTION_GAP)).into()
         }
         AppWindow::Popout(popout) => {
             let visual = Element::from(fill(visual_area(popout))).map(Message::Visuals);

@@ -5,7 +5,7 @@ use super::{Message, UiApp};
 use crate::domain::visuals::VisualKind;
 use crate::persistence::settings::Snapshot;
 use crate::ui::settings::ActiveSettings;
-use iced::{Task, window};
+use iced::Task;
 
 impl UiApp {
     pub(super) fn apply_settings_changes(&mut self) -> Option<Task<Message>> {
@@ -49,11 +49,8 @@ impl UiApp {
     }
 
     fn sync_settings_panel(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {
+        // A visual switched off keeps its page, where it can be switched back on.
         let visuals = &new.settings.visuals;
-        let closed = self.take_settings_if(|(_, panel)| !visuals.is_enabled(panel.kind()));
-        if let Some((id, _)) = closed {
-            return window::close(id);
-        }
         let Some((_, panel)) = &mut self.settings_window else {
             return Task::none();
         };

@@ -5,8 +5,8 @@ use crate::domain::routing::{CaptureMode, StreamIdentity};
 use crate::domain::visuals::VisualKind;
 use crate::infra::capture::{CaptureControl, CaptureView};
 use crate::persistence::settings::{
-    BUILTIN_THEME, BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName, ThemeRecipe,
-    ThemeStyle, VisualFrameRate, clamp_bar_height,
+    BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName, ThemeRecipe, ThemeStyle,
+    VisualFrameRate, clamp_bar_height,
 };
 use crate::ui::outputs::{BarMonitorOption, BarOutputs};
 use crate::ui::theme;
@@ -23,6 +23,17 @@ use iced::{Color, Element, Length};
 use std::sync::Arc;
 
 const GRID_COLUMNS: usize = 2;
+const SIDEBAR_WIDTH: f32 = 170.0;
+
+/// The pages of the settings window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigTab {
+    General,
+    Audio,
+    Bar,
+    Appearance,
+    Visual(VisualKind),
+}
 const MAX_DEVICE_NAME_LEN: usize = 48;
 #[cfg(target_os = "linux")]
 const REGISTRY_UNAVAILABLE_MESSAGE: &str = "PipeWire unavailable; reconnecting...";
@@ -85,6 +96,8 @@ pub enum ConfigMessage {
     BarAlignmentChanged(BarAlignment),
     BarHeightChanged(u32),
     BarMonitorChanged(Option<String>),
+    // Handled by the app, which owns the visual pages' panels.
+    TabSelected(ConfigTab),
     ThemeChanged(Option<ThemeName>),
     SaveTheme(ThemeName),
     ThemeNameInput(String),
@@ -97,6 +110,7 @@ pub struct ConfigPage {
     capture_view: Option<Arc<CaptureView>>,
     settings: SettingsHandle,
     disclosure: Disclosure,
+    tab: ConfigTab,
     bg_palette: PaletteEditor,
     recipe_palette: PaletteEditor,
     #[cfg(windows)]
@@ -117,6 +131,7 @@ impl ConfigPage {
             capture_view: None,
             settings,
             disclosure: Disclosure::default(),
+            tab: ConfigTab::General,
             bg_palette: PaletteEditor::new(theme::background::PALETTE),
             recipe_palette: PaletteEditor::new(crate::visuals::palettes::recipe::PALETTE),
             #[cfg(windows)]
@@ -262,24 +277,93 @@ impl ConfigPage {
                 self.save_theme_name.clear();
             }
             ConfigMessage::ThemeNameInput(val) => self.save_theme_name = val,
+            ConfigMessage::TabSelected(tab) => self.set_tab(tab),
             ConfigMessage::Scrolled(event) => self.scroll.update(event),
         }
     }
 
-    pub(in crate::ui) fn view(
+    pub(in crate::ui) fn tab(&self) -> ConfigTab {
+        self.tab
+    }
+
+    /// Shows another page, from its top.
+    pub(in crate::ui) fn set_tab(&mut self, tab: ConfigTab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll = ScrollGlow::default();
+        }
+    }
+
+    /// The list of pages down the window's left side.
+    pub(in crate::ui) fn sidebar(
+        &self,
+        manager: &VisualManager,
+        has_bar: bool,
+    ) -> Element<'_, ConfigMessage> {
+        let entry = |label: String, tab: ConfigTab| -> Element<'_, ConfigMessage> {
+            selectable_button(label, self.tab == tab, ConfigMessage::TabSelected(tab)).into()
+        };
+        let mut items: Vec<Element<'_, ConfigMessage>> = vec![
+            entry("General".into(), ConfigTab::General),
+            entry("Audio".into(), ConfigTab::Audio),
+        ];
+        if has_bar {
+            items.push(entry("Bar".into(), ConfigTab::Bar));
+        }
+        items.push(entry("Appearance".into(), ConfigTab::Appearance));
+        items.push(container(note("Visuals")).padding([10, 4]).into());
+        for slot in manager.slots() {
+            let kind = slot.kind();
+            let label = if slot.enabled {
+                kind.label().to_owned()
+            } else {
+                format!("{} (off)", kind.label())
+            };
+            items.push(entry(label, ConfigTab::Visual(kind)));
+        }
+        container(column(items).spacing(4))
+            .width(Length::Fixed(SIDEBAR_WIDTH))
+            .into()
+    }
+
+    /// The selected page, unless it is a visual's, which the app draws.
+    pub(in crate::ui) fn page(
         &self,
         manager: &VisualManager,
         bar_outputs: Option<&BarOutputs>,
     ) -> Element<'_, ConfigMessage> {
-        let content = column![
-            self.render_capture_card(),
-            self.render_visuals_card(manager),
-            self.render_global_card(),
-            bar_outputs.map(|outputs| self.render_bar_card(outputs)),
-            self.render_appearance_card(),
-        ]
-        .spacing(theme::SECTION_GAP);
+        let content: Element<'_, ConfigMessage> = match self.tab {
+            ConfigTab::General => {
+                column![self.render_global_card(), self.render_visuals_card(manager)]
+                    .spacing(theme::SECTION_GAP)
+                    .into()
+            }
+            ConfigTab::Audio => self.render_capture_card().into(),
+            ConfigTab::Bar => match bar_outputs {
+                Some(outputs) => self.render_bar_card(outputs).into(),
+                None => card("Bar Mode", note("Bar mode is not available here.")).into(),
+            },
+            ConfigTab::Appearance => self.render_appearance_card().into(),
+            ConfigTab::Visual(_) => column![].into(),
+        };
         self.scroll.vertical(content, ConfigMessage::Scrolled)
+    }
+
+    /// The top of a visual's page: its name and whether it shows.
+    pub(in crate::ui) fn visual_header(
+        &self,
+        kind: VisualKind,
+        enabled: bool,
+    ) -> Element<'_, ConfigMessage> {
+        let switch = toggle("Enabled", enabled, move |enabled| {
+            ConfigMessage::VisualToggled { kind, enabled }
+        });
+        card(
+            kind.label(),
+            column![switch, note("Right click on this visual opens this page."),]
+                .spacing(theme::CONTROL_GAP),
+        )
+        .into()
     }
 
     fn render_capture_card(&self) -> container::Container<'_, ConfigMessage> {
@@ -367,10 +451,6 @@ impl ConfigPage {
 
     fn render_appearance_card(&self) -> container::Container<'_, ConfigMessage> {
         let active = self.settings.borrow().active_theme().cloned();
-        let summary = || {
-            let name = active.as_ref().map_or(BUILTIN_THEME, ThemeName::as_str);
-            [chip(name.to_owned()), self.bg_palette.preview()]
-        };
         let body = || {
             let selected = ThemeChoice(active.clone());
             let picker = pick_list(self.theme_choices.as_slice(), Some(selected), |choice| {
@@ -415,8 +495,7 @@ impl ConfigPage {
                 colors;
             )
         };
-        self.disclosure
-            .card("Appearance", summary, ConfigMessage::ToggleSection, body)
+        card("Appearance", body())
     }
 
     fn render_global_card(&self) -> container::Container<'_, ConfigMessage> {
@@ -611,22 +690,14 @@ impl ConfigPage {
         &self,
         manager: &VisualManager,
     ) -> container::Container<'_, ConfigMessage> {
-        let summary = || {
-            let enabled = manager.slots().filter(|slot| slot.enabled).count();
-            let total = manager.slots().count();
-            [chip(format!("{enabled} of {total} enabled"))]
-        };
-        let body = || {
-            toggle_grid(manager.slots().map(|slot| {
-                let message = ConfigMessage::VisualToggled {
-                    kind: slot.kind(),
-                    enabled: !slot.enabled,
-                };
-                (slot.kind().label().to_owned(), slot.enabled, message)
-            }))
-        };
-        self.disclosure
-            .card("Visuals", summary, ConfigMessage::ToggleSection, body)
+        let grid = toggle_grid(manager.slots().map(|slot| {
+            let message = ConfigMessage::VisualToggled {
+                kind: slot.kind(),
+                enabled: !slot.enabled,
+            };
+            (slot.kind().label().to_owned(), slot.enabled, message)
+        }));
+        card("Visuals", grid)
     }
 
     fn device_choices(&self, view: &CaptureView) -> Vec<DeviceOption> {

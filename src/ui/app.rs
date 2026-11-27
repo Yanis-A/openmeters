@@ -281,6 +281,8 @@ impl UiApp {
         self.config_page.refresh_registry();
         let (id, task) = open_tool_base_window(self.use_layershell);
         self.config_window = Some(id);
+        // Reopened on a visual's page: that page needs its panel again.
+        self.sync_visual_page(id);
         self.toast_until = Some(Instant::now() + TOAST_DISPLAY_DURATION);
         task
     }
