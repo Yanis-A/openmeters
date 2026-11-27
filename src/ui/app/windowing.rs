@@ -215,6 +215,8 @@ fn open_appbar_window(settings: &UiSettings) -> (MainWindow, Task<Message>) {
     let bar = &settings.bar;
     let (id, open) = window::open(window::Settings {
         size: Size::new(800.0, bar.height.get() as f32),
+        // Off screen until the shell gives it its strip, so it never flashes over a game.
+        position: window::Position::Specific(iced::Point::new(-20000.0, -20000.0)),
         decorations: false,
         resizable: false,
         level: window::Level::AlwaysOnTop,

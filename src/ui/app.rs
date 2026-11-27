@@ -205,6 +205,8 @@ impl UiApp {
         #[cfg(windows)]
         subs.push(Subscription::run_with((), monitors::events));
         #[cfg(windows)]
+        subs.push(notifications(appbar::changes()).map(|()| Message::BarCovered));
+        #[cfg(windows)]
         if self.settings_handle.borrow().data.follow_fl_theme {
             subs.push(Subscription::run_with((), fl_theme::events));
         }
@@ -233,7 +235,20 @@ impl UiApp {
     }
 
     fn rendering(&self) -> bool {
-        self.visuals_active() && !self.rendering_paused
+        self.visuals_active() && !self.rendering_paused && !self.bar_covered()
+    }
+
+    /// Whether a full-screen application hides the bar, which then draws nothing.
+    fn bar_covered(&self) -> bool {
+        #[cfg(windows)]
+        return self.main_window.is_bar() && appbar::covered();
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn sync_frame_pause(&mut self) {
+        let paused = self.rendering_paused || self.bar_covered();
+        self.frames.borrow_mut().set_paused(paused);
     }
 
     fn refresh(&mut self) {
@@ -247,7 +262,7 @@ impl UiApp {
 
     fn set_rendering_paused(&mut self, paused: bool) {
         self.rendering_paused = paused;
-        self.frames.borrow_mut().set_paused(paused);
+        self.sync_frame_pause();
     }
 
     fn toggle_config_window(&mut self) -> Task<Message> {

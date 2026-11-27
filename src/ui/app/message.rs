@@ -55,6 +55,9 @@ pub(super) enum Message {
         crate::domain::visuals::VisualKind,
         Option<super::context_menu::MenuChoice>,
     ),
+    // A full-screen application covered or uncovered the bar (Windows).
+    #[cfg(windows)]
+    BarCovered,
     // FL Studio's active theme changed, or Follow FL Studio just started (Windows).
     #[cfg(windows)]
     FlActiveTheme(crate::persistence::settings::ThemeFile),
@@ -210,6 +213,8 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             }
             app.exit_warning_until = Some(Instant::now() + TOAST_DISPLAY_DURATION);
         }
+        #[cfg(windows)]
+        Message::BarCovered => app.sync_frame_pause(),
         #[cfg(windows)]
         Message::FlActiveTheme(theme) => {
             let name = crate::persistence::settings::ThemeName::new(super::FL_ACTIVE_THEME);

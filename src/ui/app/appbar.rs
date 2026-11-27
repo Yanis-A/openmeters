@@ -4,14 +4,27 @@
 //! Bar mode on Windows: the bar window registers as an AppBar, the way the
 //! taskbar does, so the shell reserves its strip of the monitor.
 //!
+//! While a full-screen application (a game, a video, F11) covers the bar's
+//! monitor, the bar steps behind it and stops drawing. Windows announces
+//! full-screen applications without saying where, so the bar checks that the
+//! foreground window covers its own monitor, and checks again every second
+//! for as long as the announcement holds.
+//!
 //! Everything here runs on the UI thread, which owns the window.
 #![allow(unsafe_code)]
 
 use super::monitors::{self, Monitor};
 use crate::persistence::settings::BarAlignment;
+use crate::util::Notifier;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromWindow,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_TOP, ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
@@ -19,14 +32,22 @@ use windows::Win32::UI::Shell::{
     RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WINDOWPOS,
-    WM_ACTIVATE, WM_APP, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, KillTimer,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, WINDOWPOS, WM_ACTIVATE, WM_APP,
+    WM_NCDESTROY, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
 };
 
 /// The message the shell sends AppBar notifications with.
 const CALLBACK_MESSAGE: u32 = WM_APP + 0x0BA2;
 const SUBCLASS_ID: usize = 0x0BA2;
 const BASE_DPI: u32 = 96;
+const RECHECK_TIMER: usize = 0x0BA3;
+const RECHECK_MS: u32 = 1000;
+/// Window classes of the desktop, which covers every monitor without being full screen.
+const DESKTOP_CLASSES: [&str; 2] = ["Progman", "WorkerW"];
+
+static COVERED: AtomicBool = AtomicBool::new(false);
+static CHANGES: LazyLock<Notifier> = LazyLock::new(Notifier::default);
 
 struct Bar {
     /// The monitor picked in the settings; `None` is the primary one.
@@ -42,6 +63,118 @@ thread_local! {
     static BARS: RefCell<HashMap<isize, Bar>> = RefCell::default();
     // Set while placing a bar, whose own moves need no re-placing.
     static PLACING: Cell<bool> = const { Cell::new(false) };
+    // Windows says a full-screen application is open, somewhere.
+    static ANNOUNCED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a full-screen application covers the bar, which then draws nothing.
+pub(super) fn covered() -> bool {
+    COVERED.load(Ordering::Acquire)
+}
+
+/// Wakes when `covered` changes.
+pub(super) fn changes() -> Notifier {
+    CHANGES.clone()
+}
+
+/// Whether the foreground window, other than `own`, covers all of `monitor`.
+fn full_screen_on(monitor: HMONITOR, own: HWND) -> bool {
+    // SAFETY: plain queries; the handles may be stale, which the calls report as failures.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid() || foreground == own {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(foreground, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..length]);
+        if DESKTOP_CLASSES.contains(&class.as_str()) {
+            return false;
+        }
+        if MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) != monitor {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool()
+            || GetWindowRect(foreground, &mut rect).is_err()
+        {
+            return false;
+        }
+        let area = info.rcMonitor;
+        rect.left <= area.left
+            && rect.top <= area.top
+            && rect.right >= area.right
+            && rect.bottom >= area.bottom
+    }
+}
+
+/// The monitor the bar is on, or is to go to once placed.
+fn bar_monitor(window: HWND) -> Option<HMONITOR> {
+    let key = window.0 as isize;
+    let (placed, selected) = BARS.with_borrow(|bars| {
+        let bar = bars.get(&key)?;
+        Some((bar.rect.is_some(), bar.monitor.clone()))
+    })?;
+    if placed {
+        // SAFETY: `window` is this thread's live window.
+        return Some(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) });
+    }
+    let monitors = monitors::scan();
+    pick(&monitors, selected.as_deref()).map(|monitor| monitor.handle)
+}
+
+/// Steps the bar behind a full-screen application, or brings it back.
+fn set_covered(window: HWND, on: bool) {
+    if COVERED.swap(on, Ordering::AcqRel) != on {
+        CHANGES.notify();
+    }
+    let placed =
+        BARS.with_borrow(|bars| bars.get(&(window.0 as isize)).map(|bar| bar.rect.is_some()));
+    if !on && placed == Some(false) {
+        // It waited for the full-screen application to close before taking its strip.
+        place(window);
+        return;
+    }
+    let after = if on { HWND_BOTTOM } else { HWND_TOPMOST };
+    // SAFETY: `window` is this thread's live window.
+    let _ = unsafe {
+        SetWindowPos(
+            window,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+fn recheck(window: HWND) {
+    let covering = bar_monitor(window).is_some_and(|monitor| full_screen_on(monitor, window));
+    set_covered(window, covering);
+}
+
+/// Starts or stops watching a full-screen application Windows announced.
+fn announce(window: HWND, open: bool) {
+    ANNOUNCED.set(open);
+    // SAFETY: a timer on this thread's live window, stopped with it.
+    unsafe {
+        if open {
+            SetTimer(Some(window), RECHECK_TIMER, RECHECK_MS, None);
+        } else {
+            let _ = KillTimer(Some(window), RECHECK_TIMER);
+        }
+    }
+    if open {
+        recheck(window);
+    } else {
+        set_covered(window, false);
+    }
 }
 
 /// Registers `hwnd` as an AppBar and places it; returns the monitor it went to.
@@ -73,6 +206,14 @@ pub(super) fn attach(
     // SAFETY: `subclass` matches SUBCLASSPROC and outlives the window.
     unsafe {
         let _ = SetWindowSubclass(window, Some(subclass), SUBCLASS_ID, 0);
+    }
+    // Started under a game: wait behind it, off screen, and take no strip from it yet.
+    let target = bar_monitor(window);
+    if target.is_some_and(|monitor| full_screen_on(monitor, window)) {
+        announce(window, true);
+        let monitors = monitors::scan();
+        let selected = BARS.with_borrow(|bars| bars.get(&hwnd).and_then(|bar| bar.monitor.clone()));
+        return pick(&monitors, selected.as_deref()).map(|monitor| monitor.id);
     }
     place(window)
 }
@@ -137,10 +278,18 @@ fn to_rect([left, top, right, bottom]: [i32; 4]) -> RECT {
 /// Asks the shell for the bar's strip, reserves it and moves the window there.
 fn place(window: HWND) -> Option<u32> {
     let key = window.0 as isize;
-    let (selected, edge, height) = BARS.with_borrow(|bars| {
+    let (selected, edge, height, placed) = BARS.with_borrow(|bars| {
         let bar = bars.get(&key)?;
-        Some((bar.monitor.clone(), bar.edge, bar.height))
+        Some((
+            bar.monitor.clone(),
+            bar.edge,
+            bar.height,
+            bar.rect.is_some(),
+        ))
     })?;
+    if covered() && !placed {
+        return None;
+    }
     let monitors = monitors::scan();
     let monitor = pick(&monitors, selected.as_deref())?;
     let (mut dpi_x, mut dpi_y) = (BASE_DPI, BASE_DPI);
@@ -172,7 +321,7 @@ fn place(window: HWND) -> Option<u32> {
     let moved = unsafe {
         SetWindowPos(
             window,
-            Some(HWND_TOPMOST),
+            Some(if covered() { HWND_BOTTOM } else { HWND_TOPMOST }),
             rect.left,
             rect.top,
             rect.right - rect.left,
@@ -203,25 +352,7 @@ unsafe extern "system" fn subclass(
                     place(window);
                 }
                 // Make way for full-screen applications (videos, games) and come back after.
-                ABN_FULLSCREENAPP => {
-                    let after = if lparam.0 != 0 {
-                        HWND_BOTTOM
-                    } else {
-                        HWND_TOPMOST
-                    };
-                    // SAFETY: `window` is this thread's live window.
-                    let _ = unsafe {
-                        SetWindowPos(
-                            window,
-                            Some(after),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        )
-                    };
-                }
+                ABN_FULLSCREENAPP => announce(window, lparam.0 != 0),
                 _ => {}
             }
             return LRESULT(0);
@@ -237,11 +368,25 @@ unsafe extern "system" fn subclass(
                 pos.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
             }
         }
+        WM_TIMER if wparam.0 == RECHECK_TIMER => {
+            if ANNOUNCED.get() {
+                recheck(window);
+            }
+            return LRESULT(0);
+        }
         WM_ACTIVATE => notify(window, ABM_ACTIVATE),
         WM_WINDOWPOSCHANGED => notify(window, ABM_WINDOWPOSCHANGED),
         // However the window goes, give the strip back.
         WM_NCDESTROY => {
             notify(window, ABM_REMOVE);
+            // SAFETY: stops this window's timer, if any.
+            unsafe {
+                let _ = KillTimer(Some(window), RECHECK_TIMER);
+            }
+            ANNOUNCED.set(false);
+            if COVERED.swap(false, Ordering::AcqRel) {
+                CHANGES.notify();
+            }
             BARS.with_borrow_mut(|bars| bars.remove(&key));
             // SAFETY: removes the subclass installed by `attach`.
             unsafe {
