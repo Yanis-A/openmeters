@@ -248,7 +248,8 @@ macro_rules! settings_messages {
 }
 
 /// Cards are `"Title" => content;`, or collapsible as
-/// `"Title" [summary] => content;`. Colors always come last, collapsible.
+/// `"Title" [summary] => content;`. Plain cards come first, as the essentials;
+/// collapsible ones follow under an "Advanced" heading, Colors last.
 /// A collapsible card evaluates only the one of its two expressions it shows.
 macro_rules! settings_view {
     (
@@ -263,7 +264,13 @@ macro_rules! settings_view {
                 $($body)*
                 iced::widget::Column::new()
                     .spacing($crate::ui::theme::SECTION_GAP)
-                    $(.push(settings_view!(@card $pane, $label $(, $summary)?, $content)))*
+                    $(.push(settings_view!(@plain $pane, $label $(, $summary)?, $content)))*
+                    .push(
+                        iced::widget::text("Advanced")
+                            .size($crate::ui::theme::TITLE_TEXT_SIZE)
+                            .style($crate::ui::theme::weak_text_style),
+                    )
+                    $(.push(settings_view!(@advanced $pane, $label $(, $summary)?, $content)))*
                     .push($pane.disclosure.card(
                         "Colors",
                         || [$pane.palette.preview()],
@@ -274,11 +281,17 @@ macro_rules! settings_view {
             }
         }
     };
-    (@card $pane:ident, $label:literal, $content:expr) => {
-        $crate::ui::widgets::card($label, $content)
+    (@plain $pane:ident, $label:literal, $content:expr) => {
+        Some($crate::ui::widgets::card($label, $content))
     };
-    (@card $pane:ident, $label:literal, $summary:expr, $content:expr) => {
-        $pane.disclosure.card($label, || $summary, Toggle, || $content)
+    (@plain $pane:ident, $label:literal, $summary:expr, $content:expr) => {
+        None::<iced::widget::Container<'_, Message>>
+    };
+    (@advanced $pane:ident, $label:literal, $content:expr) => {
+        None::<iced::widget::Container<'_, Message>>
+    };
+    (@advanced $pane:ident, $label:literal, $summary:expr, $content:expr) => {
+        Some($pane.disclosure.card($label, || $summary, Toggle, || $content))
     };
 }
 
