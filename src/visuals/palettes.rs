@@ -118,3 +118,9 @@ palette!(loudness {
 });
 
 palette!(background { super::BG_BASE => "Background" });
+// A theme recipe's colours, as its editor shows them.
+palette!(recipe {
+    super::BG_BASE => "Background",
+    Color::from_rgb8(0x4D, 0xA3, 0xFF) => "Accent",
+    Color::from_rgb8(0x9B, 0x7B, 0xFF) => "Accent 2",
+});

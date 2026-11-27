@@ -150,7 +150,7 @@ impl UiApp {
         let data = settings_handle.borrow().data.clone();
         let mut manager = VisualManager::default();
         manager.apply_visual_settings(&data.visuals, None);
-        manager.apply_palettes(settings_handle.borrow().theme(), None);
+        manager.apply_palettes(&settings_handle.borrow().resolved_theme(), None);
         let visuals_page = VisualsPage::new(settings_handle.clone());
         let visual_manager = Rc::new(RefCell::new(manager));
         let reader = audio

@@ -63,7 +63,15 @@ fn open_theme(
     let Some(name) = name else {
         return (None, ThemeFile::default());
     };
-    let (document, theme) = Document::open(store.path(name), changes);
+    let path = store.path(name);
+    let (document, theme) = Document::open(path.clone(), changes);
+    // A ready-made theme has no file until it is edited, which saves a copy.
+    if theme.is_none()
+        && std::fs::symlink_metadata(&path).is_err()
+        && let Some(preset) = ThemeFile::preset(name)
+    {
+        return (None, preset);
+    }
     if theme.is_none() {
         warn!(
             "[settings] showing built-in colors for theme {:?}",
@@ -83,7 +91,7 @@ impl SettingsManager {
         Self {
             applied: Snapshot {
                 settings: data.clone(),
-                theme: theme.clone(),
+                theme: theme.resolved(),
             },
             data,
             theme,
@@ -104,6 +112,10 @@ impl SettingsManager {
     }
     pub fn theme(&self) -> &ThemeFile {
         &self.theme
+    }
+    /// The theme as the visuals show it, with its recipe's palettes generated.
+    pub fn resolved_theme(&self) -> ThemeFile {
+        self.theme.resolved()
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut UiSettings)) {
@@ -126,12 +138,21 @@ impl SettingsManager {
     }
 
     fn edit_theme(&mut self, edit: impl Fn(&mut ThemeFile)) {
+        self.change_theme(edit, true);
+    }
+
+    /// `shown`: the app already shows the edit, so it is no change to apply.
+    fn change_theme(&mut self, edit: impl Fn(&mut ThemeFile), shown: bool) {
         let mut theme = self.theme.clone();
         edit(&mut theme);
         if theme == self.theme {
             return;
         }
-        edit(&mut self.applied.theme);
+        if shown {
+            edit(&mut self.applied.theme);
+        } else {
+            self.changed = true;
+        }
         if let Some(document) = &mut self.theme_document {
             // An edit is not consent to replace a theme file that failed to load.
             document.save(&theme, false);
@@ -207,7 +228,7 @@ impl SettingsManager {
         }
         let current = Snapshot {
             settings: self.data.clone(),
-            theme: self.theme.clone(),
+            theme: self.theme.resolved(),
         };
         Some((
             std::mem::replace(&mut self.applied, current.clone()),
@@ -249,6 +270,12 @@ impl SettingsHandle {
     /// is built in. Runs twice.
     pub fn edit_theme(&self, edit: impl Fn(&mut ThemeFile)) {
         self.0.borrow_mut().edit_theme(edit);
+    }
+
+    /// Changes the active theme's recipe, which the app then regenerates and shows.
+    /// Starts a new theme if the active one is built in. Runs twice.
+    pub fn edit_recipe(&self, edit: impl Fn(&mut ThemeFile)) {
+        self.0.borrow_mut().change_theme(edit, false);
     }
 
     /// Saves the active theme's colors as theme `name`, keeping that file's name and author,

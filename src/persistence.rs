@@ -4,6 +4,7 @@
 mod document;
 mod lossy;
 mod palette;
+mod recipe;
 mod schema;
 mod store;
 mod theme;
@@ -83,6 +84,7 @@ impl PendingWrite {
 
 pub mod settings {
     pub use super::palette::PaletteSettings;
+    pub use super::recipe::{ThemeRecipe, ThemeStyle};
     pub use super::schema::{
         BarAlignment, BarHeight, MainWindowSettings, UiSettings, VisualFrameRate, clamp_bar_height,
     };

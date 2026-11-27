@@ -3,6 +3,7 @@
 
 use super::document::Stored;
 use super::palette::{ColorSetting, PaletteSettings};
+use super::recipe::{self, ThemeRecipe};
 use super::{lossy, visuals::visual_map};
 use crate::domain::visuals::VisualKind;
 use crate::visuals::palettes::Palette;
@@ -47,6 +48,7 @@ pub struct ThemeChoice(pub Option<ThemeName>);
 impl std::fmt::Display for ThemeChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
+            Some(name) if ThemeFile::preset(name).is_some() => write!(f, "{name} (built-in)"),
             Some(name) => name.fmt(f),
             None => write!(f, "{BUILTIN_THEME} (built-in)"),
         }
@@ -61,15 +63,46 @@ pub struct ThemeFile {
     pub author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<ColorSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<ThemeRecipe>,
+    /// Per-visual palettes; with a recipe, they override what it generates.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub palettes: BTreeMap<VisualKind, PaletteSettings>,
+}
+
+impl ThemeFile {
+    /// What the visuals show: the recipe's palettes under the theme's own.
+    pub fn resolved(&self) -> ThemeFile {
+        let Some(recipe) = &self.recipe else {
+            return self.clone();
+        };
+        let (background, mut palettes) = recipe::generate(recipe);
+        palettes.extend(self.palettes.clone());
+        ThemeFile {
+            background: self.background.or(Some(background)),
+            palettes,
+            ..self.clone()
+        }
+    }
+
+    /// A ready-made theme, for a name no theme file takes.
+    pub(super) fn preset(name: &ThemeName) -> Option<ThemeFile> {
+        recipe::presets()
+            .into_iter()
+            .find(|(preset, _)| *preset == name.as_str())
+            .map(|(preset, recipe)| ThemeFile {
+                name: Some(preset.to_owned()),
+                recipe: Some(recipe),
+                ..Default::default()
+            })
+    }
 }
 
 impl Stored for ThemeFile {
     const SCOPE: &'static str = "theme";
 
     fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
-        lossy::fields!(map, out, scope; name, author, background);
+        lossy::fields!(map, out, scope; name, author, background, recipe);
         let palettes = &mut out.palettes;
         visual_map(map, scope, "palettes", palettes, |kind, value, scope| {
             PaletteSettings::decode(value, &Palette::for_kind(kind), scope)
@@ -103,6 +136,13 @@ impl ThemeStore {
                 let name = ThemeName::new(stem).filter(|name| json && name.0 == stem)?;
                 Some(ThemeChoice(Some(name)))
             }));
+        }
+        // Ready-made themes, unless a file of the same name replaces them.
+        for (preset, _) in recipe::presets() {
+            let name = ThemeName(preset.to_owned());
+            if !choices.contains(&ThemeChoice(Some(name.clone()))) {
+                choices.push(ThemeChoice(Some(name)));
+            }
         }
         choices.sort_by_cached_key(|ThemeChoice(name)| name.as_ref().map(|n| n.0.to_lowercase()));
         choices
@@ -164,7 +204,15 @@ mod tests {
         let names = store.list().into_iter().map(|choice| choice.to_string());
         assert_eq!(
             names.collect::<Vec<_>>(),
-            ["default (built-in)", "alpha", "zebra"]
+            [
+                "default (built-in)",
+                "alpha",
+                "Blush (built-in)",
+                "Light (built-in)",
+                "Midnight blue (built-in)",
+                "Mono (built-in)",
+                "zebra"
+            ]
         );
     }
 

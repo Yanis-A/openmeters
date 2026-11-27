@@ -28,7 +28,7 @@ impl UiApp {
         if was.theme != now.theme {
             self.config_page.refresh_theme_choices();
         }
-        if old.theme.background != new.theme.background {
+        if old.theme.background != new.theme.background || old.theme.recipe != new.theme.recipe {
             self.config_page.show_background();
         }
         let mut manager = self.visual_manager.borrow_mut();

@@ -94,10 +94,19 @@ Built in, read-only *(my call, a handful)*: `Default` (today's look),
 - **Follow FL Studio** *(my call)*: an option that re-imports the active
   theme when it changes.
 
+### Themed menu
+
+The right-click menu moves from the native Windows menu to one drawn by the
+app (decided 2026-11-27, after the native menu shipped): a borderless,
+topmost window at the pointer, in the theme's colours and the tool's own
+font and controls, kept on screen, closed by a pick, Escape or a click
+elsewhere. Done after the theme model, so it is styled once.
+
 ## Order
 
-1. Part 1 (access): small, and it fixes "how do I quit".
+1. Part 1 (access): small, and it fixes "how do I quit". Done.
 2. Part 2 model and ready-made themes.
 3. FL Studio import, then Follow FL Studio.
+4. Themed right-click menu.
 
 Each step is committed on its own.

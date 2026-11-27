@@ -5,8 +5,8 @@ use crate::domain::routing::{CaptureMode, StreamIdentity};
 use crate::domain::visuals::VisualKind;
 use crate::infra::capture::{CaptureControl, CaptureView};
 use crate::persistence::settings::{
-    BUILTIN_THEME, BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName,
-    VisualFrameRate, clamp_bar_height,
+    BUILTIN_THEME, BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName, ThemeRecipe,
+    ThemeStyle, VisualFrameRate, clamp_bar_height,
 };
 use crate::ui::outputs::{BarMonitorOption, BarOutputs};
 use crate::ui::theme;
@@ -63,6 +63,11 @@ pub enum ConfigMessage {
     CaptureModeChanged(CaptureMode),
     CaptureDeviceChanged(Option<Arc<str>>),
     BgPalette(PaletteEvent),
+    // A theme recipe: its colours, style and the visuals taking the other style.
+    CreateRecipe,
+    RecipePalette(PaletteEvent),
+    RecipeStyle(ThemeStyle),
+    RecipeException(VisualKind, bool),
     VisualFrameRateChanged(VisualFrameRate),
     DecorationsToggled(bool),
     AlwaysOnTopToggled(bool),
@@ -86,6 +91,7 @@ pub struct ConfigPage {
     settings: SettingsHandle,
     disclosure: Disclosure,
     bg_palette: PaletteEditor,
+    recipe_palette: PaletteEditor,
     scroll: ScrollGlow,
     theme_choices: Vec<ThemeChoice>,
     save_theme_name: String,
@@ -101,6 +107,7 @@ impl ConfigPage {
             settings,
             disclosure: Disclosure::default(),
             bg_palette: PaletteEditor::new(theme::background::PALETTE),
+            recipe_palette: PaletteEditor::new(crate::visuals::palettes::recipe::PALETTE),
             scroll: ScrollGlow::default(),
             theme_choices,
             save_theme_name: String::new(),
@@ -113,6 +120,7 @@ impl ConfigPage {
     /// The page outlives its window, so closing it commits unfinished edits.
     pub(in crate::ui) fn commit_edits(&mut self) {
         self.update(ConfigMessage::BgPalette(PaletteEvent::Commit));
+        self.update(ConfigMessage::RecipePalette(PaletteEvent::Commit));
     }
 
     pub(in crate::ui) fn refresh_registry(&mut self) {
@@ -165,6 +173,53 @@ impl ConfigPage {
                     settings.edit_theme(|theme| theme.background = background);
                 }
             }
+            ConfigMessage::CreateRecipe => {
+                let [background, accent, accent2] = recipe_defaults();
+                let shown = settings.borrow().resolved_theme().background;
+                let background = shown.map_or(background, Color::from);
+                settings.edit_recipe(|theme| {
+                    theme.background = None;
+                    theme.recipe = Some(ThemeRecipe {
+                        background: background.into(),
+                        accent: accent.into(),
+                        accent2: Some(accent2.into()),
+                        style: ThemeStyle::Audio,
+                        exceptions: Default::default(),
+                        ramp: Vec::new(),
+                    });
+                });
+            }
+            ConfigMessage::RecipePalette(event) => {
+                let Some(change) = self.recipe_palette.update(event) else {
+                    return;
+                };
+                let [background, accent, accent2] =
+                    std::array::from_fn(|i| self.recipe_palette.colors()[i]);
+                self.window_themes = theme::window_themes(background);
+                if change == PaletteChange::Save {
+                    settings.edit_recipe(|theme| {
+                        if let Some(recipe) = &mut theme.recipe {
+                            recipe.background = background.into();
+                            recipe.accent = accent.into();
+                            recipe.accent2 = Some(accent2.into());
+                        }
+                    });
+                }
+            }
+            ConfigMessage::RecipeStyle(style) => settings.edit_recipe(|theme| {
+                if let Some(recipe) = &mut theme.recipe {
+                    recipe.style = style;
+                }
+            }),
+            ConfigMessage::RecipeException(kind, on) => settings.edit_recipe(|theme| {
+                if let Some(recipe) = &mut theme.recipe {
+                    if on {
+                        recipe.exceptions.insert(kind);
+                    } else {
+                        recipe.exceptions.remove(&kind);
+                    }
+                }
+            }),
             ConfigMessage::VisualFrameRateChanged(rate) => {
                 settings.edit(|s| s.visual_frame_rate = rate);
             }
@@ -313,10 +368,25 @@ impl ConfigPage {
             let save_as = ThemeName::new(&self.save_theme_name).map(ConfigMessage::SaveTheme);
             let save_as_btn = action_button("Save as", save_as).padding([4, 8]);
 
+            let recipe = self.settings.borrow().theme().recipe.clone();
+            let colors = match recipe {
+                Some(recipe) => self.render_recipe(&recipe),
+                None => column![
+                    self.bg_palette.view().map(ConfigMessage::BgPalette),
+                    row![
+                        note("Set a background and accent, and every visual follows.")
+                            .width(Length::Fill),
+                        action_button("Create from colors", Some(ConfigMessage::CreateRecipe)),
+                    ]
+                    .spacing(theme::CONTROL_GAP)
+                    .align_y(Vertical::Center),
+                ]
+                .spacing(theme::CONTROL_GAP),
+            };
             form!(
                 row![picker, save_btn].spacing(theme::CONTROL_GAP);
                 row![save_as_input, save_as_btn].spacing(theme::CONTROL_GAP);
-                self.bg_palette.view().map(ConfigMessage::BgPalette);
+                colors;
             )
         };
         self.disclosure
@@ -347,9 +417,56 @@ impl ConfigPage {
         )
     }
 
+    fn render_recipe(&self, recipe: &ThemeRecipe) -> Column<'_, ConfigMessage> {
+        let style = pick(
+            "Style",
+            ThemeStyle::ALL,
+            recipe.style,
+            ConfigMessage::RecipeStyle,
+        );
+        let (hint, other) = match recipe.style {
+            ThemeStyle::Audio => (
+                "Audio: meters keep their usual colors, the rest takes yours.",
+                "In design style instead:",
+            ),
+            ThemeStyle::Design => (
+                "Design: every visual takes your colors, still readable.",
+                "In audio style instead:",
+            ),
+        };
+        let mut grid = Grid::new()
+            .columns(GRID_COLUMNS)
+            .spacing(theme::CONTROL_GAP);
+        for &kind in VisualKind::ALL {
+            let on = recipe.exceptions.contains(&kind);
+            grid = grid.push(toggle(kind.label(), on, move |on| {
+                ConfigMessage::RecipeException(kind, on)
+            }));
+        }
+        column![
+            self.recipe_palette.view().map(ConfigMessage::RecipePalette),
+            style,
+            note(hint),
+            note(other),
+            grid,
+        ]
+        .spacing(theme::CONTROL_GAP)
+    }
+
     pub(in crate::ui) fn show_background(&mut self) {
-        let background = self.settings.borrow().theme().background;
+        let settings = self.settings.borrow();
+        let background = settings.resolved_theme().background;
         let background = background.map_or(theme::BG_BASE, Color::from);
+        let recipe = settings.theme().recipe.clone();
+        drop(settings);
+        if let Some(recipe) = recipe {
+            let [_, _, accent2] = recipe_defaults();
+            self.recipe_palette.set_colors([
+                recipe.background.into(),
+                recipe.accent.into(),
+                recipe.accent2.map_or(accent2, Color::from),
+            ]);
+        }
         self.bg_palette.set_colors([background]);
         self.window_themes = theme::window_themes(background);
     }
@@ -467,4 +584,8 @@ fn toggle_grid<'a>(
         .columns(GRID_COLUMNS)
         .spacing(6)
         .height(Length::Shrink)
+}
+
+fn recipe_defaults() -> [Color; 3] {
+    crate::visuals::palettes::recipe::COLORS
 }
