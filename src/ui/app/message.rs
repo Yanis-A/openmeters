@@ -34,10 +34,10 @@ pub(super) enum Message {
     SettingsFilesChanged,
     Watchdog(u64),
     AudioWake,
-    // Layer-shell output events (Wayland only).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    // Monitors a bar can go to: layer-shell outputs on Wayland, monitors on Windows.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     BarOutput(u32, Option<String>, BarOutputEvent),
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     BarWindowOutput(window::Id, Option<u32>),
     // Key repeats can arrive as fresh presses (layer shell; X11 after a focus change), so a
     // shortcut acts on its key's first press and ignores more until that key is released.
@@ -244,7 +244,7 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
         AppWindow::Main => app.main_window_view(window_id),
         AppWindow::Config => {
             let manager = app.visual_manager.borrow();
-            let bar_outputs = app.use_layershell.then_some(&app.bar_outputs);
+            let bar_outputs = app.bar_supported().then_some(&app.bar_outputs);
             let content = app.config_page.view(&manager, bar_outputs);
             page(content.map(Message::Config)).into()
         }

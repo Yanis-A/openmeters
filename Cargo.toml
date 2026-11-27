@@ -10,7 +10,8 @@ repository = "https://github.com/httpsworldview/openmeters"
 readme = "README.md"
 
 [lints.rust]
-unsafe_code = "forbid"
+# Only the Windows AppBar, monitor and Alt + drag modules opt back in, for Win32 calls.
+unsafe_code = "deny"
 
 [dependencies]
 rtrb = "0.3.6"
@@ -56,6 +57,16 @@ wgpu = { version = "27.0.1", default-features = false, features = [ "std", "wgsl
 wasapi = "0.27.0"
 sysinfo = { version = "0.40.4", default-features = false, features = [ "system" ] }
 notify = { version = "9.0.0", default-features = false }
+# Bar mode (AppBar, monitor names) and Alt + drag. Same version as wasapi uses.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"

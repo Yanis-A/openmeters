@@ -63,6 +63,7 @@ pub struct UiSettings {
     pub visuals: VisualSettings,
     pub visual_frame_rate: VisualFrameRate,
     pub decorations: bool,
+    pub always_on_top: bool,
     pub main_window: MainWindowSettings,
     pub bar: BarSettings,
     pub capture_mode: CaptureMode,
@@ -105,7 +106,7 @@ impl Stored for UiSettings {
         lossy::nested(map, "bar", bar, scope, BarSettings::read_fields);
         out.bar.monitor.take_if(|name| name.is_empty());
         lossy::fields!(map, out, scope;
-            visual_frame_rate, decorations, capture_mode, last_device_name,
+            visual_frame_rate, decorations, always_on_top, capture_mode, last_device_name,
             disabled_streams
         );
         out.last_device_name.take_if(|name| name.is_empty());
@@ -144,6 +145,12 @@ mod tests {
             assert_eq!(settings.visual_frame_rate, expected);
             assert_eq!(expected.interval(), Some(Duration::from_nanos(nanos)));
         }
+    }
+
+    #[test]
+    fn always_on_top_defaults_off_and_round_trips() {
+        assert!(!UiSettings::default().always_on_top);
+        assert!(load(serde_json::json!({ "always_on_top": true })).always_on_top);
     }
 
     #[test]

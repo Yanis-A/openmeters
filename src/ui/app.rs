@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
+#[cfg(windows)]
+mod appbar;
+#[cfg(windows)]
+mod grab;
 mod message;
+#[cfg(windows)]
+mod monitors;
 mod sync;
 mod windowing;
 
@@ -189,6 +195,8 @@ impl UiApp {
             notifications(self.settings_handle.file_changes())
                 .map(|()| Message::SettingsFilesChanged),
         ];
+        #[cfg(windows)]
+        subs.push(Subscription::run_with((), monitors::events));
         if self.bar_resize_state.is_some() {
             subs.push(event::listen_with(message::bar_drag_events));
         }

@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Maika Namuo
+
+//! Monitors for bar mode on Windows, by friendly name, rescanned in the background.
+#![allow(unsafe_code)]
+
+use super::message::Message;
+use crate::ui::outputs::BarOutputEvent;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, LUID, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+};
+use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::core::BOOL;
+
+const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
+const BUILT_IN_NAME: &str = "Built-in display";
+
+#[derive(Debug, Clone)]
+pub(super) struct Monitor {
+    pub id: u32,
+    /// Unique among the connected monitors; what the settings store.
+    pub name: String,
+    pub primary: bool,
+    pub handle: HMONITOR,
+    /// The whole monitor, in physical pixels.
+    pub rect: RECT,
+}
+
+/// The connected monitors, ordered by their GDI device name.
+pub(super) fn scan() -> Vec<Monitor> {
+    let friendly = friendly_names();
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    // SAFETY: `collect` only runs during this call, while `handles` is borrowed for it.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&raw mut handles as isize));
+    }
+    let mut found: Vec<(String, Monitor)> = handles
+        .into_iter()
+        .filter_map(|handle| {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: `info` is a MONITORINFOEXW whose cbSize says so.
+            unsafe { GetMonitorInfoW(handle, &raw mut info.monitorInfo) }
+                .as_bool()
+                .then_some(())?;
+            let device = wide(&info.szDevice);
+            let name = friendly
+                .get(&device)
+                .cloned()
+                .unwrap_or_else(|| fallback_name(&device));
+            let monitor = Monitor {
+                id: monitor_id(&device),
+                name,
+                primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                handle,
+                rect: info.monitorInfo.rcMonitor,
+            };
+            Some((device, monitor))
+        })
+        .collect();
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let names = unique_names(found.iter().map(|(_, m)| m.name.clone()).collect());
+    found
+        .into_iter()
+        .zip(names)
+        .map(|((_, monitor), name)| Monitor { name, ..monitor })
+        .collect()
+}
+
+unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+    // SAFETY: `scan` passes a live `Vec<HMONITOR>` for the duration of the enumeration.
+    let handles = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+    handles.push(monitor);
+    true.into()
+}
+
+fn header(
+    kind: DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    size: usize,
+    adapter: LUID,
+    id: u32,
+) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: size as u32,
+        adapterId: adapter,
+        id,
+    }
+}
+
+/// GDI device name ("\\.\DISPLAY1") -> monitor name from its EDID.
+fn friendly_names() -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    let (mut path_count, mut mode_count) = (0u32, 0u32);
+    // SAFETY: plain out-parameters.
+    let sized = unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    };
+    if sized != ERROR_SUCCESS {
+        return names;
+    }
+    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> =
+        (0..path_count).map(|_| Default::default()).collect();
+    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
+        (0..mode_count).map(|_| Default::default()).collect();
+    // SAFETY: the buffers hold the element counts passed with them.
+    let queried = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if queried != ERROR_SUCCESS {
+        return names;
+    }
+    paths.truncate(path_count as usize);
+    for path in &paths {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: header(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(),
+                path.sourceInfo.adapterId,
+                path.sourceInfo.id,
+            ),
+            ..Default::default()
+        };
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: header(
+                DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(),
+                path.targetInfo.adapterId,
+                path.targetInfo.id,
+            ),
+            ..Default::default()
+        };
+        // SAFETY: each header leads a packet of the size it states.
+        let read = unsafe {
+            DisplayConfigGetDeviceInfo(&mut source.header) == 0
+                && DisplayConfigGetDeviceInfo(&mut target.header) == 0
+        };
+        if !read {
+            continue;
+        }
+        let built_in = [
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+        ]
+        .contains(&target.outputTechnology);
+        let name = match wide(&target.monitorFriendlyDeviceName) {
+            _ if built_in => BUILT_IN_NAME.to_owned(),
+            name if name.is_empty() => continue,
+            name => name,
+        };
+        names.entry(wide(&source.viewGdiDeviceName)).or_insert(name);
+    }
+    names
+}
+
+fn wide(text: &[u16]) -> String {
+    let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..end])
+}
+
+/// "\\.\DISPLAY2" -> "Display 2".
+fn fallback_name(device: &str) -> String {
+    match device.rsplit_once("DISPLAY") {
+        Some((_, number)) if !number.is_empty() => format!("Display {number}"),
+        _ => device.trim_start_matches(['\\', '.']).to_owned(),
+    }
+}
+
+/// A stable id for a GDI device name (FNV-1a).
+fn monitor_id(device: &str) -> u32 {
+    device.bytes().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// Numbers repeated names from the second one on: "SAMSUNG", "SAMSUNG (2)".
+fn unique_names(names: Vec<String>) -> Vec<String> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    names
+        .into_iter()
+        .map(|name| {
+            let count = seen.entry(name.clone()).or_default();
+            *count += 1;
+            match *count {
+                1 => name,
+                n => format!("{name} ({n})"),
+            }
+        })
+        .collect()
+}
+
+/// Announces monitors as bar outputs, then their changes, from a background thread.
+pub(super) fn events(_: &()) -> async_channel::Receiver<Message> {
+    let (sender, receiver) = async_channel::unbounded();
+    let spawned = std::thread::Builder::new()
+        .name("openmeters-monitors".into())
+        .spawn(move || {
+            let mut known: BTreeMap<u32, String> = BTreeMap::new();
+            loop {
+                let now: BTreeMap<u32, String> =
+                    scan().into_iter().map(|m| (m.id, m.name)).collect();
+                let added = now.iter().filter_map(|(id, name)| match known.get(id) {
+                    None => Some((*id, name.clone(), BarOutputEvent::Added)),
+                    Some(old) if old != name => Some((*id, name.clone(), BarOutputEvent::Updated)),
+                    Some(_) => None,
+                });
+                let removed = known
+                    .iter()
+                    .filter(|(id, _)| !now.contains_key(id))
+                    .map(|(id, name)| (*id, name.clone(), BarOutputEvent::Removed));
+                for (id, name, event) in removed.chain(added).collect::<Vec<_>>() {
+                    if sender
+                        .send_blocking(Message::BarOutput(id, Some(name), event))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                known = now;
+                std::thread::sleep(RESCAN_INTERVAL);
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::error!("[ui] failed to start monitor scanner: {err}");
+    }
+    receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fallback_name, monitor_id, unique_names};
+
+    #[test]
+    fn repeated_monitor_names_are_numbered() {
+        let names = ["SAMSUNG", "SAMSUNG", "Built-in display"].map(String::from);
+        assert_eq!(
+            unique_names(names.to_vec()),
+            ["SAMSUNG", "SAMSUNG (2)", "Built-in display"]
+        );
+    }
+
+    #[test]
+    fn monitor_ids_are_stable_per_device() {
+        assert_eq!(monitor_id(r"\\.\DISPLAY1"), monitor_id(r"\\.\DISPLAY1"));
+        assert_ne!(monitor_id(r"\\.\DISPLAY1"), monitor_id(r"\\.\DISPLAY2"));
+        assert_eq!(fallback_name(r"\\.\DISPLAY2"), "Display 2");
+    }
+}

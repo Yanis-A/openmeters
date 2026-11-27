@@ -18,7 +18,9 @@ use crate::ui::widgets::{
 use crate::visuals::registry::VisualManager;
 use iced::alignment::Vertical;
 use iced::widget::text::IntoFragment;
-use iced::widget::{Column, Grid, Text, column, container, pick_list, row, text, text_input};
+use iced::widget::{
+    Column, Grid, Space, Text, column, container, pick_list, row, text, text_input,
+};
 use iced::{Color, Element, Length};
 use std::sync::Arc;
 
@@ -65,6 +67,7 @@ pub enum ConfigMessage {
     BgPalette(PaletteEvent),
     VisualFrameRateChanged(VisualFrameRate),
     DecorationsToggled(bool),
+    AlwaysOnTopToggled(bool),
     BarModeToggled(bool),
     BarAlignmentChanged(BarAlignment),
     BarHeightChanged(u32),
@@ -165,6 +168,7 @@ impl ConfigPage {
                 settings.edit(|s| s.visual_frame_rate = rate);
             }
             ConfigMessage::DecorationsToggled(value) => settings.edit(|s| s.decorations = value),
+            ConfigMessage::AlwaysOnTopToggled(value) => settings.edit(|s| s.always_on_top = value),
             ConfigMessage::BarModeToggled(value) => settings.edit(|s| s.bar.enabled = value),
             ConfigMessage::BarAlignmentChanged(value) => {
                 settings.edit(|s| s.bar.alignment = value);
@@ -318,15 +322,20 @@ impl ConfigPage {
 
     fn render_global_card(&self) -> container::Container<'_, ConfigMessage> {
         use ConfigMessage::{
-            DecorationsToggled as Decorations, VisualFrameRateChanged as FrameRate,
+            AlwaysOnTopToggled as OnTop, DecorationsToggled as Decorations,
+            VisualFrameRateChanged as FrameRate,
         };
         let data = &self.settings.borrow().data;
         let frame_rate = data.visual_frame_rate;
         let frame_rate = pick("Frame rate", VisualFrameRate::ALL, frame_rate, FrameRate);
         let decorations = toggle("Window decorations", data.decorations, Decorations);
+        let on_top = toggle("Always on top", data.always_on_top, OnTop);
         card(
             "Global",
-            split(frame_rate, decorations).align_y(Vertical::Center),
+            form!(
+                split(frame_rate, decorations).align_y(Vertical::Center);
+                split(on_top, Space::new());
+            ),
         )
     }
 

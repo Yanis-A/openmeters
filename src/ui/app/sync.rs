@@ -43,6 +43,7 @@ impl UiApp {
         Task::batch([
             self.sync_main_window(was, now),
             self.sync_visual_windows(was, now),
+            self.sync_window_levels(was, now),
             self.sync_settings_panel(old, new),
         ])
     }

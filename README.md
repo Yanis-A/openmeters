@@ -156,7 +156,7 @@ else:
 | Settings in `$XDG_CONFIG_HOME/openmeters` | Settings in `%APPDATA%\openmeters` |
 | inotify live reload | `ReadDirectoryChangesW` live reload |
 | Vulkan / GL rendering | DirectX 12 (WARP software fallback) |
-| Wayland layer-shell bar mode | Not available |
+| Wayland layer-shell bar mode | Bar mode as a Windows AppBar: the strip is reserved like the taskbar's |
 
 Known differences:
 
@@ -169,6 +169,12 @@ Known differences:
   renders opaque.
 - Audio that bypasses the Windows mixer (ASIO, exclusive mode) cannot be
   captured.
+- Borderless windows have no frame to grab: hold `alt` and drag to move
+  one, or drag near an edge to resize it. **Always on top** (Global card)
+  keeps the main window and pop-outs above other windows.
+- The bar steps behind full-screen applications and has no taskbar
+  button; close it with `q` twice, or turn bar mode off in the
+  configuration.
 
 To build it, install [rustup](https://rustup.rs/) with the MSVC
 toolchain (Visual Studio Build Tools, "Desktop development with C++"),

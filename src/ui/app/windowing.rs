@@ -27,8 +27,11 @@ use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
 pub(super) const APP_ID: &str = "openmeters-ui";
-const WINDOW_MIN_SIZE: Size = Size::new(200.0, 150.0);
+pub(super) const WINDOW_MIN_SIZE: Size = Size::new(200.0, 150.0);
 const TOOL_WINDOW_SIZE: Size = Size::new(480.0, 600.0);
+// How close to an edge an Alt drag resizes instead of moving, in logical pixels.
+#[cfg(windows)]
+pub(super) const RESIZE_MARGIN: f32 = 8.0;
 
 #[cfg(target_os = "linux")]
 struct LayerShellProbe;
@@ -77,10 +80,19 @@ fn main_window_size(settings: MainWindowSettings) -> Size {
     Size::new(settings.width as f32, settings.height as f32).max(WINDOW_MIN_SIZE)
 }
 
+fn window_level(on_top: bool) -> window::Level {
+    if on_top {
+        window::Level::AlwaysOnTop
+    } else {
+        window::Level::Normal
+    }
+}
+
 fn open_base_window(
     layershell: bool,
     size: Size,
     decorations: bool,
+    on_top: bool,
 ) -> (window::Id, Task<Message>) {
     #[cfg(target_os = "linux")]
     if layershell {
@@ -99,10 +111,19 @@ fn open_base_window(
         size,
         min_size: Some(WINDOW_MIN_SIZE),
         decorations,
+        level: window_level(on_top),
         // Keep one alpha mode across base windows; visual windows need it for background opacity.
         transparent: true,
         icon: window_icon(),
         ..Default::default()
+    });
+    #[cfg(windows)]
+    let task = task.then(|id| {
+        window::run(id, |handle| {
+            if let Some(hwnd) = hwnd(handle) {
+                super::grab::install(hwnd);
+            }
+        })
     });
     (id, task.discard())
 }
@@ -122,7 +143,7 @@ fn window_icon() -> Option<window::Icon> {
 }
 
 pub(super) fn open_tool_base_window(use_layershell: bool) -> (window::Id, Task<Message>) {
-    open_base_window(use_layershell, TOOL_WINDOW_SIZE, true)
+    open_base_window(use_layershell, TOOL_WINDOW_SIZE, true, false)
 }
 
 #[derive(Clone, Copy)]
@@ -167,11 +188,63 @@ pub(super) fn open_main_window(
         });
         return (MainWindow::Bar(Some(id)), task);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (bar, use_layershell, has_bar_outputs);
+    #[cfg(windows)]
+    if bar.enabled {
+        if !has_bar_outputs {
+            return (MainWindow::Bar(None), Task::none());
+        }
+        return open_appbar_window(settings);
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (bar, has_bar_outputs);
+    #[cfg(windows)]
+    let _ = use_layershell;
     let size = main_window_size(settings.main_window);
-    let (id, task) = open_base_window(use_layershell, size, settings.decorations);
+    let (id, task) = open_base_window(
+        use_layershell,
+        size,
+        settings.decorations,
+        settings.always_on_top,
+    );
     (MainWindow::Window(id), task)
+}
+
+// The shell gives the bar its strip once the window exists; until then its size is a guess.
+#[cfg(windows)]
+fn open_appbar_window(settings: &UiSettings) -> (MainWindow, Task<Message>) {
+    let bar = &settings.bar;
+    let (id, open) = window::open(window::Settings {
+        size: Size::new(800.0, bar.height.get() as f32),
+        decorations: false,
+        resizable: false,
+        level: window::Level::AlwaysOnTop,
+        transparent: true,
+        icon: window_icon(),
+        // The bar is always on screen; a taskbar button would only let it be minimized.
+        platform_specific: window::settings::PlatformSpecific {
+            skip_taskbar: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (monitor, edge, height) = (bar.monitor.clone(), bar.alignment, bar.height.get());
+    let attach = open.then(move |id| {
+        let monitor = monitor.clone();
+        window::run(id, move |handle| {
+            hwnd(handle).and_then(|hwnd| super::appbar::attach(hwnd, monitor, edge, height))
+        })
+    });
+    let task = attach.map(move |output| Message::BarWindowOutput(id, output));
+    (MainWindow::Bar(Some(id)), task)
+}
+
+#[cfg(windows)]
+fn hwnd(handle: &dyn window::Window) -> Option<isize> {
+    use window::raw_window_handle::RawWindowHandle;
+    match handle.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
 }
 
 fn popout_window_size(settings: PopoutWindowSettings) -> Size {
@@ -233,7 +306,12 @@ impl UiApp {
         let settings = &self.settings_handle.borrow().data;
         let saved = settings.visuals.popouts.get(&kind).copied();
         let size = popout_window_size(saved.unwrap_or_default());
-        open_base_window(self.use_layershell, size, settings.decorations)
+        open_base_window(
+            self.use_layershell,
+            size,
+            settings.decorations,
+            settings.always_on_top,
+        )
     }
 
     /// Takes the settings window if `take` accepts it, committing its unfinished edits.
@@ -254,7 +332,8 @@ impl UiApp {
 
     pub(super) fn on_window_closed(&mut self, id: window::Id) -> Task<Message> {
         if Some(id) == self.main_window.id() {
-            if !self.main_window.is_bar() {
+            // A Windows bar only closes when asked to, like any window.
+            if !self.main_window.is_bar() || cfg!(windows) {
                 return self.quit();
             }
             self.replace_main_window(MainWindow::Bar(None));
@@ -336,9 +415,27 @@ impl UiApp {
             .edit(|s| s.visuals.popout_mut(kind).popped_out = popped_out);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Whether bar mode can be used here: Wayland with layer-shell, or Windows.
+    pub(super) fn bar_supported(&self) -> bool {
+        cfg!(windows) || self.use_layershell
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn apply_bar_layout(&self) -> Task<Message> {
         Task::none()
+    }
+
+    #[cfg(windows)]
+    fn apply_bar_layout(&self) -> Task<Message> {
+        let MainWindow::Bar(Some(id)) = self.main_window else {
+            return Task::none();
+        };
+        let bar = &self.settings_handle.borrow().data.bar;
+        let (edge, height) = (bar.alignment, bar.height.get());
+        window::run(id, move |handle| {
+            hwnd(handle).and_then(|hwnd| super::appbar::update(hwnd, edge, height))
+        })
+        .map(move |output| Message::BarWindowOutput(id, output))
     }
 
     #[cfg(target_os = "linux")]
@@ -415,7 +512,7 @@ impl UiApp {
 
     /// Rebuilds the main window at most once per change, or updates a bar in place.
     pub(super) fn sync_main_window(&mut self, old: &UiSettings, new: &UiSettings) -> Task<Message> {
-        let bar = self.use_layershell && new.bar.enabled;
+        let bar = self.bar_supported() && new.bar.enabled;
         let rebuild = if bar {
             !self.main_window.is_bar() || old.bar.monitor != new.bar.monitor
         } else {
@@ -428,5 +525,66 @@ impl UiApp {
         } else {
             Task::none()
         }
+    }
+
+    /// Raises or lowers the main window and pop-outs in place; a bar keeps its own level.
+    pub(super) fn sync_window_levels(&self, old: &UiSettings, new: &UiSettings) -> Task<Message> {
+        if old.always_on_top == new.always_on_top {
+            return Task::none();
+        }
+        let level = window_level(new.always_on_top);
+        let main = match self.main_window {
+            MainWindow::Window(id) => Some(id),
+            MainWindow::Bar(_) => None,
+        };
+        Task::batch(
+            main.into_iter()
+                .chain(self.popout_windows.keys().copied())
+                .map(|id| window::set_level(id, level)),
+        )
+    }
+}
+
+/// The edge or corner of a `size` window that `at` grabs, within `margin` of it.
+#[cfg(any(windows, test))]
+pub(super) fn resize_direction(
+    size: Size,
+    at: iced::Point,
+    margin: f32,
+) -> Option<window::Direction> {
+    use window::Direction::*;
+    let (west, east) = (at.x <= margin, at.x >= size.width - margin);
+    let (north, south) = (at.y <= margin, at.y >= size.height - margin);
+    Some(match (north, south, west, east) {
+        (true, _, true, _) => NorthWest,
+        (true, _, _, true) => NorthEast,
+        (_, true, true, _) => SouthWest,
+        (_, true, _, true) => SouthEast,
+        (true, ..) => North,
+        (_, true, ..) => South,
+        (.., true, _) => West,
+        (.., true) => East,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resize_direction;
+    use iced::window::Direction;
+    use iced::{Point, Size};
+    use std::assert_matches;
+
+    #[test]
+    fn resize_direction_picks_edges_and_corners() {
+        let size = Size::new(400.0, 300.0);
+        let at = |x, y| resize_direction(size, Point::new(x, y), 8.0);
+        assert_matches!(at(2.0, 2.0), Some(Direction::NorthWest));
+        assert_matches!(at(200.0, 2.0), Some(Direction::North));
+        assert_matches!(at(398.0, 150.0), Some(Direction::East));
+        assert_matches!(at(2.0, 150.0), Some(Direction::West));
+        assert_matches!(at(398.0, 298.0), Some(Direction::SouthEast));
+        assert_matches!(at(200.0, 298.0), Some(Direction::South));
+        assert_matches!(at(200.0, 150.0), None);
     }
 }
