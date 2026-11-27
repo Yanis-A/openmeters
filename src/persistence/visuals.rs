@@ -95,6 +95,15 @@ impl VisualSettings {
         self.popouts.entry(kind).or_default()
     }
 
+    /// Back to the default order and widths, every visual docked; pop-out sizes stay.
+    pub(crate) fn reset_layout(&mut self) {
+        self.order.clear();
+        self.width_basis.clear();
+        for popout in self.popouts.values_mut() {
+            popout.popped_out = false;
+        }
+    }
+
     fn module_mut(&mut self, kind: VisualKind) -> &mut ModuleSettings {
         self.modules
             .entry(kind)

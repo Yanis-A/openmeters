@@ -403,6 +403,57 @@ impl UiApp {
         .clone()
     }
 
+    /// Opens the right-click menu for `kind`, on the window that shows it.
+    #[cfg(windows)]
+    pub(super) fn show_context_menu(&self, kind: VisualKind) -> Task<Message> {
+        use super::context_menu::{MenuState, show};
+        let popout = self.popout_windows.iter().find(|(_, p)| p.kind() == kind);
+        let Some(owner) = popout.map(|(id, _)| *id).or(self.main_window.id()) else {
+            return Task::none();
+        };
+        let data = &self.settings_handle.borrow().data;
+        let state = MenuState {
+            visual: kind.label(),
+            bar: data.bar.enabled,
+            on_top: data.always_on_top,
+            paused: self.rendering_paused,
+            popped_out: data.visuals.popped_out(kind),
+        };
+        window::run(owner, move |handle| {
+            hwnd(handle).and_then(|hwnd| show(hwnd, &state))
+        })
+        .map(move |choice| Message::MenuPicked(kind, choice))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn on_menu_choice(
+        &mut self,
+        kind: VisualKind,
+        choice: super::context_menu::MenuChoice,
+    ) -> Task<Message> {
+        use super::context_menu::MenuChoice::*;
+        let settings = &self.settings_handle;
+        match choice {
+            VisualSettings => return self.open_settings_window(kind),
+            Configuration => {
+                return match self.config_window {
+                    Some(id) => window::gain_focus(id),
+                    None => self.toggle_config_window(),
+                };
+            }
+            BarMode => settings.edit(|s| s.bar.enabled = !s.bar.enabled),
+            AlwaysOnTop => settings.edit(|s| s.always_on_top = !s.always_on_top),
+            Pause => self.set_rendering_paused(!self.rendering_paused),
+            PopOut => settings.edit(|s| {
+                let popout = s.visuals.popout_mut(kind);
+                popout.popped_out = !popout.popped_out;
+            }),
+            ResetLayout => settings.edit(|s| s.visuals.reset_layout()),
+            Quit => return self.quit(),
+        }
+        Task::none()
+    }
+
     pub(super) fn pop_out_or_dock(&self, source_window: window::Id) {
         let (kind, popped_out) = match self.popout_windows.get(&source_window) {
             Some(popout) => (popout.kind(), false),

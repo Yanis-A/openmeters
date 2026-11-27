@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod appbar;
 #[cfg(windows)]
+mod context_menu;
+#[cfg(windows)]
 mod grab;
 mod message;
 #[cfg(windows)]

@@ -49,6 +49,12 @@ pub(super) enum Message {
     BarResizeStart,
     BarResizeMove(iced::Point),
     BarResizeEnd,
+    // The right-click menu's pick, for the visual it opened on (Windows).
+    #[cfg(windows)]
+    MenuPicked(
+        crate::domain::visuals::VisualKind,
+        Option<super::context_menu::MenuChoice>,
+    ),
     Quit,
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
@@ -163,10 +169,16 @@ pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
 
 fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
     match msg {
+        Message::Config(ConfigMessage::Quit) => return app.quit(),
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(kind)) => {
+            #[cfg(windows)]
+            return app.show_context_menu(kind);
+            #[cfg(not(windows))]
             return app.open_settings_window(kind);
         }
+        #[cfg(windows)]
+        Message::MenuPicked(kind, Some(choice)) => return app.on_menu_choice(kind, choice),
         Message::Visuals(visuals_msg) => {
             let manager = app.visual_manager.borrow();
             app.visuals_page.update(visuals_msg, &manager);

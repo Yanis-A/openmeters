@@ -18,9 +18,7 @@ use crate::ui::widgets::{
 use crate::visuals::registry::VisualManager;
 use iced::alignment::Vertical;
 use iced::widget::text::IntoFragment;
-use iced::widget::{
-    Column, Grid, Space, Text, column, container, pick_list, row, text, text_input,
-};
+use iced::widget::{Column, Grid, Text, column, container, pick_list, row, text, text_input};
 use iced::{Color, Element, Length};
 use std::sync::Arc;
 
@@ -68,6 +66,9 @@ pub enum ConfigMessage {
     VisualFrameRateChanged(VisualFrameRate),
     DecorationsToggled(bool),
     AlwaysOnTopToggled(bool),
+    ResetLayout,
+    // Handled by the app, which owns the windows.
+    Quit,
     BarModeToggled(bool),
     BarAlignmentChanged(BarAlignment),
     BarHeightChanged(u32),
@@ -169,6 +170,8 @@ impl ConfigPage {
             }
             ConfigMessage::DecorationsToggled(value) => settings.edit(|s| s.decorations = value),
             ConfigMessage::AlwaysOnTopToggled(value) => settings.edit(|s| s.always_on_top = value),
+            ConfigMessage::ResetLayout => settings.edit(|s| s.visuals.reset_layout()),
+            ConfigMessage::Quit => {}
             ConfigMessage::BarModeToggled(value) => settings.edit(|s| s.bar.enabled = value),
             ConfigMessage::BarAlignmentChanged(value) => {
                 settings.edit(|s| s.bar.alignment = value);
@@ -330,11 +333,16 @@ impl ConfigPage {
         let frame_rate = pick("Frame rate", VisualFrameRate::ALL, frame_rate, FrameRate);
         let decorations = toggle("Window decorations", data.decorations, Decorations);
         let on_top = toggle("Always on top", data.always_on_top, OnTop);
+        let actions = row![
+            action_button("Reset layout", Some(ConfigMessage::ResetLayout)),
+            action_button("Quit (q, q)", Some(ConfigMessage::Quit)),
+        ]
+        .spacing(theme::CONTROL_GAP);
         card(
             "Global",
             form!(
                 split(frame_rate, decorations).align_y(Vertical::Center);
-                split(on_top, Space::new());
+                split(on_top, actions).align_y(Vertical::Center);
             ),
         )
     }
