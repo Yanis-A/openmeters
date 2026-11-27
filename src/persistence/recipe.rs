@@ -7,12 +7,13 @@
 //! bands (low / mid / high) and signals (loudness danger, correlation) carry
 //! audio meaning; the rest is decor. The `audio` style keeps those meanings
 //! in their conventional colours and dresses only the decor; the `design`
-//! style derives everything from the accent, keeping quiet / loud and the
-//! three bands apart.
+//! style uses the theme's own colours only (background, accents, and the
+//! light or dark far end), keeping quiet / loud and the three bands apart.
+//! The danger colour is the one exception: a warning must stand out.
 
 use super::palette::{ColorSetting, PaletteSettings};
 use crate::domain::visuals::VisualKind;
-use crate::util::color::{from_hsv, lerp_color, to_hsv, with_alpha};
+use crate::util::color::{lerp_color, to_hsv, with_alpha};
 use crate::visuals::palettes::Palette;
 use iced::Color;
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,6 @@ const HEAT_ON_LIGHT: [Color; 5] = [
 ];
 const DANGER: Color = Color::from_rgb8(0xFF, 0x5C, 0x4F);
 const DANGER_NEAR_RED: Color = Color::from_rgb8(0xFF, 0xD2, 0x3F);
-const BAND_SPREAD: f32 = 60.0;
 
 /// Relative luminance, 0 (black) to 1 (white).
 fn luminance(color: Color) -> f32 {
@@ -90,11 +90,6 @@ fn is_light(color: Color) -> bool {
 // `to_hsv` gives hue in turns (0..1).
 fn hue_degrees(color: Color) -> f32 {
     to_hsv(color, [0.0; 3])[0] * 360.0
-}
-
-fn rotate_hue(color: Color, degrees: f32) -> Color {
-    let [h, s, v] = to_hsv(color, [0.0; 3]);
-    from_hsv([(h + degrees / 360.0).rem_euclid(1.0), s, v], color.a)
 }
 
 fn hue_distance(a: f32, b: f32) -> f32 {
@@ -131,15 +126,33 @@ impl Ink {
         lerp_color(self.background, self.ink, t)
     }
 
-    /// Quiet to loud: background, then accent, then ink; lightness keeps rising.
+    /// Whether `colors` keep moving away from the background, quiet to loud.
+    fn rises(&self, colors: &[Color]) -> bool {
+        const TOLERANCE: f32 = 0.02;
+        colors.windows(2).all(|pair| {
+            let (a, b) = (luminance(pair[0]), luminance(pair[1]));
+            if self.light {
+                b <= a + TOLERANCE
+            } else {
+                b >= a - TOLERANCE
+            }
+        })
+    }
+
+    /// Quiet to loud: background, then accents, then ink; lightness keeps rising.
+    /// A custom ramp (FL Studio's waveform colours) is used only if it rises too:
+    /// one that turns pale halfway hides the difference between quiet and loud.
     fn ramp(&self, recipe: &ThemeRecipe) -> [Color; 5] {
         if !recipe.ramp.is_empty() {
             let at = |t: f32| sample(&recipe.ramp, t);
             let positions = Palette::for_kind(VisualKind::Spectrogram).default_positions;
-            return std::array::from_fn(|i| match i {
+            let custom: [Color; 5] = std::array::from_fn(|i| match i {
                 0 => Color::TRANSPARENT,
                 _ => at(positions[i]),
             });
+            if self.rises(&custom[1..]) {
+                return custom;
+            }
         }
         let second = self
             .accent2
@@ -159,16 +172,13 @@ impl Ink {
         ]
     }
 
-    /// Three bands around the accent, far enough apart to tell.
+    /// Low, mid and high from the theme's own colours: the accents and the far end,
+    /// or, with one accent, a deep and a full accent and the far end.
     fn bands(&self) -> [Color; 3] {
-        match self.accent2 {
-            Some(second) => [self.accent, second, rotate_hue(self.accent, -BAND_SPREAD)],
-            None => [
-                rotate_hue(self.accent, -BAND_SPREAD),
-                self.accent,
-                rotate_hue(self.accent, BAND_SPREAD),
-            ],
-        }
+        let second = self
+            .accent2
+            .unwrap_or_else(|| lerp_color(self.background, self.accent, 0.55));
+        [self.accent, second, self.ink]
     }
 
     /// A warning colour that never blends into the accent.
@@ -347,12 +357,36 @@ mod tests {
     }
 
     #[test]
-    fn design_bands_are_far_apart() {
+    fn design_bands_use_only_the_theme_colours() {
         let ink = Ink::new(&presets()[1].1);
-        let hues: Vec<f32> = ink.bands().iter().copied().map(hue_degrees).collect();
-        for (a, b) in [(0, 1), (1, 2), (0, 2)] {
-            assert!(hue_distance(hues[a], hues[b]) >= 30.0, "{hues:?}");
-        }
+        let [low, mid, high] = ink.bands();
+        assert_eq!((low, Some(mid), high), (ink.accent, ink.accent2, ink.ink));
+        assert!(low != mid && mid != high && low != high);
+    }
+
+    #[test]
+    fn a_custom_ramp_that_turns_pale_midway_gives_way() {
+        let stop = |position, rgb: u32| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            RampStop {
+                position,
+                color: Color::from_rgb8(r, g, b).into(),
+            }
+        };
+        // FL Studio's Sytrus waveform colours: near white at 47 %, then darker.
+        let mut sytrus = recipe(0x2B3134, 0xFDA73F, Some(0x3FA7FD), ThemeStyle::Design);
+        sytrus.ramp = vec![
+            stop(0.0, 0x47207F),
+            stop(0.15, 0x6774C9),
+            stop(0.3, 0x8B8BE0),
+            stop(0.475, 0xCAF1F1),
+            stop(0.9, 0xA0B581),
+            stop(1.0, 0x916069),
+        ];
+        let ink = Ink::new(&sytrus);
+        let ramp = ink.ramp(&sytrus);
+        assert!(ink.rises(&ramp[1..]));
+        assert_eq!(ramp[4], ink.ink);
     }
 
     #[test]

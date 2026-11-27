@@ -67,7 +67,7 @@ Colours sort by role:
 | Role | Where | `audio` style | `design` style |
 |---|---|---|---|
 | Intensity ramp | spectrogram, spectrum | conventional heat ramp | background → accent → white, lightness rising |
-| Bands | waveform, stereometer (low/mid/high) | red / green / blue family | three hues around the accent, at least 60° apart |
+| Bands | waveform, stereometer (low/mid/high) | red / green / blue family | the theme's own colours: accent, second accent, far end |
 | Signals | loudness danger, correlation ± | conventional | kept distinct from the accent |
 | Decor | background, traces, grids, text | from the recipe | from the recipe |
 
