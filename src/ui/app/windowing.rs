@@ -101,9 +101,24 @@ fn open_base_window(
         decorations,
         // Keep one alpha mode across base windows; visual windows need it for background opacity.
         transparent: true,
+        icon: window_icon(),
         ..Default::default()
     });
     (id, task.discard())
+}
+
+// Windows shows a generic icon in the title bar and taskbar unless the window sets one;
+// Linux desktops take it from the .desktop entry.
+#[cfg(windows)]
+fn window_icon() -> Option<window::Icon> {
+    const SIZE: u32 = 64;
+    const RGBA: &[u8] = include_bytes!("../../../packaging/windows/openmeters-64.rgba");
+    window::icon::from_rgba(RGBA.to_vec(), SIZE, SIZE).ok()
+}
+
+#[cfg(not(windows))]
+fn window_icon() -> Option<window::Icon> {
+    None
 }
 
 pub(super) fn open_tool_base_window(use_layershell: bool) -> (window::Id, Task<Message>) {
