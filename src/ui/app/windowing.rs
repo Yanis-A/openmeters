@@ -405,6 +405,18 @@ impl UiApp {
         .clone()
     }
 
+    /// Reads the refresh rate of the monitor the main window is on.
+    #[cfg(windows)]
+    pub(super) fn query_display_interval(&self, id: window::Id) -> Task<Message> {
+        if Some(id) != self.main_window.id() {
+            return Task::none();
+        }
+        window::run(id, |handle| {
+            hwnd(handle).and_then(super::monitors::refresh_interval)
+        })
+        .map(Message::DisplayInterval)
+    }
+
     /// Opens the right-click menu for `kind`, on the window that shows it.
     #[cfg(windows)]
     pub(super) fn show_context_menu(&self, kind: VisualKind) -> Task<Message> {

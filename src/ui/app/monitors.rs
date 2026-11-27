@@ -16,12 +16,15 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, LUID, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
+    HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::BOOL;
+use windows::core::PCWSTR;
 
 const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 const BUILT_IN_NAME: &str = "Built-in display";
@@ -206,6 +209,30 @@ fn unique_names(names: Vec<String>) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// How often the monitor showing `hwnd` refreshes.
+pub(super) fn refresh_interval(hwnd: isize) -> Option<Duration> {
+    // SAFETY: plain queries on a live window and its monitor; the structs carry their sizes.
+    unsafe {
+        let monitor = MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &raw mut info.monitorInfo).as_bool() {
+            return None;
+        }
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let device = PCWSTR(info.szDevice.as_ptr());
+        if !EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+            return None;
+        }
+        // 0 and 1 mean "the hardware default".
+        let hertz = mode.dmDisplayFrequency;
+        (hertz > 1).then(|| Duration::from_secs_f64(1.0 / f64::from(hertz)))
+    }
 }
 
 /// Announces monitors as bar outputs, then their changes, from a background thread.

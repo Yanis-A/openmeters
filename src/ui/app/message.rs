@@ -55,6 +55,9 @@ pub(super) enum Message {
         crate::domain::visuals::VisualKind,
         Option<super::context_menu::MenuChoice>,
     ),
+    // The main window's display refreshes at this interval (Windows).
+    #[cfg(windows)]
+    DisplayInterval(Option<std::time::Duration>),
     // A full-screen application covered or uncovered the bar (Windows).
     #[cfg(windows)]
     BarCovered,
@@ -64,6 +67,8 @@ pub(super) enum Message {
     Quit,
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowMoved(window::Id),
     Settings(window::Id, SettingsMessage),
     SettingsScrolled(ScrollEvent),
 }
@@ -131,6 +136,12 @@ pub(super) fn app_event(
             Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window_id)),
             Event::Window(window::Event::Resized(size)) => {
                 Some(Message::WindowResized(window_id, size))
+            }
+            // Another monitor may refresh at another rate.
+            Event::Window(window::Event::Moved(_) | window::Event::Opened { .. })
+                if cfg!(windows) =>
+            {
+                Some(Message::WindowMoved(window_id))
             }
             _ => None,
         };
@@ -216,6 +227,12 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         #[cfg(windows)]
         Message::BarCovered => app.sync_frame_pause(),
         #[cfg(windows)]
+        Message::DisplayInterval(interval) => {
+            app.frames.borrow_mut().set_display_interval(interval);
+        }
+        #[cfg(windows)]
+        Message::WindowMoved(id) => return app.query_display_interval(id),
+        #[cfg(windows)]
         Message::FlActiveTheme(theme) => {
             let name = crate::persistence::settings::ThemeName::new(super::FL_ACTIVE_THEME);
             if let Some(name) = name
@@ -254,6 +271,9 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         {
             return app.recreate_main_window();
         }
+        // The bar is placed now, on the monitor whose refresh rate paces it.
+        #[cfg(windows)]
+        Message::BarWindowOutput(window, _) => return app.query_display_interval(window),
         Message::WindowClosed(window) => return app.on_window_closed(window),
         Message::Settings(window_id, settings_msg) => {
             if let Some((wid, panel)) = app.settings_window.as_mut()
@@ -264,6 +284,8 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         Message::SettingsScrolled(event) => app.settings_scroll.update(event),
         Message::WindowResized(id, size) => return app.handle_window_resize(id, size),
+        #[cfg(not(windows))]
+        Message::WindowMoved(_) => {}
         _ => {}
     }
     Task::none()

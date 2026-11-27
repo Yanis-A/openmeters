@@ -101,6 +101,10 @@ pub(in crate::ui) struct FrameCoordinator {
     next_frame: Option<Instant>,
     heartbeat: FrameHeartbeat,
     can_quiesce: bool,
+    // The display's refresh interval, where the platform says it (Windows). There,
+    // asking for the next frame right away keeps the window always due for a repaint,
+    // and Windows repaints other windows only when none is due: they froze.
+    display_interval: Option<Duration>,
 }
 
 impl FrameCoordinator {
@@ -112,6 +116,16 @@ impl FrameCoordinator {
             next_frame: None,
             heartbeat: FrameHeartbeat::default(),
             can_quiesce: false,
+            display_interval: None,
+        }
+    }
+
+    /// Paces display-rate frames on a timer at `interval`, or as fast as presented without.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(in crate::ui) fn set_display_interval(&mut self, interval: Option<Duration>) {
+        if self.display_interval != interval {
+            self.display_interval = interval;
+            self.reset_clock();
         }
     }
 
@@ -127,7 +141,7 @@ impl FrameCoordinator {
         if self.heartbeat.suspended() {
             return RedrawRequest::Wait;
         }
-        let Some(interval) = self.rate.interval() else {
+        let Some(interval) = self.rate.interval().or(self.display_interval) else {
             if display_frame_due(self.owner, window, is_main, now) {
                 self.owner = Some((window, now));
                 if self.advance(now) {
