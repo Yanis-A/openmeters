@@ -24,13 +24,15 @@ const ACCENT_PRIMARY: Color = Color::from_rgba(0.157, 0.157, 0.157, 1.0);
 const ACCENT_SUCCESS: Color = Color::from_rgba(0.478, 0.557, 0.502, 1.0);
 const ACCENT_DANGER: Color = Color::from_rgba(0.557, 0.478, 0.478, 1.0);
 
-// The settings window: soft charcoal, lighter cards, off-white text and one
-// calm accent, rather than pure black and white, which tired the eye.
+// The settings window: soft charcoal, lighter cards, off-white text, a muted
+// grey for secondary text and a light neutral grey to mark what is selected or
+// on, rather than pure black and white, which tired the eye.
 const TOOL_THEME: &str = "OpenMeters Settings";
 const TOOL_BACKGROUND: Color = Color::from_rgb8(0x1C, 0x1D, 0x21);
 const TOOL_SURFACE: Color = Color::from_rgb8(0x26, 0x28, 0x2D);
 const TOOL_TEXT: Color = Color::from_rgb8(0xE4, 0xE6, 0xEB);
-const TOOL_ACCENT: Color = Color::from_rgb8(0x5B, 0x8D, 0xEF);
+const TOOL_MUTED: Color = Color::from_rgb8(0x9A, 0xA0, 0xA8);
+const TOOL_ACCENT: Color = Color::from_rgb8(0xC4, 0xC8, 0xCE);
 const TOOL_RADIUS: f32 = 6.0;
 
 /// Fallback, visual and tool window themes. The settings window keeps its own
@@ -52,6 +54,8 @@ fn tool_theme() -> Theme {
         let mut extended = Extended::generate(base);
         extended.background.weak.color = TOOL_SURFACE;
         extended.background.weak.text = TOOL_TEXT;
+        // Notes, headings and chips read in this; generated, it was near the background.
+        extended.secondary.weak.text = TOOL_MUTED;
         extended
     })
 }
@@ -117,6 +121,13 @@ pub fn button_style(theme: &Theme, selected: bool, status: button::Status) -> bu
     let palette = theme.extended_palette();
     let base = if selected {
         palette.primary.base.color
+    } else if radius(theme) > 0.0 {
+        // Raised off the card, so a button reads as one without a border.
+        lerp_color(
+            palette.background.weak.color,
+            palette.background.base.text,
+            0.08,
+        )
     } else {
         palette.background.weak.color
     };

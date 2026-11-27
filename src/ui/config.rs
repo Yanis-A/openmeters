@@ -18,11 +18,10 @@ use crate::ui::widgets::{
 use crate::visuals::registry::VisualManager;
 use iced::alignment::Vertical;
 use iced::widget::text::IntoFragment;
-use iced::widget::{Column, Grid, Text, column, container, pick_list, row, text, text_input};
+use iced::widget::{Column, Text, column, container, pick_list, row, text, text_input};
 use iced::{Color, Element, Length};
 use std::sync::Arc;
 
-const GRID_COLUMNS: usize = 2;
 const SIDEBAR_WIDTH: f32 = 170.0;
 
 /// The pages of the settings window.
@@ -741,17 +740,20 @@ fn note<'a>(content: impl IntoFragment<'a>) -> Text<'a> {
         .style(theme::weak_text_style)
 }
 
+/// On/off switches, two per row. Each message already flips its item.
 fn toggle_grid<'a>(
     items: impl Iterator<Item = (String, bool, ConfigMessage)>,
-) -> Grid<'a, ConfigMessage> {
-    let buttons = items.map(|(name, enabled, message)| {
-        let state = if enabled { "enabled" } else { "disabled" };
-        selectable_button(format!("{name} ({state})"), enabled, message).into()
-    });
-    Grid::with_children(buttons)
-        .columns(GRID_COLUMNS)
-        .spacing(6)
-        .height(Length::Shrink)
+) -> Column<'a, ConfigMessage> {
+    let switches: Vec<Element<'a, ConfigMessage>> = items
+        .map(|(name, enabled, message)| toggle(name, enabled, move |_| message.clone()).into())
+        .collect();
+    let mut rows = column![].spacing(theme::CONTROL_GAP);
+    let mut switches = switches.into_iter();
+    while let Some(left) = switches.next() {
+        let right: Element<'a, ConfigMessage> = switches.next().unwrap_or_else(|| text("").into());
+        rows = rows.push(split(left, right));
+    }
+    rows
 }
 
 fn recipe_defaults() -> [Color; 3] {

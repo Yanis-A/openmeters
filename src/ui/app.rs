@@ -201,7 +201,8 @@ impl UiApp {
             held_shortcut: None,
         };
         let restore_popouts = app.sync_visual_windows(&data, &data);
-        (app, Task::batch([open_task, restore_popouts]))
+        let preview = app.preview_settings_page();
+        (app, Task::batch([open_task, restore_popouts, preview]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -236,6 +237,31 @@ impl UiApp {
             subs.push(Subscription::run_with(deadline, toast_timer).map(|()| Message::Refresh));
         }
         Subscription::batch(subs)
+    }
+
+    /// Development builds only: `OPENMETERS_SETTINGS_PAGE` (general, audio, bar,
+    /// appearance, or a visual's name) opens the settings window on that page at
+    /// start, to look at a page without driving the mouse.
+    fn preview_settings_page(&mut self) -> Task<Message> {
+        #[cfg(debug_assertions)]
+        if let Ok(name) = std::env::var("OPENMETERS_SETTINGS_PAGE") {
+            use crate::domain::visuals::VisualKind;
+            use crate::ui::config::ConfigTab;
+            let tab = match name.to_lowercase().as_str() {
+                "general" => Some(ConfigTab::General),
+                "audio" => Some(ConfigTab::Audio),
+                "bar" => Some(ConfigTab::Bar),
+                "appearance" => Some(ConfigTab::Appearance),
+                other => VisualKind::ALL
+                    .iter()
+                    .find(|kind| kind.label().to_lowercase().starts_with(other))
+                    .map(|&kind| ConfigTab::Visual(kind)),
+            };
+            if let Some(tab) = tab {
+                return self.show_tab(tab);
+            }
+        }
+        Task::none()
     }
 
     fn visuals_active(&self) -> bool {
