@@ -22,9 +22,10 @@ const EXTENSION: &str = "flstheme";
 /// The file FL Studio keeps the active theme in.
 const CURRENT_STEM: &str = "__current";
 const RAMP_STOPS: usize = 6;
-// FL Studio's panels: dark blue-grey, or its light themes' pale grey.
-const DARK_BASE: Color = Color::from_rgb8(0x1F, 0x26, 0x2C);
-const LIGHT_BASE: Color = Color::from_rgb8(0xE8, 0xEB, 0xEE);
+// FL Studio's top bar when it cannot be read off FL's window: its dark
+// themes' blue-grey, or its light themes' off-white.
+const DARK_BASE: Color = Color::from_rgb8(0x2B, 0x31, 0x34);
+const LIGHT_BASE: Color = Color::from_rgb8(0xF0, 0xF0, 0xF0);
 
 fn parse(text: &str) -> HashMap<&str, &str> {
     text.lines()
@@ -170,6 +171,13 @@ pub fn find() -> FlThemes {
     FlThemes {
         active: active_theme(&image_line, &shared),
         saved,
+    }
+}
+
+/// Sets the background of an imported theme, e.g. to the colour FL Studio shows.
+pub fn set_background(theme: &mut ThemeFile, color: Color) {
+    if let Some(recipe) = &mut theme.recipe {
+        recipe.background = color.into();
     }
 }
 

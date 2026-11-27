@@ -6,6 +6,8 @@ mod appbar;
 #[cfg(windows)]
 mod context_menu;
 #[cfg(windows)]
+mod fl_sample;
+#[cfg(windows)]
 mod fl_theme;
 #[cfg(windows)]
 mod grab;
@@ -50,6 +52,12 @@ use windowing::layershell_available;
 use windowing::{APP_ID, BarResizeState, MainWindow, open_main_window, open_tool_base_window};
 
 const TOAST_DISPLAY_DURATION: Duration = Duration::from_secs(2);
+/// The colour of FL Studio's top bar, if FL is open (Windows).
+#[cfg(windows)]
+pub(in crate::ui) fn fl_toolbar_color() -> Option<iced::Color> {
+    fl_sample::toolbar_color()
+}
+
 /// The theme Follow FL Studio keeps in step with FL Studio's active theme.
 #[cfg(windows)]
 const FL_ACTIVE_THEME: &str = "FL Studio (active)";

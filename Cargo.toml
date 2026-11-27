@@ -10,7 +10,8 @@ repository = "https://github.com/httpsworldview/openmeters"
 readme = "README.md"
 
 [lints.rust]
-# Only the Windows AppBar, monitor and Alt + drag modules opt back in, for Win32 calls.
+# Only the Windows-only Win32 modules (AppBar, monitors, Alt + drag, menu, FL sampling)
+# opt back in.
 unsafe_code = "deny"
 
 [dependencies]
@@ -59,11 +60,13 @@ sysinfo = { version = "0.40.4", default-features = false, features = [ "system" 
 notify = { version = "9.0.0", default-features = false }
 # FL Studio theme import: where FL keeps its active theme and folders.
 winreg = "0.56.0"
-# Bar mode (AppBar, monitor names) and Alt + drag. Same version as wasapi uses.
+# Bar mode (AppBar, monitor names), Alt + drag, FL Studio's toolbar colour.
+# Same version as wasapi uses.
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Devices_Display",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

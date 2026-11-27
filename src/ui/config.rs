@@ -559,7 +559,13 @@ impl ConfigPage {
                 format!("FL - {name}"),
             ),
         };
-        let theme = path.and_then(|path| flstudio::load(&path, &name));
+        let mut theme = path.and_then(|path| flstudio::load(&path, &name));
+        // FL shows the active theme: its real top bar colour beats any estimate.
+        if self.fl_choice == FlChoice::Active
+            && let (Some(theme), Some(color)) = (theme.as_mut(), crate::ui::app::fl_toolbar_color())
+        {
+            flstudio::set_background(theme, color);
+        }
         if let (Some(theme), Some(name)) = (theme, ThemeName::new(&name)) {
             self.settings.import_theme(name, theme);
             self.refresh_theme_choices();
