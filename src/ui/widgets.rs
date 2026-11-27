@@ -38,7 +38,7 @@ pub(super) fn fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'
 }
 
 pub(super) fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
-    fill(content).padding(16).style(theme::weak_container)
+    fill(content).padding(16).style(theme::page_container)
 }
 
 pub(super) fn clipped_text<'a, M: 'a>(

@@ -12,8 +12,8 @@ use crate::visuals::render::common::border_color;
 pub use crate::visuals::palettes::{BG_BASE, Palette, background};
 
 pub const SMALL_TEXT_SIZE: f32 = 11.0;
-pub const BODY_TEXT_SIZE: f32 = 12.0;
-pub const TITLE_TEXT_SIZE: f32 = 14.0;
+pub const BODY_TEXT_SIZE: f32 = 13.0;
+pub const TITLE_TEXT_SIZE: f32 = 15.0;
 pub const CONTROL_GAP: f32 = 8.0;
 pub const SECTION_GAP: f32 = 12.0;
 
@@ -24,10 +24,53 @@ const ACCENT_PRIMARY: Color = Color::from_rgba(0.157, 0.157, 0.157, 1.0);
 const ACCENT_SUCCESS: Color = Color::from_rgba(0.478, 0.557, 0.502, 1.0);
 const ACCENT_DANGER: Color = Color::from_rgba(0.557, 0.478, 0.478, 1.0);
 
-/// Fallback, visual and tool window themes. Tool windows (configuration, settings) stay
-/// neutral whatever the theme, so they always read clearly.
+// The settings window: soft charcoal, lighter cards, off-white text and one
+// calm accent, rather than pure black and white, which tired the eye.
+const TOOL_THEME: &str = "OpenMeters Settings";
+const TOOL_BACKGROUND: Color = Color::from_rgb8(0x1C, 0x1D, 0x21);
+const TOOL_SURFACE: Color = Color::from_rgb8(0x26, 0x28, 0x2D);
+const TOOL_TEXT: Color = Color::from_rgb8(0xE4, 0xE6, 0xEB);
+const TOOL_ACCENT: Color = Color::from_rgb8(0x5B, 0x8D, 0xEF);
+const TOOL_RADIUS: f32 = 6.0;
+
+/// Fallback, visual and tool window themes. The settings window keeps its own
+/// neutral look whatever the theme, so it always reads clearly.
 pub fn window_themes(background: Color) -> [Theme; 3] {
-    [BG_BASE, background, BG_BASE].map(theme)
+    [theme(BG_BASE), theme(background), tool_theme()]
+}
+
+fn tool_theme() -> Theme {
+    let palette = palette::Palette {
+        background: TOOL_BACKGROUND,
+        text: TOOL_TEXT,
+        primary: TOOL_ACCENT,
+        success: ACCENT_SUCCESS,
+        warning: ACCENT_SUCCESS,
+        danger: ACCENT_DANGER,
+    };
+    Theme::custom_with_fn(TOOL_THEME, palette, |base| {
+        let mut extended = Extended::generate(base);
+        extended.background.weak.color = TOOL_SURFACE;
+        extended.background.weak.text = TOOL_TEXT;
+        extended
+    })
+}
+
+/// Rounded corners in the settings window; the meters keep square ones.
+fn radius(theme: &Theme) -> f32 {
+    if theme.to_string() == TOOL_THEME {
+        TOOL_RADIUS
+    } else {
+        0.0
+    }
+}
+
+/// The window behind the cards.
+pub fn page_container(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style::default()
+        .background(palette.background.base.color)
+        .color(palette.background.base.text)
 }
 
 fn theme(background: Color) -> Theme {
@@ -58,9 +101,15 @@ fn palette(background: Color) -> palette::Palette {
 }
 
 pub fn border(theme: &Theme, emphasized: bool) -> Border {
+    let width = if radius(theme) > 0.0 && !emphasized {
+        0
+    } else {
+        1
+    };
     Border::default()
         .color(border_color(theme, emphasized))
-        .width(1)
+        .width(width)
+        .rounded(radius(theme))
 }
 
 pub fn button_style(theme: &Theme, selected: bool, status: button::Status) -> button::Style {
