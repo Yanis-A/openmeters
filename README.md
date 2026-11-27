@@ -4,6 +4,13 @@
 
 Fast and professional audio metering for Linux.
 
+> [!NOTE]
+> **This is an unofficial Windows port** (branch `windows-port`). The
+> upstream project is Linux-only by design and does not support
+> Windows; please do not report Windows issues upstream. All the DSP,
+> visuals and UI are upstream's work, unchanged; only the platform
+> layer differs. See [Windows](#windows) below.
+
 ## Features
 
 Everything below describes behavior implemented thus far. If you have
@@ -135,6 +142,47 @@ OpenMeters from source. I cannot guarantee OpenMeters will work on
 every distribution, although it is designed to stay fairly
 distro-agnostic. If you have trouble getting it running, please open
 an issue and I will try to help.
+
+### Windows
+
+The Windows port replaces the Linux platform layer and keeps everything
+else:
+
+| Linux | Windows |
+|---|---|
+| PipeWire capture | WASAPI loopback capture (`src/infra/wasapi/`) |
+| Per-application capture | Process loopback per application, summed (Windows 10 2004 or newer) |
+| Device capture | Any output (by loopback) or input endpoint |
+| Settings in `$XDG_CONFIG_HOME/openmeters` | Settings in `%APPDATA%\openmeters` |
+| inotify live reload | `ReadDirectoryChangesW` live reload |
+| Vulkan / GL rendering | DirectX 12 (WARP software fallback) |
+| Wayland layer-shell bar mode | Not available |
+
+Known differences:
+
+- In **Applications** mode, while no running application is disabled,
+  the default output is captured as a whole (system sounds included).
+  Disabling one switches to one process loopback per enabled
+  application.
+- New applications and device changes are picked up within a second.
+- DirectX 12 swap chains are opaque, so a transparent background color
+  renders opaque.
+- Audio that bypasses the Windows mixer (ASIO, exclusive mode) cannot be
+  captured.
+
+To build it, install [rustup](https://rustup.rs/) with the MSVC
+toolchain (Visual Studio Build Tools, "Desktop development with C++"),
+then:
+
+```powershell
+git clone -b windows-port <this fork>
+cd openmeters
+cargo build --release
+```
+
+The binary is `target\release\openmeters.exe`. Run with
+`$env:RUST_LOG="openmeters=debug"` and a debug build (`cargo run`) to see
+capture logs in the console.
 
 ### Building from source
 

@@ -8,6 +8,10 @@ mod schema;
 mod store;
 mod theme;
 mod visuals;
+#[cfg(unix)]
+mod watch;
+#[cfg(windows)]
+#[path = "persistence/watch_windows.rs"]
 mod watch;
 
 use std::{
@@ -46,9 +50,32 @@ impl PendingWrite {
         Ok(Self { temp, target })
     }
 
+    #[cfg(not(windows))]
     fn commit(self) -> io::Result<()> {
         self.temp
             .persist(&self.target)
+            .map(|_| ())
+            .map_err(|err| err.error)
+    }
+
+    // Windows refuses to replace a file while another handle reads it (a reload, an
+    // editor, an antivirus scan), so the rename is retried briefly before giving up.
+    #[cfg(windows)]
+    fn commit(self) -> io::Result<()> {
+        const ATTEMPTS: u32 = 20;
+        const BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
+        let mut temp = self.temp;
+        for _ in 1..ATTEMPTS {
+            match temp.persist(&self.target) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.error.kind() == io::ErrorKind::PermissionDenied => {
+                    temp = err.file;
+                    std::thread::sleep(BACKOFF);
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+        temp.persist(&self.target)
             .map(|_| ())
             .map_err(|err| err.error)
     }

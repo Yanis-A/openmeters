@@ -3,7 +3,7 @@
 
 use crate::domain::routing::{CaptureMode, StreamIdentity};
 use crate::domain::visuals::VisualKind;
-use crate::infra::pipewire::{CaptureControl, CaptureView};
+use crate::infra::capture::{CaptureControl, CaptureView};
 use crate::persistence::settings::{
     BUILTIN_THEME, BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName,
     VisualFrameRate, clamp_bar_height,
@@ -24,7 +24,14 @@ use std::sync::Arc;
 
 const GRID_COLUMNS: usize = 2;
 const MAX_DEVICE_NAME_LEN: usize = 48;
+#[cfg(target_os = "linux")]
 const REGISTRY_UNAVAILABLE_MESSAGE: &str = "PipeWire unavailable; reconnecting...";
+#[cfg(windows)]
+const REGISTRY_UNAVAILABLE_MESSAGE: &str = "Windows audio unavailable; reconnecting...";
+#[cfg(target_os = "linux")]
+const DEFAULT_DEVICE_LABEL: &str = "Default sink";
+#[cfg(windows)]
+const DEFAULT_DEVICE_LABEL: &str = "Default output";
 
 #[derive(Clone, PartialEq, Eq)]
 struct DeviceOption {
@@ -394,7 +401,7 @@ impl ConfigPage {
     fn device_choices(&self, view: &CaptureView) -> Vec<DeviceOption> {
         let mut choices = vec![DeviceOption {
             label: Arc::from(format!(
-                "Default sink - {}",
+                "{DEFAULT_DEVICE_LABEL} - {}",
                 view.default_sink.as_deref().unwrap_or("(none)")
             )),
             selection: None,

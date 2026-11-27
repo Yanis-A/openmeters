@@ -15,6 +15,18 @@ use std::{
 };
 use tracing::warn;
 
+#[cfg(windows)]
+fn config_dir() -> PathBuf {
+    // %APPDATA%\openmeters, the roaming per-user settings folder.
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join("AppData").join("Roaming")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("openmeters")
+}
+
+#[cfg(not(windows))]
 fn config_dir() -> PathBuf {
     // XDG: an empty or relative value is invalid and means unset.
     std::env::var_os("XDG_CONFIG_HOME")

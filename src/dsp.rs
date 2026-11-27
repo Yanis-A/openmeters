@@ -38,6 +38,8 @@ pub enum ChannelPosition {
     FrontRightCenter,
     RearCenter,
     Mono,
+    // Only PipeWire reports auxiliary channels.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Aux(u8),
     #[default]
     Unknown,
@@ -142,6 +144,7 @@ impl ChannelLayout {
         })
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn positions(&self) -> &[ChannelPosition] {
         &self.positions[..self.channels]
     }
