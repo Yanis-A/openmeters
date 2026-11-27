@@ -6,12 +6,12 @@
 //! A `.flstheme` file is `key=value` lines. Colours are 32-bit integers read as
 //! `0xAARRGGBB` ("Dark orange" decodes to orange, "Light cherry" to pink). The
 //! file shifts FL's own skin rather than naming its panel colour, so the
-//! background is picked light or dark from its `Lightness`.
+//! background is FL's own blue-grey, dark or light from its `Lightness`.
+//! (Tinting it with the accent turned an orange theme brown.)
 
 use super::palette::ColorSetting;
 use super::recipe::{RampStop, ThemeRecipe, ThemeStyle};
 use super::theme::ThemeFile;
-use crate::util::color::lerp_color;
 use iced::Color;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -22,8 +22,9 @@ const EXTENSION: &str = "flstheme";
 /// The file FL Studio keeps the active theme in.
 const CURRENT_STEM: &str = "__current";
 const RAMP_STOPS: usize = 6;
-const DARK_BASE: Color = Color::from_rgb8(0x16, 0x19, 0x1D);
-const LIGHT_BASE: Color = Color::from_rgb8(0xF5, 0xF5, 0xF5);
+// FL Studio's panels: dark blue-grey, or its light themes' pale grey.
+const DARK_BASE: Color = Color::from_rgb8(0x1F, 0x26, 0x2C);
+const LIGHT_BASE: Color = Color::from_rgb8(0xE8, 0xEB, 0xEE);
 
 fn parse(text: &str) -> HashMap<&str, &str> {
     text.lines()
@@ -68,8 +69,7 @@ pub fn theme_from(text: &str, name: &str) -> Option<ThemeFile> {
         .get("Lightness")
         .and_then(|value| value.parse::<i32>().ok())
         .is_some_and(|lightness| lightness > 0);
-    let base = if light { LIGHT_BASE } else { DARK_BASE };
-    let background: ColorSetting = lerp_color(base, accent, 0.05).into();
+    let background: ColorSetting = if light { LIGHT_BASE } else { DARK_BASE }.into();
     Some(ThemeFile {
         name: Some(name.to_owned()),
         author: Some("Imported from FL Studio".to_owned()),

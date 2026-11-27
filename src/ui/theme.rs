@@ -24,8 +24,10 @@ const ACCENT_PRIMARY: Color = Color::from_rgba(0.157, 0.157, 0.157, 1.0);
 const ACCENT_SUCCESS: Color = Color::from_rgba(0.478, 0.557, 0.502, 1.0);
 const ACCENT_DANGER: Color = Color::from_rgba(0.557, 0.478, 0.478, 1.0);
 
+/// Fallback, visual and tool window themes. Tool windows (configuration, settings) stay
+/// neutral whatever the theme, so they always read clearly.
 pub fn window_themes(background: Color) -> [Theme; 3] {
-    [BG_BASE, background, with_alpha(background, 1.0)].map(theme)
+    [BG_BASE, background, BG_BASE].map(theme)
 }
 
 fn theme(background: Color) -> Theme {

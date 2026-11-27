@@ -460,15 +460,19 @@ impl ConfigPage {
                 "In audio style instead:",
             ),
         };
-        let mut grid = Grid::new()
-            .columns(GRID_COLUMNS)
-            .spacing(theme::CONTROL_GAP);
-        for &kind in VisualKind::ALL {
+        let exception = |kind: VisualKind| {
             let on = recipe.exceptions.contains(&kind);
-            grid = grid.push(toggle(kind.label(), on, move |on| {
+            toggle(kind.label(), on, move |on| {
                 ConfigMessage::RecipeException(kind, on)
-            }));
-        }
+            })
+        };
+        // Two per row, like the other cards' controls.
+        let grid = column(VisualKind::ALL.chunks(2).map(|pair| match *pair {
+            [left, right] => split(exception(left), exception(right)).into(),
+            [single] => split(exception(single), text("")).into(),
+            _ => text("").into(),
+        }))
+        .spacing(theme::CONTROL_GAP);
         column![
             self.recipe_palette.view().map(ConfigMessage::RecipePalette),
             style,
