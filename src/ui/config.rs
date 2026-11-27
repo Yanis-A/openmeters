@@ -68,6 +68,13 @@ pub enum ConfigMessage {
     RecipePalette(PaletteEvent),
     RecipeStyle(ThemeStyle),
     RecipeException(VisualKind, bool),
+    // FL Studio themes (Windows): pick one, import it, or follow the active one.
+    #[cfg(windows)]
+    FlThemePicked(FlChoice),
+    #[cfg(windows)]
+    ImportFlTheme,
+    #[cfg(windows)]
+    FollowFlToggled(bool),
     VisualFrameRateChanged(VisualFrameRate),
     DecorationsToggled(bool),
     AlwaysOnTopToggled(bool),
@@ -92,6 +99,10 @@ pub struct ConfigPage {
     disclosure: Disclosure,
     bg_palette: PaletteEditor,
     recipe_palette: PaletteEditor,
+    #[cfg(windows)]
+    fl_themes: crate::persistence::flstudio::FlThemes,
+    #[cfg(windows)]
+    fl_choice: FlChoice,
     scroll: ScrollGlow,
     theme_choices: Vec<ThemeChoice>,
     save_theme_name: String,
@@ -108,6 +119,10 @@ impl ConfigPage {
             disclosure: Disclosure::default(),
             bg_palette: PaletteEditor::new(theme::background::PALETTE),
             recipe_palette: PaletteEditor::new(crate::visuals::palettes::recipe::PALETTE),
+            #[cfg(windows)]
+            fl_themes: crate::persistence::flstudio::find(),
+            #[cfg(windows)]
+            fl_choice: FlChoice::Active,
             scroll: ScrollGlow::default(),
             theme_choices,
             save_theme_name: String::new(),
@@ -220,6 +235,12 @@ impl ConfigPage {
                     }
                 }
             }),
+            #[cfg(windows)]
+            ConfigMessage::FlThemePicked(choice) => self.fl_choice = choice,
+            #[cfg(windows)]
+            ConfigMessage::ImportFlTheme => self.import_fl_theme(),
+            #[cfg(windows)]
+            ConfigMessage::FollowFlToggled(on) => settings.edit(|s| s.follow_fl_theme = on),
             ConfigMessage::VisualFrameRateChanged(rate) => {
                 settings.edit(|s| s.visual_frame_rate = rate);
             }
@@ -383,9 +404,14 @@ impl ConfigPage {
                 ]
                 .spacing(theme::CONTROL_GAP),
             };
+            #[cfg(windows)]
+            let fl_studio = Some(self.render_fl_studio());
+            #[cfg(not(windows))]
+            let fl_studio: Option<Column<'_, ConfigMessage>> = None;
             form!(
                 row![picker, save_btn].spacing(theme::CONTROL_GAP);
                 row![save_as_input, save_as_btn].spacing(theme::CONTROL_GAP);
+                fl_studio;
                 colors;
             )
         };
@@ -473,6 +499,67 @@ impl ConfigPage {
 
     pub(in crate::ui) fn refresh_theme_choices(&mut self) {
         self.theme_choices = self.settings.borrow().themes();
+        #[cfg(windows)]
+        {
+            self.fl_themes = crate::persistence::flstudio::find();
+        }
+    }
+
+    #[cfg(windows)]
+    fn render_fl_studio(&self) -> Column<'_, ConfigMessage> {
+        let mut choices = Vec::new();
+        if self.fl_themes.active.is_some() {
+            choices.push(FlChoice::Active);
+        }
+        choices.extend(self.fl_themes.saved.keys().cloned().map(FlChoice::Named));
+        if choices.is_empty() {
+            return column![note("No FL Studio themes found.")];
+        }
+        let selected = if choices.contains(&self.fl_choice) {
+            self.fl_choice.clone()
+        } else {
+            choices[0].clone()
+        };
+        let picker = pick_list(choices, Some(selected), ConfigMessage::FlThemePicked)
+            .text_size(theme::BODY_TEXT_SIZE)
+            .width(Length::Fill);
+        let import = action_button("Import", Some(ConfigMessage::ImportFlTheme)).padding([4, 8]);
+        let follow = self.settings.borrow().data.follow_fl_theme;
+        column![
+            row![
+                text("FL Studio").size(theme::BODY_TEXT_SIZE),
+                picker,
+                import
+            ]
+            .spacing(theme::CONTROL_GAP)
+            .align_y(Vertical::Center),
+            toggle(
+                "Follow FL Studio's active theme",
+                follow,
+                ConfigMessage::FollowFlToggled
+            ),
+        ]
+        .spacing(theme::CONTROL_GAP)
+    }
+
+    #[cfg(windows)]
+    fn import_fl_theme(&mut self) {
+        use crate::persistence::flstudio;
+        let (path, name) = match &self.fl_choice {
+            FlChoice::Active => (
+                self.fl_themes.active.clone(),
+                "FL Studio (active)".to_owned(),
+            ),
+            FlChoice::Named(name) => (
+                self.fl_themes.saved.get(name).cloned(),
+                format!("FL - {name}"),
+            ),
+        };
+        let theme = path.and_then(|path| flstudio::load(&path, &name));
+        if let (Some(theme), Some(name)) = (theme, ThemeName::new(&name)) {
+            self.settings.import_theme(name, theme);
+            self.refresh_theme_choices();
+        }
     }
 
     fn render_bar_card(&self, outputs: &BarOutputs) -> container::Container<'_, ConfigMessage> {
@@ -588,4 +675,23 @@ fn toggle_grid<'a>(
 
 fn recipe_defaults() -> [Color; 3] {
     crate::visuals::palettes::recipe::COLORS
+}
+
+/// An FL Studio theme to import.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlChoice {
+    /// Whatever FL Studio uses now.
+    Active,
+    Named(String),
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for FlChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Active => f.write_str("Active theme"),
+            Self::Named(name) => f.write_str(name),
+        }
+    }
 }

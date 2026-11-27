@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 mod document;
+#[cfg(windows)]
+pub mod flstudio;
 mod lossy;
 mod palette;
 mod recipe;

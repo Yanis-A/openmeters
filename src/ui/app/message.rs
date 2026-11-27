@@ -55,6 +55,9 @@ pub(super) enum Message {
         crate::domain::visuals::VisualKind,
         Option<super::context_menu::MenuChoice>,
     ),
+    // FL Studio's active theme changed, or Follow FL Studio just started (Windows).
+    #[cfg(windows)]
+    FlActiveTheme(crate::persistence::settings::ThemeFile),
     Quit,
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
@@ -206,6 +209,16 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
                 return app.quit();
             }
             app.exit_warning_until = Some(Instant::now() + TOAST_DISPLAY_DURATION);
+        }
+        #[cfg(windows)]
+        Message::FlActiveTheme(theme) => {
+            let name = crate::persistence::settings::ThemeName::new(super::FL_ACTIVE_THEME);
+            if let Some(name) = name
+                && app.settings_handle.borrow().data.follow_fl_theme
+            {
+                app.settings_handle.import_theme(name, theme);
+                app.config_page.refresh_theme_choices();
+            }
         }
         Message::Refresh => app.refresh(),
         Message::SettingsFilesChanged => {

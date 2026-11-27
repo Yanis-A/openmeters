@@ -175,6 +175,9 @@ Known differences:
 - Borderless windows have no frame to grab: hold `alt` and drag to move
   one, or drag near an edge to resize it. **Always on top** (Global card)
   keeps the main window and pop-outs above other windows.
+- **Appearance** can import an FL Studio theme (the active one or any
+  installed, saved or downloaded `.flstheme`), and **Follow FL Studio's
+  active theme** keeps the meters in step with it.
 - The bar steps behind full-screen applications and has no taskbar
   button; close it with `q` twice, or turn bar mode off in the
   configuration.

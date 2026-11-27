@@ -6,6 +6,8 @@ mod appbar;
 #[cfg(windows)]
 mod context_menu;
 #[cfg(windows)]
+mod fl_theme;
+#[cfg(windows)]
 mod grab;
 mod message;
 #[cfg(windows)]
@@ -48,6 +50,9 @@ use windowing::layershell_available;
 use windowing::{APP_ID, BarResizeState, MainWindow, open_main_window, open_tool_base_window};
 
 const TOAST_DISPLAY_DURATION: Duration = Duration::from_secs(2);
+/// The theme Follow FL Studio keeps in step with FL Studio's active theme.
+#[cfg(windows)]
+const FL_ACTIVE_THEME: &str = "FL Studio (active)";
 const BAR_RESIZE_HANDLE_THICKNESS: f32 = 6.0;
 
 fn notifications(notifier: Notifier) -> Subscription<()> {
@@ -199,6 +204,10 @@ impl UiApp {
         ];
         #[cfg(windows)]
         subs.push(Subscription::run_with((), monitors::events));
+        #[cfg(windows)]
+        if self.settings_handle.borrow().data.follow_fl_theme {
+            subs.push(Subscription::run_with((), fl_theme::events));
+        }
         if self.bar_resize_state.is_some() {
             subs.push(event::listen_with(message::bar_drag_events));
         }

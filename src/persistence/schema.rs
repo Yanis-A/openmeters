@@ -64,6 +64,8 @@ pub struct UiSettings {
     pub visual_frame_rate: VisualFrameRate,
     pub decorations: bool,
     pub always_on_top: bool,
+    /// Keep the theme in step with FL Studio's active theme (Windows).
+    pub follow_fl_theme: bool,
     pub main_window: MainWindowSettings,
     pub bar: BarSettings,
     pub capture_mode: CaptureMode,
@@ -106,7 +108,8 @@ impl Stored for UiSettings {
         lossy::nested(map, "bar", bar, scope, BarSettings::read_fields);
         out.bar.monitor.take_if(|name| name.is_empty());
         lossy::fields!(map, out, scope;
-            visual_frame_rate, decorations, always_on_top, capture_mode, last_device_name,
+            visual_frame_rate, decorations, always_on_top, follow_fl_theme, capture_mode,
+            last_device_name,
             disabled_streams
         );
         out.last_device_name.take_if(|name| name.is_empty());

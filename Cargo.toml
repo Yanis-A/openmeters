@@ -57,6 +57,8 @@ wgpu = { version = "27.0.1", default-features = false, features = [ "std", "wgsl
 wasapi = "0.27.0"
 sysinfo = { version = "0.40.4", default-features = false, features = [ "system" ] }
 notify = { version = "9.0.0", default-features = false }
+# FL Studio theme import: where FL keeps its active theme and folders.
+winreg = "0.56.0"
 # Bar mode (AppBar, monitor names) and Alt + drag. Same version as wasapi uses.
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

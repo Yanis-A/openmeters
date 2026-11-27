@@ -201,6 +201,20 @@ impl SettingsManager {
         self.edit(|data| data.theme = Some(name));
     }
 
+    /// Writes `theme` as theme `name`, unless that file already holds it, and makes it active.
+    fn import_theme(&mut self, name: ThemeName, mut theme: ThemeFile) {
+        let path = self.theme_store.path(&name);
+        let (mut document, stored) = Document::open(path, &self.file_changes);
+        theme.name = Some(name.to_string());
+        // Naming the file is consent to replace it, as when saving a theme under a name.
+        if stored.as_ref() != Some(&theme) && !document.write(&theme, true) {
+            return;
+        }
+        self.theme_document = Some(document);
+        self.changed |= set_if_changed(&mut self.theme, theme);
+        self.edit(|data| data.theme = Some(name));
+    }
+
     fn follow_theme(&mut self) {
         let name = self.data.theme.as_ref();
         let path = name.map(|name| self.theme_store.path(name));
@@ -282,6 +296,11 @@ impl SettingsHandle {
     /// and makes it active.
     pub fn save_theme_as(&self, name: ThemeName) {
         self.0.borrow_mut().save_theme_as(name);
+    }
+
+    /// Saves `theme` as theme `name` and makes it active, as an import does.
+    pub fn import_theme(&self, name: ThemeName, theme: ThemeFile) {
+        self.0.borrow_mut().import_theme(name, theme);
     }
 
     /// Adopts edits made outside since the last reload or save.
