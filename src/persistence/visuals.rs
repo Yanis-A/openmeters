@@ -302,7 +302,8 @@ visual_settings!(StereometerSettings from StereometerConfig {
     segment_duration: Finite, target_sample_count: usize, correlation_window: Seconds,
 } extra {
     dot_radius: DotRadius = DotRadius::must(1.0),
-    mode: StereometerMode = StereometerMode::default(),
+    // This fork opens on the goniometer: the classic diamond, mono as a vertical line.
+    mode: StereometerMode = StereometerMode::Lissajous,
     scale: StereometerScale = StereometerScale::default(),
     rotation: EighthTurns = EighthTurns::must(-1), flip: bool = true, unipolar: bool = true,
     correlation_meter: CorrelationMeterMode = CorrelationMeterMode::default(),
