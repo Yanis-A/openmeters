@@ -118,7 +118,8 @@ fn glow<'a, M: 'a>(
         return c;
     }
     c.style(move |theme: &iced::Theme| {
-        let bg = theme.extended_palette().background.weak.color;
+        // The window behind the cards, which the scrolled content fades into.
+        let bg = theme.extended_palette().background.base.color;
         container::Style {
             background: Some(
                 gradient::Linear::new(angle)
