@@ -2,8 +2,9 @@
 
 The mark: three nested waveform layers in translucent white, wide and faint
 outside, narrow and bright inside, standing on a horizon line; under the line
-their reflection, half as bright. The tile is a soft diagonal gradient, deep
-teal to indigo to rose.
+their reflection, half as bright. The tile is a day sky: deep azure at the
+top, paling towards the horizon; under it, water, mid blue to deep blue; and a
+soft glow spreading from the middle of the horizon, behind the waveform.
 
 The artwork is drawn once at 2048 px and scaled down. The horizon line is
 drawn afterwards at each size, on whole pixels, fading out towards the tile's
@@ -38,8 +39,12 @@ def u(v):
     return v * U
 
 
-# Diagonal gradient, top-left to bottom-right: deep teal, indigo, rose.
-GRADIENT = [(0.0, (20, 120, 140)), (0.55, (70, 58, 170)), (1.0, (222, 92, 128))]
+# The sky from the zenith (0) down to the horizon (1).
+SKY = [(0.0, (18, 64, 150)), (0.55, (52, 126, 210)), (1.0, (150, 205, 240))]
+# The water from just under the horizon to the bottom of the tile.
+WATER_NEAR, WATER_DEEP = (48, 116, 193), (14, 51, 120)
+# The glow behind the waveform: its colour, strength and half-widths (fractions of the tile).
+GLOW, GLOW_STRENGTH, GLOW_WIDTH, GLOW_HEIGHT = (150, 205, 240), 0.75, 0.40, 0.17
 # The tile, inset 8 units with 54-unit corners.
 INSET, RADIUS = 8, 54
 # The horizon, in 256-unit space.
@@ -56,14 +61,16 @@ WAVE_LEFT, WAVE_RIGHT, WAVE_HEIGHT = 34, 222, 62
 
 def gradient():
     y, x = np.mgrid[0:S, 0:S] / S
-    t = np.clip((x * 0.55 + y * 0.75) / 1.3, 0, 1)
-    rgb = np.zeros((S, S, 3))
+    horizon = AXIS / 256
+    sky = np.zeros((S, S, 3))
     for c in range(3):
-        rgb[..., c] = np.interp(t, [p for p, _ in GRADIENT], [col[c] for _, col in GRADIENT])
-    # A soft light from the top.
-    light = np.exp(-(((x - 0.35) ** 2) / 0.18 + (y**2) / 0.12)) * 18
-    rgb = np.clip(rgb + light[..., None], 0, 255)
-    return Image.fromarray(rgb.astype(np.uint8), "RGB").convert("RGBA")
+        sky[..., c] = np.interp(np.clip(y / horizon, 0, 1), [p for p, _ in SKY], [col[c] for _, col in SKY])
+    depth = np.clip((y - horizon) / (1 - horizon), 0, 1)[..., None]
+    water = np.array(WATER_NEAR) + (np.array(WATER_DEEP) - np.array(WATER_NEAR)) * depth
+    rgb = np.where((y <= horizon)[..., None], sky, water)
+    glow = GLOW_STRENGTH * np.exp(-(((x - 0.5) / GLOW_WIDTH) ** 2 + ((y - horizon) / GLOW_HEIGHT) ** 2))
+    rgb = rgb * (1 - glow[..., None]) + np.array(GLOW) * glow[..., None]
+    return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
 
 
 def layer_height(xs, centre, width, freq, phase):
