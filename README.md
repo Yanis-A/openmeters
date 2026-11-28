@@ -196,7 +196,10 @@ cd openmeters
 cargo build --release
 ```
 
-The binary is `target\release\openmeters.exe`. Run with
+The binary is `target\release\openmeters.exe`. To install it for your
+user, so Windows Search and the Start menu find it, double-click
+`packaging\windows\install.cmd` (from a release zip, the same script sits
+next to the exe); `install.cmd -Uninstall` removes it. Run with
 `$env:RUST_LOG="openmeters=debug"` and a debug build (`cargo run`) to see
 capture logs in the console.
 
