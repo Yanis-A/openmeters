@@ -208,6 +208,15 @@ pub(super) fn open_main_window(
         settings.decorations,
         settings.always_on_top,
     );
+    #[cfg(windows)]
+    let task = task.chain(
+        window::run(id, |handle| {
+            if let Some(hwnd) = hwnd(handle) {
+                super::close_guard::install(hwnd);
+            }
+        })
+        .discard(),
+    );
     (MainWindow::Window(id), task)
 }
 
@@ -235,7 +244,10 @@ fn open_appbar_window(settings: &UiSettings) -> (MainWindow, Task<Message>) {
     let attach = open.then(move |id| {
         let monitor = monitor.clone();
         window::run(id, move |handle| {
-            hwnd(handle).and_then(|hwnd| super::appbar::attach(hwnd, monitor, edge, height))
+            hwnd(handle).and_then(|hwnd| {
+                super::close_guard::install(hwnd);
+                super::appbar::attach(hwnd, monitor, edge, height)
+            })
         })
     });
     let task = attach.map(move |output| Message::BarWindowOutput(id, output));

@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod appbar;
 #[cfg(windows)]
+mod close_guard;
+#[cfg(windows)]
 mod context_menu;
 #[cfg(windows)]
 mod fl_sample;
