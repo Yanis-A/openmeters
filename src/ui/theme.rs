@@ -174,6 +174,54 @@ pub fn menu_item_style(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+pub const PAGE_TITLE_SIZE: f32 = 22.0;
+
+/// The settings window's sidebar: a full-height panel a shade darker than the page.
+pub fn sidebar_panel(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style::default()
+        .background(lerp_color(
+            palette.background.base.color,
+            Color::BLACK,
+            0.22,
+        ))
+        .color(palette.background.base.text)
+}
+
+/// A sidebar entry: plain text, a soft fill when hovered or selected.
+pub fn sidebar_item(theme: &Theme, selected: bool, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let panel = lerp_color(palette.background.base.color, Color::BLACK, 0.22);
+    let lift = |amount| lerp_color(panel, palette.background.base.text, amount);
+    let background = match (selected, status) {
+        (true, _) => Some(lift(0.09)),
+        (false, button::Status::Hovered) => Some(lift(0.05)),
+        (false, button::Status::Pressed) => Some(lift(0.07)),
+        _ => None,
+    };
+    let text_color = if selected {
+        palette.background.base.text
+    } else {
+        palette.secondary.weak.text
+    };
+    button::Style {
+        background: background.map(Background::Color),
+        text_color,
+        border: Border::default().rounded(radius(theme)),
+        ..button::Style::default()
+    }
+}
+
+/// The thin bar marking the selected sidebar entry: a hairline, softer than the text.
+pub fn sidebar_marker(theme: &Theme, selected: bool) -> container::Style {
+    let style = container::Style::default().border(Border::default().rounded(1));
+    if selected {
+        style.background(with_alpha(theme.extended_palette().primary.base.color, 0.75))
+    } else {
+        style
+    }
+}
+
 /// One row of a list: every other one slightly lighter, to follow a line across.
 pub fn stripe(theme: &Theme, lit: bool) -> container::Style {
     let palette = theme.extended_palette();

@@ -38,7 +38,20 @@ pub(super) fn fill<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'
 }
 
 pub(super) fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
-    fill(content).padding(16).style(theme::page_container)
+    fill(content).style(theme::page_container)
+}
+
+/// A settings page's content: generous margins, and no wider than reads well.
+pub(super) fn page_body<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Container<'a, M> {
+    container(content)
+        .padding(iced::Padding {
+            top: 24.0,
+            right: 26.0,
+            bottom: 28.0,
+            left: 26.0,
+        })
+        .max_width(720)
+        .width(Fill)
 }
 
 pub(super) fn clipped_text<'a, M: 'a>(
@@ -86,7 +99,7 @@ pub(super) fn card<'a, M: 'a>(
             .spacing(10)
             .width(Fill),
     )
-    .padding(12)
+    .padding(16)
     .width(Fill)
     .style(theme::weak_container)
 }
@@ -225,16 +238,4 @@ pub(super) fn action_button<'a, M: Clone + 'a>(
         .padding([6, 10])
         .style(|theme, status| theme::button_style(theme, false, status))
         .on_press_maybe(message)
-}
-
-pub(super) fn selectable_button<'a, M: Clone + 'a>(
-    label: impl Into<String>,
-    selected: bool,
-    message: M,
-) -> Button<'a, M> {
-    button(clipped_text(label.into(), theme::BODY_TEXT_SIZE).width(Fill))
-        .padding(theme::CONTROL_GAP)
-        .width(Fill)
-        .style(move |theme, status| theme::button_style(theme, selected, status))
-        .on_press(message)
 }

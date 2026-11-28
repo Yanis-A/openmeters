@@ -13,16 +13,18 @@ use crate::ui::theme;
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
 use crate::ui::widgets::scroll_glow::{ScrollEvent, ScrollGlow};
 use crate::ui::widgets::{
-    Disclosure, SliderRange, action_button, card, chip, pick, selectable_button, split, toggle,
+    Disclosure, SliderRange, action_button, card, chip, page_body, pick, split, toggle,
 };
 use crate::visuals::registry::VisualManager;
 use iced::alignment::Vertical;
 use iced::widget::text::IntoFragment;
-use iced::widget::{Column, Text, column, container, pick_list, row, text, text_input};
+use iced::widget::{
+    Column, Space, Text, button, column, container, pick_list, row, text, text_input,
+};
 use iced::{Color, Element, Length};
 use std::sync::Arc;
 
-const SIDEBAR_WIDTH: f32 = 170.0;
+const SIDEBAR_WIDTH: f32 = 190.0;
 
 /// The pages of the settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,35 +295,86 @@ impl ConfigPage {
         }
     }
 
-    /// The list of pages down the window's left side.
+    /// The list of pages down the window's left side, as a full-height panel.
     pub(in crate::ui) fn sidebar(
         &self,
         manager: &VisualManager,
         has_bar: bool,
     ) -> Element<'_, ConfigMessage> {
-        let entry = |label: String, tab: ConfigTab| -> Element<'_, ConfigMessage> {
-            selectable_button(label, self.tab == tab, ConfigMessage::TabSelected(tab)).into()
+        let entry =
+            |label: String, tab: ConfigTab, state: Option<bool>| -> Element<'_, ConfigMessage> {
+                let selected = self.tab == tab;
+                let marker = container(Space::new().width(2).height(14))
+                    .style(move |theme: &iced::Theme| theme::sidebar_marker(theme, selected));
+                let mut line = row![
+                    marker,
+                    text(label)
+                        .size(theme::BODY_TEXT_SIZE)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center);
+                if let Some(on) = state {
+                    line = line.push(
+                        text(if on { "\u{25CF}" } else { "\u{25CB}" })
+                            .size(theme::SMALL_TEXT_SIZE)
+                            .style(theme::weak_text_style),
+                    );
+                }
+                button(line)
+                    .width(Length::Fill)
+                    .padding([7, 8])
+                    .style(move |theme: &iced::Theme, status| {
+                        theme::sidebar_item(theme, selected, status)
+                    })
+                    .on_press(ConfigMessage::TabSelected(tab))
+                    .into()
+            };
+        let heading = |label: &'static str| -> Element<'_, ConfigMessage> {
+            container(
+                text(label)
+                    .size(theme::SMALL_TEXT_SIZE)
+                    .style(theme::weak_text_style),
+            )
+            .padding(iced::Padding {
+                top: 16.0,
+                bottom: 4.0,
+                left: 21.0,
+                right: 0.0,
+            })
+            .into()
         };
         let mut items: Vec<Element<'_, ConfigMessage>> = vec![
-            entry("General".into(), ConfigTab::General),
-            entry("Audio".into(), ConfigTab::Audio),
+            container(text("Settings").size(theme::TITLE_TEXT_SIZE + 3.0))
+                .padding(iced::Padding {
+                    top: 2.0,
+                    bottom: 12.0,
+                    left: 8.0,
+                    right: 0.0,
+                })
+                .into(),
+            entry("General".into(), ConfigTab::General, None),
+            entry("Audio".into(), ConfigTab::Audio, None),
         ];
         if has_bar {
-            items.push(entry("Bar".into(), ConfigTab::Bar));
+            items.push(entry("Bar".into(), ConfigTab::Bar, None));
         }
-        items.push(entry("Appearance".into(), ConfigTab::Appearance));
-        items.push(container(note("Visuals")).padding([10, 4]).into());
+        items.push(entry("Appearance".into(), ConfigTab::Appearance, None));
+        items.push(heading("VISUALS"));
         for slot in manager.slots() {
             let kind = slot.kind();
-            let label = if slot.enabled {
-                kind.label().to_owned()
-            } else {
-                format!("{} (off)", kind.label())
-            };
-            items.push(entry(label, ConfigTab::Visual(kind)));
+            items.push(entry(
+                kind.label().to_owned(),
+                ConfigTab::Visual(kind),
+                Some(slot.enabled),
+            ));
         }
-        container(column(items).spacing(4))
+        container(column(items).spacing(2))
             .width(Length::Fixed(SIDEBAR_WIDTH))
+            .height(Length::Fill)
+            .padding([20, 12])
+            .style(theme::sidebar_panel)
             .into()
     }
 
@@ -331,7 +384,17 @@ impl ConfigPage {
         manager: &VisualManager,
         bar_outputs: Option<&BarOutputs>,
     ) -> Element<'_, ConfigMessage> {
-        let content: Element<'_, ConfigMessage> = match self.tab {
+        let (title, subtitle) = match self.tab {
+            ConfigTab::General => (
+                "General",
+                "Frame rate, windows, the visuals shown, and shortcuts.",
+            ),
+            ConfigTab::Audio => ("Audio", "What the meters listen to."),
+            ConfigTab::Bar => ("Bar", "A strip of the screen kept for the meters."),
+            ConfigTab::Appearance => ("Appearance", "Themes and colors, for every visual at once."),
+            ConfigTab::Visual(kind) => (kind.label(), ""),
+        };
+        let cards: Element<'_, ConfigMessage> = match self.tab {
             ConfigTab::General => column![
                 self.render_global_card(),
                 self.render_visuals_card(manager),
@@ -347,10 +410,13 @@ impl ConfigPage {
             ConfigTab::Appearance => self.render_appearance_card().into(),
             ConfigTab::Visual(_) => column![].into(),
         };
-        self.scroll.vertical(content, ConfigMessage::Scrolled)
+        let content =
+            column![page_header(title, subtitle, None), cards].spacing(theme::SECTION_GAP);
+        self.scroll
+            .vertical(page_body(content), ConfigMessage::Scrolled)
     }
 
-    /// The top of a visual's page: its name and whether it shows.
+    /// The top of a visual's page: its name, what opens it, and whether it shows.
     pub(in crate::ui) fn visual_header(
         &self,
         kind: VisualKind,
@@ -359,12 +425,11 @@ impl ConfigPage {
         let switch = toggle("Enabled", enabled, move |enabled| {
             ConfigMessage::VisualToggled { kind, enabled }
         });
-        card(
+        page_header(
             kind.label(),
-            column![switch, note("Right click on this visual opens this page."),]
-                .spacing(theme::CONTROL_GAP),
+            "Right click this visual to open this page.",
+            Some(switch.into()),
         )
-        .into()
     }
 
     fn render_capture_card(&self) -> container::Container<'_, ConfigMessage> {
@@ -871,4 +936,26 @@ fn keycap<'a>(keys: &'a str) -> Element<'a, ConfigMessage> {
         .padding([2, 8])
         .style(theme::keycap)
         .into()
+}
+
+/// A page's title, a line on what it holds, and an optional control on the right.
+fn page_header<'a>(
+    title: &'a str,
+    subtitle: &'a str,
+    trailing: Option<Element<'a, ConfigMessage>>,
+) -> Element<'a, ConfigMessage> {
+    let mut heading = column![text(title).size(theme::PAGE_TITLE_SIZE)].spacing(4);
+    if !subtitle.is_empty() {
+        heading = heading.push(note(subtitle));
+    }
+    container(
+        row![heading.width(Length::Fill), trailing]
+            .spacing(theme::CONTROL_GAP)
+            .align_y(Vertical::Center),
+    )
+    .padding(iced::Padding {
+        bottom: 6.0,
+        ..iced::Padding::ZERO
+    })
+    .into()
 }

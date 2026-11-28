@@ -7,7 +7,7 @@ use crate::ui::outputs::BarOutputEvent;
 use crate::ui::settings::SettingsMessage;
 use crate::ui::theme;
 use crate::ui::visuals::{VisualsMessage, visual_area};
-use crate::ui::widgets::{fill, page, scroll_glow::ScrollEvent};
+use crate::ui::widgets::{fill, page, page_body, scroll_glow::ScrollEvent};
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key};
 use iced::widget::{column, row, text};
@@ -351,14 +351,14 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                         .map(move |message| Message::Settings(window_id, message));
                     let content = column![header, body].spacing(theme::SECTION_GAP);
                     app.settings_scroll
-                        .vertical(content, Message::SettingsScrolled)
+                        .vertical(page_body(content), Message::SettingsScrolled)
                 }
                 None => app
                     .config_page
                     .page(&manager, bar_outputs)
                     .map(Message::Config),
             };
-            page(row![sidebar, content].spacing(theme::SECTION_GAP)).into()
+            page(row![sidebar, content]).into()
         }
         AppWindow::Popout(popout) => {
             let visual = Element::from(fill(visual_area(popout))).map(Message::Visuals);

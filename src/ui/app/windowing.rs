@@ -30,7 +30,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 pub(super) const APP_ID: &str = "openmeters-ui";
 pub(super) const WINDOW_MIN_SIZE: Size = Size::new(200.0, 150.0);
 // The settings window: a sidebar and a page.
-const TOOL_WINDOW_SIZE: Size = Size::new(700.0, 600.0);
+const TOOL_WINDOW_SIZE: Size = Size::new(800.0, 620.0);
 // How close to an edge an Alt drag resizes instead of moving, in logical pixels.
 #[cfg(windows)]
 pub(super) const RESIZE_MARGIN: f32 = 8.0;
