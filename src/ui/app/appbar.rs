@@ -33,9 +33,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, KillTimer,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, WINDOWPOS, WM_ACTIVATE, WM_APP,
-    WM_NCDESTROY, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos,
+    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_NCDESTROY, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING,
 };
+use windows::core::w;
 
 /// The message the shell sends AppBar notifications with.
 const CALLBACK_MESSAGE: u32 = WM_APP + 0x0BA2;
@@ -48,6 +50,10 @@ const DESKTOP_CLASSES: [&str; 2] = ["Progman", "WorkerW"];
 
 static COVERED: AtomicBool = AtomicBool::new(false);
 static CHANGES: LazyLock<Notifier> = LazyLock::new(Notifier::default);
+/// Sent to top-level windows when Explorer (re)starts, which drops every AppBar.
+static TASKBAR_CREATED: LazyLock<u32> =
+    // SAFETY: registers (or looks up) a system-wide message name.
+    LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
 
 struct Bar {
     /// The monitor picked in the settings; `None` is the primary one.
@@ -177,6 +183,14 @@ fn announce(window: HWND, open: bool) {
     }
 }
 
+/// Asks the shell to treat `window` as an AppBar; false if it refused.
+fn register(window: HWND) -> bool {
+    let mut data = appbar_data(window);
+    data.uCallbackMessage = CALLBACK_MESSAGE;
+    // SAFETY: `data` is a valid APPBARDATA for this thread's window.
+    unsafe { SHAppBarMessage(ABM_NEW, &mut data) != 0 }
+}
+
 /// Registers `hwnd` as an AppBar and places it; returns the monitor it went to.
 pub(super) fn attach(
     hwnd: isize,
@@ -185,10 +199,9 @@ pub(super) fn attach(
     height: u32,
 ) -> Option<u32> {
     let window = HWND(hwnd as *mut _);
-    let mut data = appbar_data(window);
-    data.uCallbackMessage = CALLBACK_MESSAGE;
-    // SAFETY: `data` is a valid APPBARDATA for this thread's window.
-    if unsafe { SHAppBarMessage(ABM_NEW, &mut data) } == 0 {
+    // Looked up now, so a restart of Explorer is recognised when it comes.
+    LazyLock::force(&TASKBAR_CREATED);
+    if !register(window) {
         tracing::warn!("[ui] the shell refused the bar");
         return None;
     }
@@ -345,6 +358,19 @@ unsafe extern "system" fn subclass(
     _: usize,
 ) -> LRESULT {
     let key = window.0 as isize;
+    // Explorer restarted and forgot the bar: register it and take its strip again.
+    if message == *TASKBAR_CREATED && message != 0 {
+        tracing::info!("[ui] Explorer restarted; registering the bar again");
+        BARS.with_borrow_mut(|bars| {
+            if let Some(bar) = bars.get_mut(&key) {
+                bar.rect = None;
+            }
+        });
+        if register(window) {
+            place(window);
+        }
+        return LRESULT(0);
+    }
     match message {
         CALLBACK_MESSAGE => {
             match wparam.0 as u32 {

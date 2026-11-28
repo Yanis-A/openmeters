@@ -7,37 +7,44 @@
 //! visible, so a tool closing the app's first window (an installer, a task
 //! manager, `Process.CloseMainWindow`) may send WM_CLOSE there. Its default
 //! handling destroys it, which leaves the process running with no window at
-//! all. Here WM_CLOSE on it becomes a close of the main window: a normal quit.
+//! all. Here WM_CLOSE on it asks the app to quit, which works even while a bar
+//! waits for a monitor and no main window exists.
 //!
 //! winit also checks for an exit only once its wait for messages returns; an
 //! exit asked for just before it waits, with every window gone, left the
 //! process waiting forever. Quitting posts a few empty messages to wake it.
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use crate::util::Notifier;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, PostThreadMessageW,
-    WM_CLOSE, WM_NCDESTROY, WM_NULL,
+    EnumThreadWindows, GetClassNameW, GetWindowThreadProcessId, PostThreadMessageW, WM_CLOSE,
+    WM_NCDESTROY, WM_NULL,
 };
 use windows::core::BOOL;
 
 const SUBCLASS_ID: usize = 0x0C10;
 const TARGET_CLASS: &str = "Winit Thread Event Target";
 
-/// The main window, which a close aimed at winit's hidden window is passed to.
-static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Wakes when another program asked OpenMeters to close.
+static CLOSE_REQUESTS: LazyLock<Notifier> = LazyLock::new(Notifier::default);
 /// The thread running the event loop.
 static UI_THREAD: AtomicU32 = AtomicU32::new(0);
 const WAKE_INTERVAL: Duration = Duration::from_millis(100);
 const WAKES: u32 = 20;
 
-/// Records `main` as the main window and guards its thread's hidden window.
+/// Wakes when another program asked OpenMeters to close: quit then.
+pub(super) fn close_requests() -> Notifier {
+    CLOSE_REQUESTS.clone()
+}
+
+/// Guards the hidden window of the thread running `main`, the main window.
 /// Call again whenever the main window is replaced.
 pub(super) fn install(main: isize) {
-    MAIN_WINDOW.store(main, Ordering::Relaxed);
     let mut target: isize = 0;
     // SAFETY: `find` only runs during this call, while `target` is borrowed for it;
     // `subclass` matches SUBCLASSPROC and removes itself on WM_NCDESTROY.
@@ -97,13 +104,7 @@ unsafe extern "system" fn subclass(
 ) -> LRESULT {
     match message {
         WM_CLOSE => {
-            let main = MAIN_WINDOW.load(Ordering::Relaxed);
-            if main != 0 {
-                // SAFETY: a stale handle only makes the post fail.
-                let _ = unsafe {
-                    PostMessageW(Some(HWND(main as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0))
-                };
-            }
+            CLOSE_REQUESTS.notify();
             LRESULT(0)
         }
         WM_NCDESTROY => {

@@ -232,6 +232,11 @@ impl UiApp {
         #[cfg(windows)]
         subs.push(notifications(appbar::changes()).map(|()| Message::BarCovered));
         #[cfg(windows)]
+        subs.push(
+            notifications(close_guard::close_requests())
+                .map(|()| Message::Config(crate::ui::config::ConfigMessage::Quit)),
+        );
+        #[cfg(windows)]
         if self.settings_handle.borrow().data.follow_fl_theme {
             subs.push(Subscription::run_with((), fl_theme::events));
         }

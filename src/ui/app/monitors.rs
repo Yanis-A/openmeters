@@ -17,7 +17,9 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, LUID, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, LRESULT, LUID, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
     HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
@@ -38,6 +40,7 @@ const SETTLE_MS: u32 = 500;
 const SAFETY_TIMER: usize = 2;
 const SAFETY_RESCAN_MS: u32 = 30_000;
 const BUILT_IN_NAME: &str = "Built-in display";
+const QUERY_ATTEMPTS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub(super) struct Monitor {
@@ -112,36 +115,52 @@ fn header(
     }
 }
 
+/// The active display paths. Asked again when the configuration changed
+/// between sizing the buffers and filling them, as happens while a monitor is
+/// being plugged in; giving up then would name every monitor "Display N".
+fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    for _ in 0..QUERY_ATTEMPTS {
+        let (mut path_count, mut mode_count) = (0u32, 0u32);
+        // SAFETY: plain out-parameters.
+        let sized = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if sized != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> =
+            (0..path_count).map(|_| Default::default()).collect();
+        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
+            (0..mode_count).map(|_| Default::default()).collect();
+        // SAFETY: the buffers hold the element counts passed with them.
+        let queried = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        match queried {
+            ERROR_SUCCESS => {
+                paths.truncate(path_count as usize);
+                return Some(paths);
+            }
+            ERROR_INSUFFICIENT_BUFFER => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// GDI device name ("\\.\DISPLAY1") -> monitor name from its EDID.
 fn friendly_names() -> BTreeMap<String, String> {
     let mut names = BTreeMap::new();
-    let (mut path_count, mut mode_count) = (0u32, 0u32);
-    // SAFETY: plain out-parameters.
-    let sized = unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-    };
-    if sized != ERROR_SUCCESS {
+    let Some(paths) = active_paths() else {
         return names;
-    }
-    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> =
-        (0..path_count).map(|_| Default::default()).collect();
-    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
-        (0..mode_count).map(|_| Default::default()).collect();
-    // SAFETY: the buffers hold the element counts passed with them.
-    let queried = unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
     };
-    if queried != ERROR_SUCCESS {
-        return names;
-    }
-    paths.truncate(path_count as usize);
     for path in &paths {
         let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
             header: header(
