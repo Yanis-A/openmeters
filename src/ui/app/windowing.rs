@@ -361,6 +361,8 @@ impl UiApp {
     pub(super) fn quit(&mut self) -> Task<Message> {
         self.config_page.commit_edits();
         self.take_settings_if(|_| true);
+        #[cfg(windows)]
+        super::close_guard::wake_event_loop();
         exit()
     }
 

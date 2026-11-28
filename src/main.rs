@@ -55,7 +55,9 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     };
+    tracing::debug!("[ui] closed; saving settings");
     settings_handle.flush();
+    tracing::debug!("[settings] saved; stopping audio");
     backend.shutdown();
     exit_code
 }
