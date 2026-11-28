@@ -20,11 +20,13 @@ pub fn clamp_bar_height(height: u32) -> BarHeight {
 }
 
 crate::macros::choice_enum!(#[derive(Default)] pub enum BarAlignment { Top => "Top", #[default] Bottom => "Bottom" });
+// This fork starts at 60 FPS: smooth for meters, and on a 144 Hz monitor it
+// takes a third of the CPU that matching the display does.
 crate::macros::choice_enum!(#[derive(Default)] pub enum VisualFrameRate {
     Fps30 => "30 FPS",
-    Fps60 => "60 FPS",
+    #[default] Fps60 => "60 FPS",
     Fps120 => "120 FPS",
-    #[default] Display => "Match main display",
+    Display => "Match main display",
 });
 
 impl VisualFrameRate {
@@ -131,12 +133,16 @@ mod tests {
     }
 
     #[test]
-    fn visual_frame_rate_defaults_to_display_and_preserves_fixed_rates() {
+    fn visual_frame_rate_defaults_to_60_fps_and_preserves_saved_rates() {
         let default = UiSettings::from_json_lossy(b"{}")
             .unwrap()
             .visual_frame_rate;
-        assert_eq!(default, VisualFrameRate::Display);
-        assert_eq!(default.interval(), None);
+        assert_eq!(default, VisualFrameRate::Fps60);
+        assert_eq!(
+            load(serde_json::json!({"visual_frame_rate": "display"})).visual_frame_rate,
+            VisualFrameRate::Display
+        );
+        assert_eq!(VisualFrameRate::Display.interval(), None);
         for (saved, expected, nanos) in [
             ("fps30", VisualFrameRate::Fps30, 33_333_334),
             ("fps60", VisualFrameRate::Fps60, 16_666_667),
@@ -249,7 +255,7 @@ mod tests {
         }));
 
         assert!(settings.decorations);
-        assert_eq!(settings.visual_frame_rate, VisualFrameRate::Display);
+        assert_eq!(settings.visual_frame_rate, VisualFrameRate::Fps60);
         assert_eq!(settings.capture_mode, CaptureMode::default());
         assert_eq!(settings.main_window.width, 640);
         assert_eq!(settings.main_window.height, MAIN_WINDOW_DEFAULT_HEIGHT);
