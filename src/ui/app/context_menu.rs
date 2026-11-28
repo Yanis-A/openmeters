@@ -7,6 +7,7 @@
 //! The app draws it, in the settings window's look, in a small borderless
 //! window of its own, so it can reach past the edges of a thin bar. Windows
 //! places that window under the pointer, in physical pixels, kept on screen.
+//! The settings window opens on the pointer's monitor too: where the user is.
 #![allow(unsafe_code)]
 
 use crate::domain::visuals::VisualKind;
@@ -18,8 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowPos,
+    GetCursorPos, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,9 +164,11 @@ pub(super) fn place(hwnd: isize) {
             return;
         }
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        let area = info.rcWork;
-        let x = at.x.min(area.right - width).max(area.left);
-        let y = at.y.min(area.bottom - height).max(area.top);
+        // The whole monitor, not its work area: that one leaves out the bar's
+        // strip, which pushed a menu opened on the bar below it.
+        let area = info.rcMonitor;
+        let x = opening(at.x, width, area.left, area.right);
+        let y = opening(at.y, height, area.top, area.bottom);
         let _ = SetWindowPos(
             window,
             Some(HWND_TOPMOST),
@@ -176,5 +179,63 @@ pub(super) fn place(hwnd: isize) {
             SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         let _ = SetForegroundWindow(window);
+    }
+}
+
+/// Where a menu of `size` starts along one axis: from the pointer at `at`,
+/// or ending there when it would run past `end`, and on screen either way.
+fn opening(at: i32, size: i32, start: i32, end: i32) -> i32 {
+    let from = if at + size > end { at - size } else { at };
+    from.min(end - size).max(start)
+}
+
+/// Centers `hwnd` on the work area of the monitor under the pointer. Moved
+/// only, like the menu: it hops onto that monitor, then centers with the size
+/// Windows gave it there.
+pub(super) fn center_on_pointer(hwnd: isize) {
+    let window = HWND(hwnd as *mut _);
+    // SAFETY: plain queries and moves of this thread's live window.
+    unsafe {
+        let mut at = POINT::default();
+        if GetCursorPos(&mut at).is_err() {
+            return;
+        }
+        let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        let area = info.rcWork;
+        let keep = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(window, None, area.left, area.top, 0, 0, keep);
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err() {
+            return;
+        }
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let x = area.left + ((area.right - area.left - width) / 2).max(0);
+        let y = area.top + ((area.bottom - area.top - height) / 2).max(0);
+        let _ = SetWindowPos(window, None, x, y, 0, 0, keep);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opening;
+
+    #[test]
+    fn a_menu_opens_from_the_pointer_and_flips_at_the_far_edge() {
+        // A bar along the top of a 1080-pixel monitor: the menu opens right at
+        // the pointer, over the bar, not below the bar's reserved strip.
+        assert_eq!(opening(20, 400, 0, 1080), 20);
+        // A bar along the bottom: the menu ends at the pointer instead.
+        assert_eq!(opening(1060, 400, 0, 1080), 660);
+        // Taller than the room on either side: kept on screen.
+        assert_eq!(opening(100, 1000, 0, 1080), 0);
+        // A monitor above the primary one has negative coordinates.
+        assert_eq!(opening(-1060, 400, -1080, 0), -1060);
     }
 }

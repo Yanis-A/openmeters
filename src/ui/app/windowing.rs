@@ -95,6 +95,7 @@ fn open_base_window(
     size: Size,
     decorations: bool,
     on_top: bool,
+    visible: bool,
 ) -> (window::Id, Task<Message>) {
     #[cfg(target_os = "linux")]
     if layershell {
@@ -111,6 +112,7 @@ fn open_base_window(
     let _ = layershell;
     let (id, task) = window::open(window::Settings {
         size,
+        visible,
         min_size: Some(WINDOW_MIN_SIZE),
         decorations,
         level: window_level(on_top),
@@ -145,7 +147,24 @@ fn window_icon() -> Option<window::Icon> {
 }
 
 pub(super) fn open_tool_base_window(use_layershell: bool) -> (window::Id, Task<Message>) {
-    open_base_window(use_layershell, TOOL_WINDOW_SIZE, true, false)
+    // Windows: hidden until it sits on the pointer's monitor, then shown and
+    // focused (focusing it before it shows did nothing: it opened behind).
+    #[cfg(windows)]
+    {
+        let (id, task) = open_base_window(use_layershell, TOOL_WINDOW_SIZE, true, false, false);
+        let place = window::run(id, |handle| {
+            if let Some(hwnd) = hwnd(handle) {
+                super::context_menu::center_on_pointer(hwnd);
+            }
+        });
+        let show = place
+            .discard()
+            .chain(window::set_mode(id, window::Mode::Windowed))
+            .chain(window::gain_focus(id));
+        (id, task.chain(show))
+    }
+    #[cfg(not(windows))]
+    open_base_window(use_layershell, TOOL_WINDOW_SIZE, true, false, true)
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +226,7 @@ pub(super) fn open_main_window(
         size,
         settings.decorations,
         settings.always_on_top,
+        true,
     );
     #[cfg(windows)]
     let task = task.chain(
@@ -345,6 +365,7 @@ impl UiApp {
             size,
             settings.decorations,
             settings.always_on_top,
+            true,
         )
     }
 
