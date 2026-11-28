@@ -174,6 +174,35 @@ pub fn menu_item_style(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// One row of a list: every other one slightly lighter, to follow a line across.
+pub fn stripe(theme: &Theme, lit: bool) -> container::Style {
+    let palette = theme.extended_palette();
+    let style = container::Style::default().border(Border::default().rounded(radius(theme)));
+    if lit {
+        style.background(lerp_color(
+            palette.background.weak.color,
+            palette.background.base.text,
+            0.04,
+        ))
+    } else {
+        style
+    }
+}
+
+/// A key or gesture, like a key on a keyboard.
+pub fn keycap(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style::default()
+        .background(palette.background.base.color)
+        .color(palette.background.base.text)
+        .border(
+            Border::default()
+                .color(border_color(theme, true))
+                .width(1)
+                .rounded(radius(theme)),
+        )
+}
+
 /// The right-click menu's frame.
 pub fn menu_container(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();

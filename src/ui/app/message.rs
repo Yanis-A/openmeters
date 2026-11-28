@@ -211,9 +211,14 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             return Task::batch([close, app.on_menu_choice(kind, choice)]);
         }
         #[cfg(windows)]
+        // A menu previewed in a development build stays put to be looked at.
+        #[cfg(all(windows, debug_assertions))]
+        Message::WindowUnfocused(_)
+            if std::env::var("OPENMETERS_SETTINGS_PAGE").is_ok_and(|page| page == "menu") => {}
         Message::WindowUnfocused(id) | Message::EscapePressed(id)
             if app.menu.is_some_and(|(menu, _)| menu == id) =>
         {
+            tracing::debug!("[ui] the right-click menu lost focus or got Escape");
             return app.close_menu();
         }
         Message::Visuals(visuals_msg) => {

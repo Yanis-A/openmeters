@@ -474,11 +474,12 @@ impl UiApp {
             },
             ..Default::default()
         });
+        tracing::debug!("[ui] opening the right-click menu");
         self.menu = Some((id, state));
         let placed = open.then(move |id| {
             window::run(id, move |handle| {
                 if let Some(hwnd) = hwnd(handle) {
-                    place(hwnd, size);
+                    place(hwnd);
                 }
             })
         });
@@ -489,7 +490,10 @@ impl UiApp {
     #[cfg(windows)]
     pub(super) fn close_menu(&mut self) -> Task<Message> {
         match self.menu.take() {
-            Some((id, _)) => window::close(id),
+            Some((id, _)) => {
+                tracing::debug!("[ui] closing the right-click menu");
+                window::close(id)
+            }
             None => Task::none(),
         }
     }

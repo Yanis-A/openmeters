@@ -13,13 +13,13 @@ use crate::domain::visuals::VisualKind;
 use crate::ui::theme;
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Element, Length, Size};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, HWND_TOPMOST, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+    GetCursorPos, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub(super) struct MenuState {
     pub popped_out: bool,
 }
 
-const WIDTH: f32 = 260.0;
+const WIDTH: f32 = 290.0;
 const ROW_HEIGHT: f32 = 30.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 const PADDING: f32 = 6.0;
@@ -102,7 +102,10 @@ pub(super) fn view<'a, M: Clone + 'a>(
                 text(mark)
                     .size(theme::BODY_TEXT_SIZE)
                     .width(Length::Fixed(16.0)),
-                text(label).size(theme::BODY_TEXT_SIZE).width(Length::Fill),
+                text(label)
+                    .size(theme::BODY_TEXT_SIZE)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .width(Length::Fill),
                 text(shortcut)
                     .size(theme::SMALL_TEXT_SIZE)
                     .style(theme::weak_text_style),
@@ -133,9 +136,13 @@ pub(super) fn view<'a, M: Clone + 'a>(
 }
 
 /// Puts the menu window under the pointer, kept on its monitor, and in front.
-pub(super) fn place(hwnd: isize, logical: Size) {
+///
+/// Only moved, never sized: crossing to a monitor of another scale makes Windows
+/// rescale the window, and the app keeps its logical size through that. So it
+/// hops onto the pointer's monitor first, then fits there with its real size.
+pub(super) fn place(hwnd: isize) {
     let window = HWND(hwnd as *mut _);
-    // SAFETY: plain queries and a move of this thread's live window.
+    // SAFETY: plain queries and moves of this thread's live window.
     unsafe {
         let mut at = POINT::default();
         if GetCursorPos(&mut at).is_err() {
@@ -149,13 +156,13 @@ pub(super) fn place(hwnd: isize, logical: Size) {
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return;
         }
-        let (mut dpi_x, mut dpi_y) = (96, 96);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        let scale = dpi_x as f32 / 96.0;
-        let (width, height) = (
-            (logical.width * scale).round() as i32,
-            (logical.height * scale).round() as i32,
-        );
+        let keep_size = SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = SetWindowPos(window, Some(HWND_TOPMOST), at.x, at.y, 0, 0, keep_size);
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect).is_err() {
+            return;
+        }
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         let area = info.rcWork;
         let x = at.x.min(area.right - width).max(area.left);
         let y = at.y.min(area.bottom - height).max(area.top);
@@ -164,9 +171,9 @@ pub(super) fn place(hwnd: isize, logical: Size) {
             Some(HWND_TOPMOST),
             x,
             y,
-            width,
-            height,
-            SWP_SHOWWINDOW,
+            0,
+            0,
+            SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         let _ = SetForegroundWindow(window);
     }

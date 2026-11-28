@@ -786,43 +786,79 @@ const RIGHT_CLICK: &str = "Menu of the visual under the pointer";
 #[cfg(not(windows))]
 const RIGHT_CLICK: &str = "Settings of the visual under the pointer";
 
-/// Every keyboard shortcut and mouse gesture, written down in one place.
+/// Every keyboard shortcut and mouse gesture, by where it applies: the action
+/// first, its keys as a keycap at the end of a striped row, so the eye keeps
+/// to its line.
+const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
+    (
+        "Everywhere",
+        &[
+            ("Open or close these settings", "Ctrl+Shift+H"),
+            (RIGHT_CLICK, "Right click"),
+            ("Pause or resume the meters", "P"),
+            (
+                "Pop out the hovered visual, or dock a pop-out",
+                "Ctrl+Space",
+            ),
+            ("Quit", "Q, Q"),
+        ],
+    ),
+    (
+        "Windows and bar",
+        &[
+            (
+                "Move a borderless window, or resize it near an edge",
+                "Alt + drag",
+            ),
+            ("Change the bar's height", "Drag its inner edge"),
+            (
+                "Rearrange visuals, while these settings are open",
+                "Drag a visual",
+            ),
+        ],
+    ),
+    (
+        "Spectrogram",
+        &[
+            ("Show frequency, note and time", "Hold click"),
+            ("Zoom the frequency axis", "Ctrl + scroll"),
+            ("Pan while zoomed", "Ctrl + drag"),
+        ],
+    ),
+    ("Loudness", &[("Reset integrated LUFS", "Double click")]),
+];
+
 fn render_shortcuts_card<'a>() -> container::Container<'a, ConfigMessage> {
-    const SHORTCUTS: [(&str, &str); 12] = [
-        ("Ctrl+Shift+H", "Open or close these settings"),
-        ("Right click", RIGHT_CLICK),
-        ("P", "Pause or resume the meters"),
-        ("Q, Q", "Quit"),
-        (
-            "Ctrl+Space",
-            "Pop out the hovered visual, or dock a pop-out",
-        ),
-        (
-            "Alt + drag",
-            "Move a borderless window; near an edge, resize it",
-        ),
-        ("Bar edge drag", "Change the bar's height"),
-        ("Settings open", "Drag visuals to rearrange them"),
-        (
-            "Spectrogram: hold click",
-            "Frequency, note and time under the pointer",
-        ),
-        ("Spectrogram: Ctrl+scroll", "Zoom the frequency axis"),
-        (
-            "Spectrogram: Ctrl+drag",
-            "Pan while zoomed (or middle drag)",
-        ),
-        ("Loudness: double click", "Reset integrated LUFS"),
-    ];
-    let rows = SHORTCUTS.iter().map(|&(keys, action)| {
-        row![
-            text(keys)
-                .size(theme::BODY_TEXT_SIZE)
-                .width(Length::FillPortion(2)),
-            note(action).width(Length::FillPortion(3)),
-        ]
-        .spacing(theme::CONTROL_GAP)
+    let mut content = column![].spacing(2);
+    for (group, shortcuts) in SHORTCUTS {
+        content = content.push(container(note(group)).padding(iced::Padding {
+            top: 8.0,
+            bottom: 2.0,
+            ..iced::Padding::ZERO
+        }));
+        for (index, &(action, keys)) in shortcuts.iter().enumerate() {
+            let line = row![
+                text(action).size(theme::BODY_TEXT_SIZE).width(Length::Fill),
+                keycap(keys),
+            ]
+            .spacing(theme::CONTROL_GAP)
+            .align_y(Vertical::Center);
+            let striped = index % 2 == 0;
+            content = content.push(
+                container(line)
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(move |theme: &iced::Theme| theme::stripe(theme, striped)),
+            );
+        }
+    }
+    card("Shortcuts and gestures", content)
+}
+
+/// Keys drawn like a key on a keyboard.
+fn keycap<'a>(keys: &'a str) -> Element<'a, ConfigMessage> {
+    container(text(keys).size(theme::SMALL_TEXT_SIZE))
+        .padding([2, 8])
+        .style(theme::keycap)
         .into()
-    });
-    card("Shortcuts and gestures", column(rows).spacing(6))
 }
