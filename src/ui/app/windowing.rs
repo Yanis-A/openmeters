@@ -265,6 +265,9 @@ pub(super) struct BarResizeState {
 
 pub(super) enum AppWindow<'a> {
     Main,
+    /// The right-click menu (Windows).
+    #[cfg(windows)]
+    Menu(super::context_menu::MenuState),
     /// The settings window, whose visual pages show the panel in `settings_window`.
     Config,
     Popout(&'a VisualContent),
@@ -273,6 +276,10 @@ pub(super) enum AppWindow<'a> {
 
 impl UiApp {
     pub(super) fn window(&self, id: window::Id) -> AppWindow<'_> {
+        #[cfg(windows)]
+        if let Some((_, state)) = self.menu.filter(|(menu, _)| *menu == id) {
+            return AppWindow::Menu(state);
+        }
         if Some(id) == self.main_window.id() {
             AppWindow::Main
         } else if self.config_window == Some(id) {
@@ -346,6 +353,11 @@ impl UiApp {
     }
 
     pub(super) fn on_window_closed(&mut self, id: window::Id) -> Task<Message> {
+        #[cfg(windows)]
+        if self.menu.is_some_and(|(menu, _)| menu == id) {
+            self.menu = None;
+            return Task::none();
+        }
         if Some(id) == self.main_window.id() {
             // A Windows bar only closes when asked to, like any window.
             if !self.main_window.is_bar() || cfg!(windows) {
@@ -404,6 +416,8 @@ impl UiApp {
             AppWindow::Config => "Settings - OpenMeters".into(),
             AppWindow::Popout(popout) => format!("{} - OpenMeters", popout.kind().label()),
             AppWindow::Main | AppWindow::Unknown => "OpenMeters".into(),
+            #[cfg(windows)]
+            AppWindow::Menu(_) => "OpenMeters".into(),
         }
     }
 
@@ -411,6 +425,8 @@ impl UiApp {
         let [fallback, visual, tool] = &self.config_page.window_themes;
         match self.window(window_id) {
             AppWindow::Config => tool,
+            #[cfg(windows)]
+            AppWindow::Menu(_) => tool,
             AppWindow::Main | AppWindow::Popout(_) => visual,
             AppWindow::Unknown => fallback,
         }
@@ -431,24 +447,51 @@ impl UiApp {
 
     /// Opens the right-click menu for `kind`, on the window that shows it.
     #[cfg(windows)]
-    pub(super) fn show_context_menu(&self, kind: VisualKind) -> Task<Message> {
-        use super::context_menu::{MenuState, show};
-        let popout = self.popout_windows.iter().find(|(_, p)| p.kind() == kind);
-        let Some(owner) = popout.map(|(id, _)| *id).or(self.main_window.id()) else {
-            return Task::none();
+    pub(super) fn show_context_menu(&mut self, kind: VisualKind) -> Task<Message> {
+        use super::context_menu::{MenuState, place, size};
+        let close = self.close_menu();
+        let state = {
+            let data = &self.settings_handle.borrow().data;
+            MenuState {
+                kind,
+                bar: data.bar.enabled,
+                on_top: data.always_on_top,
+                paused: self.rendering_paused,
+                popped_out: data.visuals.popped_out(kind),
+            }
         };
-        let data = &self.settings_handle.borrow().data;
-        let state = MenuState {
-            visual: kind.label(),
-            bar: data.bar.enabled,
-            on_top: data.always_on_top,
-            paused: self.rendering_paused,
-            popped_out: data.visuals.popped_out(kind),
-        };
-        window::run(owner, move |handle| {
-            hwnd(handle).and_then(|hwnd| show(hwnd, &state))
-        })
-        .map(move |choice| Message::MenuPicked(kind, choice))
+        let size = size(&state);
+        // Opened off screen; Windows then puts it under the pointer, in physical pixels.
+        let (id, open) = window::open(window::Settings {
+            size,
+            position: window::Position::Specific(iced::Point::new(-20000.0, -20000.0)),
+            decorations: false,
+            resizable: false,
+            level: window::Level::AlwaysOnTop,
+            platform_specific: window::settings::PlatformSpecific {
+                skip_taskbar: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        self.menu = Some((id, state));
+        let placed = open.then(move |id| {
+            window::run(id, move |handle| {
+                if let Some(hwnd) = hwnd(handle) {
+                    place(hwnd, size);
+                }
+            })
+        });
+        Task::batch([close, placed.discard()])
+    }
+
+    /// Closes the right-click menu, if open.
+    #[cfg(windows)]
+    pub(super) fn close_menu(&mut self) -> Task<Message> {
+        match self.menu.take() {
+            Some((id, _)) => window::close(id),
+            None => Task::none(),
+        }
     }
 
     #[cfg(windows)]
@@ -475,6 +518,7 @@ impl UiApp {
                 popout.popped_out = !popout.popped_out;
             }),
             ResetLayout => settings.edit(|s| s.visuals.reset_layout()),
+            Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),
         }
         Task::none()

@@ -4,16 +4,23 @@
 //! The right-click menu on Windows: every action within reach of the mouse,
 //! each with its shortcut, so they need not be learned first.
 //!
-//! A native popup menu, so it can grow past the edges of a thin bar.
+//! The app draws it, in the settings window's look, in a small borderless
+//! window of its own, so it can reach past the edges of a thin bar. Windows
+//! places that window under the pointer, in physical pixels, kept on screen.
 #![allow(unsafe_code)]
 
+use crate::domain::visuals::VisualKind;
+use crate::ui::theme;
+use iced::widget::{Space, button, column, container, row, text};
+use iced::{Element, Length, Size};
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MENU_ITEM_FLAGS, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu,
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
-use windows::core::PCWSTR;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, HWND_TOPMOST, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuChoice {
@@ -24,139 +31,143 @@ pub(super) enum MenuChoice {
     Pause,
     PopOut,
     ResetLayout,
+    Shortcuts,
     Quit,
 }
 
-const CHOICES: [MenuChoice; 8] = [
-    MenuChoice::VisualSettings,
-    MenuChoice::Configuration,
-    MenuChoice::BarMode,
-    MenuChoice::AlwaysOnTop,
-    MenuChoice::Pause,
-    MenuChoice::PopOut,
-    MenuChoice::ResetLayout,
-    MenuChoice::Quit,
-];
-
-/// What the menu shows as checked or names.
+/// What the menu shows as checked or names, for the visual it opened on.
+#[derive(Debug, Clone, Copy)]
 pub(super) struct MenuState {
-    pub visual: &'static str,
+    pub kind: VisualKind,
     pub bar: bool,
     pub on_top: bool,
     pub paused: bool,
     pub popped_out: bool,
 }
 
-/// Gestures with no menu entry, shown for reference.
-const GESTURES: [&str; 6] = [
-    "Alt + drag\tMove the window (near an edge: resize)",
-    "Drag the bar's inner edge\tBar height",
-    "Spectrogram: click and hold\tFrequency, note and time",
-    "Spectrogram: Ctrl + scroll\tZoom the frequency axis",
-    "Spectrogram: Ctrl + drag\tPan while zoomed",
-    "Loudness: double click\tReset integrated LUFS",
-];
+const WIDTH: f32 = 260.0;
+const ROW_HEIGHT: f32 = 30.0;
+const SEPARATOR_HEIGHT: f32 = 9.0;
+const PADDING: f32 = 6.0;
 
-fn id(choice: MenuChoice) -> usize {
-    CHOICES
-        .iter()
-        .position(|c| *c == choice)
-        .map_or(0, |i| i + 1)
+enum Line {
+    Item(MenuChoice, String, Option<bool>, &'static str),
+    Separator,
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn append(menu: HMENU, flags: MENU_ITEM_FLAGS, item: usize, text: &str) {
-    let text = wide(text);
-    // SAFETY: `text` is a NUL-terminated UTF-16 string that outlives the call.
-    let _ = unsafe { AppendMenuW(menu, flags, item, PCWSTR(text.as_ptr())) };
-}
-
-fn separator(menu: HMENU) {
-    // SAFETY: a separator has no text.
-    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-}
-
-fn checked(on: bool) -> MENU_ITEM_FLAGS {
-    if on {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    }
-}
-
-/// Shows the menu at the pointer, owned by `hwnd`, and returns the picked action.
-pub(super) fn show(hwnd: isize, state: &MenuState) -> Option<MenuChoice> {
+fn lines(state: &MenuState) -> Vec<Line> {
+    use Line::{Item, Separator};
     use MenuChoice::*;
-    let window = HWND(hwnd as *mut _);
-    // SAFETY: a fresh menu, destroyed below with its submenu.
-    let (menu, gestures) = unsafe { (CreatePopupMenu().ok()?, CreatePopupMenu().ok()?) };
-    let visual_settings = format!("{} settings…", state.visual);
-    append(menu, MF_STRING, id(VisualSettings), &visual_settings);
-    append(
-        menu,
-        MF_STRING,
-        id(Configuration),
-        "Configuration…\tCtrl+Shift+H",
-    );
-    separator(menu);
-    append(menu, checked(state.bar), id(BarMode), "Bar mode");
-    append(
-        menu,
-        checked(state.on_top),
-        id(AlwaysOnTop),
-        "Always on top",
-    );
-    append(menu, checked(state.paused), id(Pause), "Pause\tP");
+    let visual = state.kind.label();
     let pop = if state.popped_out { "Dock" } else { "Pop out" };
-    append(
-        menu,
-        MF_STRING,
-        id(PopOut),
-        &format!("{pop} {}\tCtrl+Space", state.visual),
-    );
-    append(menu, MF_STRING, id(ResetLayout), "Reset layout");
-    separator(menu);
-    for gesture in GESTURES {
-        append(gestures, MF_STRING | MF_GRAYED, 0, gesture);
-    }
-    append(menu, MF_POPUP, gestures.0 as usize, "Mouse gestures");
-    separator(menu);
-    append(menu, MF_STRING, id(Quit), "Quit\tQ, Q");
-
-    let mut at = POINT::default();
-    // SAFETY: plain out-parameter; the menu and window are live. The window must be in
-    // front for the menu to close when the user clicks elsewhere.
-    let picked = unsafe {
-        let _ = GetCursorPos(&mut at);
-        let _ = SetForegroundWindow(window);
-        let picked = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-            at.x,
-            at.y,
-            None,
-            window,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        picked.0 as usize
-    };
-    picked
-        .checked_sub(1)
-        .and_then(|index| CHOICES.get(index).copied())
+    vec![
+        Item(VisualSettings, format!("{visual} settings…"), None, ""),
+        Item(Configuration, "Settings…".into(), None, "Ctrl+Shift+H"),
+        Separator,
+        Item(BarMode, "Bar mode".into(), Some(state.bar), ""),
+        Item(AlwaysOnTop, "Always on top".into(), Some(state.on_top), ""),
+        Item(Pause, "Pause".into(), Some(state.paused), "P"),
+        Item(PopOut, format!("{pop} {visual}"), None, "Ctrl+Space"),
+        Item(ResetLayout, "Reset layout".into(), None, ""),
+        Separator,
+        Item(Shortcuts, "Shortcuts and gestures…".into(), None, ""),
+        Separator,
+        Item(Quit, "Quit".into(), None, "Q, Q"),
+    ]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{CHOICES, id};
+/// The menu's size in logical pixels.
+pub(super) fn size(state: &MenuState) -> Size {
+    let height = lines(state)
+        .iter()
+        .map(|line| match line {
+            Line::Item(..) => ROW_HEIGHT,
+            Line::Separator => SEPARATOR_HEIGHT,
+        })
+        .sum::<f32>();
+    Size::new(WIDTH, height + 2.0 * PADDING)
+}
 
-    #[test]
-    fn menu_ids_round_trip_and_skip_zero() {
-        for (index, choice) in CHOICES.iter().enumerate() {
-            assert_eq!(id(*choice), index + 1);
+pub(super) fn view<'a, M: Clone + 'a>(
+    state: &MenuState,
+    on_pick: impl Fn(MenuChoice) -> M + 'a,
+) -> Element<'a, M> {
+    let rows = lines(state).into_iter().map(|line| match line {
+        Line::Item(choice, label, checked, shortcut) => {
+            let mark = match checked {
+                Some(true) => "✓",
+                _ => "",
+            };
+            let content = row![
+                text(mark)
+                    .size(theme::BODY_TEXT_SIZE)
+                    .width(Length::Fixed(16.0)),
+                text(label).size(theme::BODY_TEXT_SIZE).width(Length::Fill),
+                text(shortcut)
+                    .size(theme::SMALL_TEXT_SIZE)
+                    .style(theme::weak_text_style),
+            ]
+            .align_y(iced::alignment::Vertical::Center)
+            .spacing(6);
+            button(content)
+                .width(Length::Fill)
+                .height(Length::Fixed(ROW_HEIGHT))
+                .padding([0, 10])
+                .style(theme::menu_item_style)
+                .on_press(on_pick(choice))
+                .into()
         }
+        Line::Separator => {
+            container(container(Space::new().width(Length::Fill).height(1)).style(theme::divider))
+                .padding([4, 8])
+                .height(Length::Fixed(SEPARATOR_HEIGHT))
+                .into()
+        }
+    });
+    container(column(rows))
+        .padding(PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::menu_container)
+        .into()
+}
+
+/// Puts the menu window under the pointer, kept on its monitor, and in front.
+pub(super) fn place(hwnd: isize, logical: Size) {
+    let window = HWND(hwnd as *mut _);
+    // SAFETY: plain queries and a move of this thread's live window.
+    unsafe {
+        let mut at = POINT::default();
+        if GetCursorPos(&mut at).is_err() {
+            return;
+        }
+        let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = dpi_x as f32 / 96.0;
+        let (width, height) = (
+            (logical.width * scale).round() as i32,
+            (logical.height * scale).round() as i32,
+        );
+        let area = info.rcWork;
+        let x = at.x.min(area.right - width).max(area.left);
+        let y = at.y.min(area.bottom - height).max(area.top);
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(window);
     }
 }

@@ -151,6 +151,9 @@ struct UiApp {
     popout_windows: HashMap<window::Id, VisualContent>,
     exit_warning_until: Option<Instant>,
     held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
+    // The right-click menu's window and what it shows (Windows).
+    #[cfg(windows)]
+    menu: Option<(window::Id, context_menu::MenuState)>,
 }
 
 impl UiApp {
@@ -199,6 +202,8 @@ impl UiApp {
             popout_windows: HashMap::default(),
             exit_warning_until: None,
             held_shortcut: None,
+            #[cfg(windows)]
+            menu: None,
         };
         let restore_popouts = app.sync_visual_windows(&data, &data);
         let preview = app.preview_settings_page();
@@ -241,12 +246,16 @@ impl UiApp {
 
     /// Development builds only: `OPENMETERS_SETTINGS_PAGE` (general, audio, bar,
     /// appearance, or a visual's name) opens the settings window on that page at
-    /// start, to look at a page without driving the mouse.
+    /// start, and `menu` the right-click menu, to look at them without driving the mouse.
     fn preview_settings_page(&mut self) -> Task<Message> {
         #[cfg(debug_assertions)]
         if let Ok(name) = std::env::var("OPENMETERS_SETTINGS_PAGE") {
             use crate::domain::visuals::VisualKind;
             use crate::ui::config::ConfigTab;
+            #[cfg(windows)]
+            if name.eq_ignore_ascii_case("menu") {
+                return self.show_context_menu(VisualKind::Spectrogram);
+            }
             let tab = match name.to_lowercase().as_str() {
                 "general" => Some(ConfigTab::General),
                 "audio" => Some(ConfigTab::Audio),

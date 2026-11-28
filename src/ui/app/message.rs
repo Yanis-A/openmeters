@@ -51,6 +51,11 @@ pub(super) enum Message {
     BarResizeMove(iced::Point),
     BarResizeEnd,
     // The right-click menu's pick, for the visual it opened on (Windows).
+    // The right-click menu lost focus, or Escape was pressed in a window (Windows).
+    #[cfg(windows)]
+    WindowUnfocused(window::Id),
+    #[cfg(windows)]
+    EscapePressed(window::Id),
     #[cfg(windows)]
     MenuPicked(
         crate::domain::visuals::VisualKind,
@@ -134,6 +139,8 @@ pub(super) fn app_event(
             Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
                 Some(Message::ShortcutReleased(physical_key))
             }
+            #[cfg(windows)]
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused(window_id)),
             Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window_id)),
             Event::Window(window::Event::Resized(size)) => {
                 Some(Message::WindowResized(window_id, size))
@@ -154,6 +161,8 @@ pub(super) fn app_event(
             Some(Message::ToggleConfig)
         }
         Key::Named(keyboard::key::Named::Space) if ctrl => Some(Message::PopOutOrDock(window_id)),
+        #[cfg(windows)]
+        Key::Named(keyboard::key::Named::Escape) => Some(Message::EscapePressed(window_id)),
         Key::Character(ch) if no_modifiers && status != event::Status::Captured => {
             if ch.eq_ignore_ascii_case("p") {
                 Some(Message::TogglePause)
@@ -197,7 +206,16 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             return app.show_tab(crate::ui::config::ConfigTab::Visual(kind));
         }
         #[cfg(windows)]
-        Message::MenuPicked(kind, Some(choice)) => return app.on_menu_choice(kind, choice),
+        Message::MenuPicked(kind, Some(choice)) => {
+            let close = app.close_menu();
+            return Task::batch([close, app.on_menu_choice(kind, choice)]);
+        }
+        #[cfg(windows)]
+        Message::WindowUnfocused(id) | Message::EscapePressed(id)
+            if app.menu.is_some_and(|(menu, _)| menu == id) =>
+        {
+            return app.close_menu();
+        }
         Message::Visuals(visuals_msg) => {
             let manager = app.visual_manager.borrow();
             app.visuals_page.update(visuals_msg, &manager);
@@ -296,6 +314,10 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
 pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
     match app.window(window_id) {
         AppWindow::Main => app.main_window_view(window_id),
+        #[cfg(windows)]
+        AppWindow::Menu(state) => super::context_menu::view(&state, move |choice| {
+            Message::MenuPicked(state.kind, Some(choice))
+        }),
         AppWindow::Config => {
             let manager = app.visual_manager.borrow();
             let bar_outputs = app.bar_supported().then_some(&app.bar_outputs);

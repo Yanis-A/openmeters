@@ -332,11 +332,13 @@ impl ConfigPage {
         bar_outputs: Option<&BarOutputs>,
     ) -> Element<'_, ConfigMessage> {
         let content: Element<'_, ConfigMessage> = match self.tab {
-            ConfigTab::General => {
-                column![self.render_global_card(), self.render_visuals_card(manager)]
-                    .spacing(theme::SECTION_GAP)
-                    .into()
-            }
+            ConfigTab::General => column![
+                self.render_global_card(),
+                self.render_visuals_card(manager),
+                render_shortcuts_card(),
+            ]
+            .spacing(theme::SECTION_GAP)
+            .into(),
             ConfigTab::Audio => self.render_capture_card().into(),
             ConfigTab::Bar => match bar_outputs {
                 Some(outputs) => self.render_bar_card(outputs).into(),
@@ -777,4 +779,50 @@ impl std::fmt::Display for FlChoice {
             Self::Named(name) => f.write_str(name),
         }
     }
+}
+
+#[cfg(windows)]
+const RIGHT_CLICK: &str = "Menu of the visual under the pointer";
+#[cfg(not(windows))]
+const RIGHT_CLICK: &str = "Settings of the visual under the pointer";
+
+/// Every keyboard shortcut and mouse gesture, written down in one place.
+fn render_shortcuts_card<'a>() -> container::Container<'a, ConfigMessage> {
+    const SHORTCUTS: [(&str, &str); 12] = [
+        ("Ctrl+Shift+H", "Open or close these settings"),
+        ("Right click", RIGHT_CLICK),
+        ("P", "Pause or resume the meters"),
+        ("Q, Q", "Quit"),
+        (
+            "Ctrl+Space",
+            "Pop out the hovered visual, or dock a pop-out",
+        ),
+        (
+            "Alt + drag",
+            "Move a borderless window; near an edge, resize it",
+        ),
+        ("Bar edge drag", "Change the bar's height"),
+        ("Settings open", "Drag visuals to rearrange them"),
+        (
+            "Spectrogram: hold click",
+            "Frequency, note and time under the pointer",
+        ),
+        ("Spectrogram: Ctrl+scroll", "Zoom the frequency axis"),
+        (
+            "Spectrogram: Ctrl+drag",
+            "Pan while zoomed (or middle drag)",
+        ),
+        ("Loudness: double click", "Reset integrated LUFS"),
+    ];
+    let rows = SHORTCUTS.iter().map(|&(keys, action)| {
+        row![
+            text(keys)
+                .size(theme::BODY_TEXT_SIZE)
+                .width(Length::FillPortion(2)),
+            note(action).width(Length::FillPortion(3)),
+        ]
+        .spacing(theme::CONTROL_GAP)
+        .into()
+    });
+    card("Shortcuts and gestures", column(rows).spacing(6))
 }

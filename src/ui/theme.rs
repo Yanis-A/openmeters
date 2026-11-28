@@ -151,6 +151,43 @@ pub fn weak_container(theme: &Theme) -> container::Style {
         .border(border(theme, false))
 }
 
+/// An entry of the right-click menu: flat until hovered.
+pub fn menu_item_style(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let highlight = |amount| {
+        lerp_color(
+            palette.background.weak.color,
+            palette.background.base.text,
+            amount,
+        )
+    };
+    let background = match status {
+        button::Status::Hovered => Some(highlight(0.10)),
+        button::Status::Pressed => Some(highlight(0.16)),
+        _ => None,
+    };
+    button::Style {
+        background: background.map(Background::Color),
+        text_color: palette.background.base.text,
+        border: Border::default().rounded(radius(theme)),
+        ..button::Style::default()
+    }
+}
+
+/// The right-click menu's frame.
+pub fn menu_container(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style::default()
+        .background(palette.background.weak.color)
+        .color(palette.background.base.text)
+        .border(
+            Border::default()
+                .color(border_color(theme, true))
+                .width(1)
+                .rounded(radius(theme)),
+        )
+}
+
 pub fn section_header_style(theme: &Theme, status: button::Status) -> button::Style {
     let palette = theme.extended_palette();
     let background = match status {

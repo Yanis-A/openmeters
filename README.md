@@ -170,8 +170,12 @@ Known differences:
 - Audio that bypasses the Windows mixer (ASIO, exclusive mode) cannot be
   captured.
 - Right click opens a menu with every action and its shortcut: the
-  visual's settings, configuration, bar mode, always on top, pause, pop
-  out, reset layout, the mouse gestures, and quit.
+  visual's settings, settings, bar mode, always on top, pause, pop out,
+  reset layout, and quit. Settings → General lists every shortcut and
+  mouse gesture.
+- All settings live in one window with a sidebar (General, Audio, Bar,
+  Appearance, then each visual); each visual's technical settings sit
+  under Advanced.
 - Borderless windows have no frame to grab: hold `alt` and drag to move
   one, or drag near an edge to resize it. **Always on top** (Global card)
   keeps the main window and pop-outs above other windows.

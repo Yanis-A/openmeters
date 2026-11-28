@@ -107,6 +107,7 @@ elsewhere. Done after the theme model, so it is styled once.
 1. Part 1 (access): small, and it fixes "how do I quit". Done.
 2. Part 2 model and ready-made themes.
 3. FL Studio import, then Follow FL Studio.
-4. Themed right-click menu.
+4. Themed right-click menu. Done (2026-11-28), in the settings window's
+   neutral look rather than the theme's, as the user asked.
 
 Each step is committed on its own.
