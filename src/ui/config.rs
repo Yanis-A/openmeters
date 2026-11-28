@@ -609,6 +609,15 @@ impl ConfigPage {
             .width(Length::Fill);
         let import = action_button("Import", Some(ConfigMessage::ImportFlTheme)).padding([4, 8]);
         let follow = self.settings.borrow().data.follow_fl_theme;
+        let showing = self.settings.borrow().overlay_active();
+        let status = if showing {
+            "FL Studio is open: the meters show its theme. Yours below comes back \
+             when FL is minimized or closed."
+        } else if follow {
+            "The meters show FL Studio's theme whenever FL is open, and yours otherwise."
+        } else {
+            "Tick to show FL Studio's theme whenever FL is open, and yours otherwise."
+        };
         column![
             row![
                 text("FL Studio").size(theme::BODY_TEXT_SIZE),
@@ -618,10 +627,11 @@ impl ConfigPage {
             .spacing(theme::CONTROL_GAP)
             .align_y(Vertical::Center),
             toggle(
-                "Follow FL Studio's active theme",
+                "Show FL Studio's theme while FL is open",
                 follow,
                 ConfigMessage::FollowFlToggled
             ),
+            note(status),
         ]
         .spacing(theme::CONTROL_GAP)
     }

@@ -70,6 +70,9 @@ pub(super) enum Message {
     // FL Studio's active theme changed, or Follow FL Studio just started (Windows).
     #[cfg(windows)]
     FlActiveTheme(crate::persistence::settings::ThemeFile),
+    // FL Studio opened, or was minimized or closed (Windows).
+    #[cfg(windows)]
+    FlPresence(bool),
     Quit,
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
@@ -259,13 +262,13 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::WindowMoved(id) => return app.query_display_interval(id),
         #[cfg(windows)]
         Message::FlActiveTheme(theme) => {
-            let name = crate::persistence::settings::ThemeName::new(super::FL_ACTIVE_THEME);
-            if let Some(name) = name
-                && app.settings_handle.borrow().data.follow_fl_theme
-            {
-                app.settings_handle.import_theme(name, theme);
-                app.config_page.refresh_theme_choices();
-            }
+            app.fl_theme = Some(theme);
+            app.sync_fl_overlay();
+        }
+        #[cfg(windows)]
+        Message::FlPresence(open) => {
+            app.fl_open = open;
+            app.sync_fl_overlay();
         }
         Message::Refresh => app.refresh(),
         Message::SettingsFilesChanged => {

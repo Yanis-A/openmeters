@@ -154,6 +154,11 @@ struct UiApp {
     // The right-click menu's window and what it shows (Windows).
     #[cfg(windows)]
     menu: Option<(window::Id, context_menu::MenuState)>,
+    // FL Studio's active theme and whether FL is open, while following it (Windows).
+    #[cfg(windows)]
+    fl_theme: Option<crate::persistence::settings::ThemeFile>,
+    #[cfg(windows)]
+    fl_open: bool,
 }
 
 impl UiApp {
@@ -204,6 +209,10 @@ impl UiApp {
             held_shortcut: None,
             #[cfg(windows)]
             menu: None,
+            #[cfg(windows)]
+            fl_theme: None,
+            #[cfg(windows)]
+            fl_open: false,
         };
         let restore_popouts = app.sync_visual_windows(&data, &data);
         let preview = app.preview_settings_page();
@@ -271,6 +280,16 @@ impl UiApp {
             }
         }
         Task::none()
+    }
+
+    /// Shows FL Studio's theme over the user's own while following FL and FL is open.
+    #[cfg(windows)]
+    fn sync_fl_overlay(&self) {
+        let follow = self.settings_handle.borrow().data.follow_fl_theme;
+        let overlay = (follow && self.fl_open)
+            .then(|| self.fl_theme.clone())
+            .flatten();
+        self.settings_handle.set_overlay(overlay);
     }
 
     fn visuals_active(&self) -> bool {

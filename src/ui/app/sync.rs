@@ -28,6 +28,10 @@ impl UiApp {
         if was.theme != now.theme {
             self.config_page.refresh_theme_choices();
         }
+        #[cfg(windows)]
+        if was.follow_fl_theme != now.follow_fl_theme {
+            self.sync_fl_overlay();
+        }
         if old.theme.background != new.theme.background || old.theme.recipe != new.theme.recipe {
             self.config_page.show_background();
         }

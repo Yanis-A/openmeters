@@ -51,6 +51,9 @@ pub struct SettingsManager {
     changed: bool,
     document: Document<UiSettings>,
     theme_document: Option<Document<ThemeFile>>,
+    // A theme shown over the user's own without replacing it, e.g. FL Studio's
+    // while FL is open. Never saved.
+    overlay: Option<ThemeFile>,
     theme_store: ThemeStore,
     file_changes: Notifier,
 }
@@ -98,6 +101,7 @@ impl SettingsManager {
             changed: false,
             document,
             theme_document,
+            overlay: None,
             theme_store,
             file_changes,
         }
@@ -115,7 +119,14 @@ impl SettingsManager {
     }
     /// The theme as the visuals show it, with its recipe's palettes generated.
     pub fn resolved_theme(&self) -> ThemeFile {
-        self.theme.resolved()
+        self.shown_theme().resolved()
+    }
+    /// Whether a theme shows over the user's own (FL Studio's, while FL is open).
+    pub fn overlay_active(&self) -> bool {
+        self.overlay.is_some()
+    }
+    fn shown_theme(&self) -> &ThemeFile {
+        self.overlay.as_ref().unwrap_or(&self.theme)
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut UiSettings)) {
@@ -148,7 +159,8 @@ impl SettingsManager {
         if theme == self.theme {
             return;
         }
-        if shown {
+        // Under an overlay, the user's theme changes out of sight: nothing shown moves.
+        if shown && self.overlay.is_none() {
             edit(&mut self.applied.theme);
         } else {
             self.changed = true;
@@ -242,7 +254,7 @@ impl SettingsManager {
         }
         let current = Snapshot {
             settings: self.data.clone(),
-            theme: self.theme.resolved(),
+            theme: self.shown_theme().resolved(),
         };
         Some((
             std::mem::replace(&mut self.applied, current.clone()),
@@ -296,6 +308,15 @@ impl SettingsHandle {
     /// and makes it active.
     pub fn save_theme_as(&self, name: ThemeName) {
         self.0.borrow_mut().save_theme_as(name);
+    }
+
+    /// Shows `theme` over the user's own, or the user's own again with `None`.
+    pub fn set_overlay(&self, theme: Option<ThemeFile>) {
+        let mut manager = self.0.borrow_mut();
+        if manager.overlay != theme {
+            manager.overlay = theme;
+            manager.changed = true;
+        }
     }
 
     /// Saves `theme` as theme `name` and makes it active, as an import does.
@@ -519,5 +540,31 @@ mod tests {
         fs::remove_file(&path).unwrap();
         manager.document.flush();
         assert_eq!(json(&path)["decorations"], true);
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn an_overlay_shows_over_the_theme_without_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = SettingsHandle::load_from(dir.path());
+        let overlay = ThemeFile {
+            background: Some(iced::Color::WHITE.into()),
+            ..Default::default()
+        };
+
+        handle.set_overlay(Some(overlay.clone()));
+        let (_, shown) = handle.take_change().unwrap();
+        assert_eq!(shown.theme.background, overlay.background);
+        assert!(handle.borrow().data.theme.is_none());
+        assert!(handle.borrow().theme().background.is_none());
+
+        handle.set_overlay(None);
+        let (_, shown) = handle.take_change().unwrap();
+        assert_eq!(shown.theme.background, None);
+        assert!(handle.take_change().is_none());
     }
 }

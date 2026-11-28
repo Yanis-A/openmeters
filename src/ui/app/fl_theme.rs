@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-//! Follow FL Studio (Windows): watches FL Studio's active theme and hands it
-//! over whenever it changes, starting with the current one.
+//! Follow FL Studio (Windows): watches FL Studio's active theme and whether FL
+//! is open. While FL is open (not minimized, on any monitor), its theme shows
+//! over the user's own; once FL is minimized or closed, the user's comes back.
 
 use super::message::Message;
 use crate::persistence::flstudio;
@@ -13,19 +14,25 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const REPAINT_DELAY: Duration = Duration::from_millis(800);
 
 pub(super) fn events(_: &()) -> async_channel::Receiver<Message> {
-    let (sender, receiver) = async_channel::bounded(1);
+    let (sender, receiver) = async_channel::bounded(4);
     let spawned = std::thread::Builder::new()
         .name("openmeters-fl-theme".into())
         .spawn(move || {
             let mut last: Option<Vec<u8>> = None;
+            let mut was_open: Option<bool> = None;
             while !sender.is_closed() {
+                let open = super::fl_sample::fl_open();
                 let active = flstudio::find().active;
                 let text = active.as_ref().and_then(|path| std::fs::read(path).ok());
-                if text.is_some() && text != last {
+                // A new theme, or FL coming back up: read it, and FL's real top bar.
+                let reopened = open && was_open == Some(false);
+                if text.is_some() && (text != last || reopened || was_open.is_none()) {
                     let mut theme = active
                         .as_deref()
                         .and_then(|path| flstudio::load(path, super::FL_ACTIVE_THEME));
-                    std::thread::sleep(REPAINT_DELAY);
+                    if open {
+                        std::thread::sleep(REPAINT_DELAY);
+                    }
                     if let (Some(theme), Some(color)) =
                         (theme.as_mut(), super::fl_sample::toolbar_color())
                     {
@@ -37,6 +44,12 @@ pub(super) fn events(_: &()) -> async_channel::Receiver<Message> {
                         return;
                     }
                     last = text;
+                }
+                if was_open != Some(open) {
+                    if sender.send_blocking(Message::FlPresence(open)).is_err() {
+                        return;
+                    }
+                    was_open = Some(open);
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }

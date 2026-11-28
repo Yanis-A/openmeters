@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GA_ROOT, GetAncestor, GetWindowRect, IsIconic, WindowFromPoint,
+    FindWindowW, GA_ROOT, GetAncestor, GetWindowRect, IsIconic, IsWindowVisible, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -52,6 +52,15 @@ fn shows_at(window: HWND, rect: RECT, strip: i32) -> bool {
         // SAFETY: plain queries; a stale handle only fails the comparison.
         unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == window }
     })
+}
+
+/// Whether FL Studio's main window is open and not minimized, on any monitor.
+pub(super) fn fl_open() -> bool {
+    // SAFETY: plain queries; a missing window is just not open.
+    unsafe {
+        FindWindowW(w!("TFruityLoopsMainForm"), PCWSTR::null())
+            .is_ok_and(|window| IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool())
+    }
 }
 
 /// The empty toolbar colour of the running FL Studio, if its top bar is on screen.
