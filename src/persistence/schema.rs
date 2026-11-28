@@ -21,7 +21,7 @@ pub fn clamp_bar_height(height: u32) -> BarHeight {
 
 crate::macros::choice_enum!(#[derive(Default)] pub enum BarAlignment { Top => "Top", #[default] Bottom => "Bottom" });
 // This fork starts at 60 FPS: smooth for meters, and on a 144 Hz monitor it
-// takes a third of the CPU that matching the display does.
+// takes less than half the CPU that matching the display does.
 crate::macros::choice_enum!(#[derive(Default)] pub enum VisualFrameRate {
     Fps30 => "30 FPS",
     #[default] Fps60 => "60 FPS",

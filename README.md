@@ -5,11 +5,53 @@
 Fast and professional audio metering for Linux.
 
 > [!NOTE]
-> **This is an unofficial Windows port** (branch `windows-port`). The
-> upstream project is Linux-only by design and does not support
-> Windows; please do not report Windows issues upstream. All the DSP,
-> visuals and UI are upstream's work, unchanged; only the platform
-> layer differs. See [Windows](#windows) below.
+> **This is an unofficial Windows fork** (branch `windows-port`) of
+> [OpenMeters](https://github.com/httpsworldview/openmeters) by Maika
+> Namuo. The upstream project is Linux-only by design and does not
+> support Windows; please do not report Windows issues upstream. The
+> DSP and the visuals are upstream's work; the fork adds a Windows
+> platform layer and the features listed in
+> [What this fork adds](#what-this-fork-adds). See also
+> [Windows](#windows) below.
+
+## What this fork adds
+
+On top of upstream OpenMeters, for Windows:
+
+- **Runs on Windows.** WASAPI capture of any output (loopback) or
+  input, per-application capture (Windows 10 2004 or newer), DirectX 12
+  rendering with a software fallback, settings in `%APPDATA%\openmeters`.
+- **Bar mode as a Windows AppBar** on any monitor, top or bottom: its
+  strip is reserved like the taskbar's. It steps behind full-screen
+  games and videos and stops drawing while hidden, follows monitors
+  being plugged or unplugged, and takes its strip back if Explorer
+  restarts.
+- **A right-click menu** with every action and its shortcut, opened at
+  the pointer: the visual's settings, settings, bar mode, always on top,
+  pause, pop out, reset layout, shortcuts, quit.
+- **Alt + drag** moves or resizes borderless windows; **Always on top**
+  keeps the meters above other windows.
+- **One settings window** with a sidebar (General, Audio, Bar,
+  Appearance, then a page per visual), everyday settings first and the
+  technical ones under Advanced, in a calm neutral look of its own that
+  stays readable whatever the meters' theme. It opens on the monitor
+  you are working on.
+- **Themes from a few colours**: a background and one or two accents
+  generate every visual's palette, in an *Audio* style (meaningful
+  colours, such as loudness zones) or a *Design* style (theme colours
+  only), with ready-made themes.
+- **FL Studio themes**: import any installed, saved or downloaded
+  `.flstheme`, or show FL Studio's active theme over yours while FL is
+  open, with the background read off FL's own top bar. Your theme comes
+  back once FL is closed or minimized.
+- **Lighter by default**: 60 FPS instead of the display's rate (less than half
+  the CPU on a 144 Hz monitor; *Match main display* stays
+  available), and nothing polled in the background.
+- **Different defaults**: the stereometer opens as a goniometer
+  (Lissajous diamond).
+- **An installer and an icon**: `install.cmd` installs it for your user
+  with a Start menu shortcut, no admin rights; the icon is the original
+  sine wave swept in the spectrogram's colours.
 
 ## Features
 
@@ -183,8 +225,8 @@ Known differences:
   installed, saved or downloaded `.flstheme`), and **Follow FL Studio's
   active theme** keeps the meters in step with it.
 - The bar steps behind full-screen applications and has no taskbar
-  button; close it with `q` twice, or turn bar mode off in the
-  configuration.
+  button; close it from the right-click menu (**Quit**), with `q`
+  twice, or turn bar mode off in the settings.
 
 To build it, install [rustup](https://rustup.rs/) with the MSVC
 toolchain (Visual Studio Build Tools, "Desktop development with C++"),
