@@ -1,18 +1,21 @@
-# OpenMeters
+# Sightline Meters
 
 ![Demo GIF](https://github.com/user-attachments/assets/36fda58f-fe6c-4617-9a7a-ce413c1e925e)
 
-Fast and professional audio metering for Linux.
+Audio meters for Windows, at a glance in a bar across your screen.
+Based on [OpenMeters](https://github.com/httpsworldview/openmeters) by
+Maika Namuo, fast and professional audio metering for Linux.
 
 > [!NOTE]
-> **This is an unofficial Windows fork** (branch `windows-port`) of
-> [OpenMeters](https://github.com/httpsworldview/openmeters) by Maika
-> Namuo. The upstream project is Linux-only by design and does not
-> support Windows; please do not report Windows issues upstream. The
-> DSP and the visuals are upstream's work; the fork adds a Windows
-> platform layer and the features listed in
-> [What this fork adds](#what-this-fork-adds). See also
-> [Windows](#windows) below.
+> **Sightline Meters is an unofficial Windows fork** (branch
+> `windows-port`) of OpenMeters. The upstream project is Linux-only by
+> design and does not support Windows; please do not report issues with
+> this fork upstream. The DSP and the visuals are upstream's work; the
+> fork adds a Windows platform layer and the features listed in
+> [What this fork adds](#what-this-fork-adds). The sections from
+> [Features](#features) on describe upstream OpenMeters, and its Linux
+> installation instructions install upstream OpenMeters, not this fork.
+> See [Windows](#windows) for this fork.
 
 ## What this fork adds
 
@@ -20,7 +23,9 @@ On top of upstream OpenMeters, for Windows:
 
 - **Runs on Windows.** WASAPI capture of any output (loopback) or
   input, per-application capture (Windows 10 2004 or newer), DirectX 12
-  rendering with a software fallback, settings in `%APPDATA%\openmeters`.
+  rendering with a software fallback, settings in
+  `%APPDATA%\Sightline Meters` (copied from `%APPDATA%\openmeters`
+  the first time, for those who used the OpenMeters-named builds).
 - **Bar mode as a Windows AppBar** on any monitor, top or bottom: its
   strip is reserved like the taskbar's. It steps behind full-screen
   games and videos and stops drawing while hidden, follows monitors
@@ -195,7 +200,7 @@ else:
 | PipeWire capture | WASAPI loopback capture (`src/infra/wasapi/`) |
 | Per-application capture | Process loopback per application, summed (Windows 10 2004 or newer) |
 | Device capture | Any output (by loopback) or input endpoint |
-| Settings in `$XDG_CONFIG_HOME/openmeters` | Settings in `%APPDATA%\openmeters` |
+| Settings in `$XDG_CONFIG_HOME/openmeters` | Settings in `%APPDATA%\Sightline Meters` |
 | inotify live reload | `ReadDirectoryChangesW` live reload |
 | Vulkan / GL rendering | DirectX 12 (WARP software fallback) |
 | Wayland layer-shell bar mode | Bar mode as a Windows AppBar: the strip is reserved like the taskbar's |
@@ -238,10 +243,12 @@ cd openmeters
 cargo build --release
 ```
 
-The binary is `target\release\openmeters.exe`. To install it for your
-user, so Windows Search and the Start menu find it, double-click
+The binary is `target\release\openmeters.exe` (the build keeps
+upstream's name). To install it for your user as Sightline Meters, so
+Windows Search and the Start menu find it, double-click
 `packaging\windows\install.cmd` (from a release zip, the same script sits
-next to the exe); `install.cmd -Uninstall` removes it. Run with
+next to the exe); it replaces an install from the OpenMeters-named
+builds, and `install.cmd -Uninstall` removes it. Run with
 `$env:RUST_LOG="openmeters=debug"` and a debug build (`cargo run`) to see
 capture logs in the console.
 
@@ -453,6 +460,9 @@ out.
 - **wgpu** (<https://github.com/gfx-rs/wgpu>)
 
 ## License
+
+Sightline Meters is a fork of OpenMeters and is licensed under the same
+terms; the copyright notices in the source stay Maika Namuo's.
 
 OpenMeters is licensed under the GNU General Public License v3.0 or
 later; see [LICENSE](LICENSE). You may reuse its code, including in

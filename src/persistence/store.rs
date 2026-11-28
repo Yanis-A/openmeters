@@ -17,13 +17,47 @@ use tracing::warn;
 
 #[cfg(windows)]
 fn config_dir() -> PathBuf {
-    // %APPDATA%\openmeters, the roaming per-user settings folder.
-    std::env::var_os("APPDATA")
+    // %APPDATA%\Sightline Meters, the roaming per-user settings folder.
+    let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .or_else(|| std::env::home_dir().map(|home| home.join("AppData").join("Roaming")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("openmeters")
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = roaming.join("Sightline Meters");
+    // Builds named OpenMeters kept their settings in %APPDATA%\openmeters.
+    if let Err(err) = adopt_settings(&roaming.join("openmeters"), &dir) {
+        warn!("[settings] could not copy the OpenMeters settings: {err}");
+    }
+    dir
+}
+
+/// Copies the settings folder `old` (its files and folders, such as themes)
+/// to `new` when `new` does not exist yet. `old` stays as it was.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn adopt_settings(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+    if new.exists() || !old.is_dir() {
+        return Ok(());
+    }
+    // Copied aside first, so an interrupted copy never looks like settings.
+    let staging = new.with_extension("partial");
+    let _ = std::fs::remove_dir_all(&staging);
+    copy_dir(old, &staging)?;
+    std::fs::rename(&staging, new)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -347,6 +381,38 @@ impl SettingsHandle {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_from_an_openmeters_build_are_copied_once() {
+        let root = tempfile::tempdir().unwrap();
+        let (old, new) = (
+            root.path().join("openmeters"),
+            root.path().join("Sightline Meters"),
+        );
+        std::fs::create_dir_all(old.join("themes")).unwrap();
+        std::fs::write(old.join("settings.json"), "{}").unwrap();
+        std::fs::write(old.join("themes").join("Mine.json"), "{}").unwrap();
+
+        super::adopt_settings(&old, &new).unwrap();
+        assert!(new.join("settings.json").is_file());
+        assert!(new.join("themes").join("Mine.json").is_file());
+        assert!(old.join("settings.json").is_file(), "the old folder stays");
+        assert!(!new.with_extension("partial").exists());
+
+        // Once the new folder exists, its settings win.
+        std::fs::write(new.join("settings.json"), "{\"kept\": true}").unwrap();
+        super::adopt_settings(&old, &new).unwrap();
+        assert!(
+            std::fs::read_to_string(new.join("settings.json"))
+                .unwrap()
+                .contains("kept")
+        );
+
+        // Nothing to adopt: nothing is created.
+        let fresh = root.path().join("fresh");
+        super::adopt_settings(&root.path().join("missing"), &fresh).unwrap();
+        assert!(!fresh.exists());
+    }
+
     use super::*;
     use crate::persistence::{document::Stored, schema::VisualFrameRate};
     use std::fs;

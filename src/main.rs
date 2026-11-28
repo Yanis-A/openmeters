@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     {
         eprintln!("[telemetry] failed to initialise tracing subscriber: {err}");
     }
-    info!("OpenMeters starting up");
+    info!("Sightline Meters (based on OpenMeters) starting up");
 
     let settings_handle = SettingsHandle::load_and_watch();
     let capture_config = settings_handle.borrow().data.capture_config();

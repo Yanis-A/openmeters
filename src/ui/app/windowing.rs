@@ -28,6 +28,8 @@ use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
 pub(super) const APP_ID: &str = "openmeters-ui";
+/// The name this fork goes by; it is based on OpenMeters by Maika Namuo.
+pub(crate) const APP_NAME: &str = "Sightline Meters";
 pub(super) const WINDOW_MIN_SIZE: Size = Size::new(200.0, 150.0);
 // The settings window: a sidebar and a page.
 const TOOL_WINDOW_SIZE: Size = Size::new(800.0, 620.0);
@@ -448,11 +450,11 @@ impl UiApp {
 
     pub(super) fn title(&self, window_id: window::Id) -> String {
         match self.window(window_id) {
-            AppWindow::Config => "Settings - OpenMeters".into(),
-            AppWindow::Popout(popout) => format!("{} - OpenMeters", popout.kind().label()),
-            AppWindow::Main | AppWindow::Unknown => "OpenMeters".into(),
+            AppWindow::Config => format!("Settings - {APP_NAME}"),
+            AppWindow::Popout(popout) => format!("{} - {APP_NAME}", popout.kind().label()),
+            AppWindow::Main | AppWindow::Unknown => APP_NAME.into(),
             #[cfg(windows)]
-            AppWindow::Menu(_) => "OpenMeters".into(),
+            AppWindow::Menu(_) => APP_NAME.into(),
         }
     }
 

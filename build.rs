@@ -15,9 +15,10 @@ fn windows_resources() {
     let mut resources = winresource::WindowsResource::new();
     resources
         .set_icon(ICON)
-        .set("ProductName", "OpenMeters")
-        .set("FileDescription", "OpenMeters")
-        .set("OriginalFilename", "openmeters.exe")
+        .set("ProductName", "Sightline Meters")
+        .set("FileDescription", "Sightline Meters")
+        .set("Comments", "Based on OpenMeters by Maika Namuo")
+        .set("OriginalFilename", "sightline-meters.exe")
         .set(
             "LegalCopyright",
             "Copyright (C) 2026 Maika Namuo. GPL-3.0-or-later.",
