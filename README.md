@@ -55,8 +55,8 @@ On top of upstream OpenMeters, for Windows:
 - **Different defaults**: the stereometer opens as a goniometer
   (Lissajous diamond).
 - **An installer and an icon**: `install.cmd` installs it for your user
-  with a Start menu shortcut, no admin rights; the icon is the original
-  sine wave swept in the spectrogram's colours.
+  with a Start menu shortcut, no admin rights; the icon is a waveform
+  standing on a horizon line over its reflection.
 
 ## Features
 
