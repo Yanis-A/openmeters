@@ -64,6 +64,9 @@ pub(super) enum Message {
     // The main window's display refreshes at this interval (Windows).
     #[cfg(windows)]
     DisplayInterval(Option<std::time::Duration>),
+    // Monitors were plugged, removed or set to another mode (Windows).
+    #[cfg(windows)]
+    DisplaysChanged,
     // A full-screen application covered or uncovered the bar (Windows).
     #[cfg(windows)]
     BarCovered,
@@ -260,6 +263,13 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         #[cfg(windows)]
         Message::WindowMoved(id) => return app.query_display_interval(id),
+        // The refresh rate may have changed with them.
+        #[cfg(windows)]
+        Message::DisplaysChanged => {
+            if let Some(id) = app.main_window.id() {
+                return app.query_display_interval(id);
+            }
+        }
         #[cfg(windows)]
         Message::FlActiveTheme(theme) => {
             app.fl_theme = Some(theme);

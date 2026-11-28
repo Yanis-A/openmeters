@@ -22,7 +22,7 @@ pub(super) fn events(_: &()) -> async_channel::Receiver<Message> {
             let mut was_open: Option<bool> = None;
             while !sender.is_closed() {
                 let open = super::fl_sample::fl_open();
-                let active = flstudio::find().active;
+                let active = flstudio::active();
                 let text = active.as_ref().and_then(|path| std::fs::read(path).ok());
                 // A new theme, or FL coming back up: read it, and FL's real top bar.
                 let reopened = open && was_open == Some(false);

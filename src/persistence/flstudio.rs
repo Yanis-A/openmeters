@@ -155,10 +155,21 @@ fn collect(dir: &Path, depth: usize, out: &mut BTreeMap<String, PathBuf>) {
     }
 }
 
+fn image_line() -> Option<RegKey> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Image-Line")
+        .ok()
+}
+
+/// The theme FL Studio uses now: registry reads only, cheap enough to poll.
+pub fn active() -> Option<PathBuf> {
+    let image_line = image_line()?;
+    active_theme(&image_line, &paths(&image_line).shared)
+}
+
 /// Looks for FL Studio's themes, in the folders its registry entries name.
 pub fn find() -> FlThemes {
-    let Ok(image_line) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Image-Line")
-    else {
+    let Some(image_line) = image_line() else {
         return FlThemes::default();
     };
     let Paths { shared, install } = paths(&image_line);

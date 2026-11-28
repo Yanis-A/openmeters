@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-//! Monitors for bar mode on Windows, by friendly name, rescanned in the background.
+//! Monitors for bar mode on Windows, by friendly name, rescanned when Windows
+//! reports a display change.
 #![allow(unsafe_code)]
 
 use super::message::Message;
@@ -16,17 +17,26 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, LUID, RECT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, LUID, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
     HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
 };
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::BOOL;
-use windows::core::PCWSTR;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    MONITORINFOF_PRIMARY, MSG, PostMessageW, RegisterClassW, SetTimer, WM_APP, WM_DISPLAYCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+use windows::core::{BOOL, PCWSTR, w};
 
-const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
+// Used only if the display-change listener cannot start.
+const FALLBACK_RESCAN: Duration = Duration::from_secs(2);
+const WM_RESCAN: u32 = WM_APP + 1;
+const SETTLE_TIMER: usize = 1;
+const SETTLE_MS: u32 = 500;
+const SAFETY_TIMER: usize = 2;
+const SAFETY_RESCAN_MS: u32 = 30_000;
 const BUILT_IN_NAME: &str = "Built-in display";
 
 #[derive(Debug, Clone)]
@@ -235,6 +245,115 @@ pub(super) fn refresh_interval(hwnd: isize) -> Option<Duration> {
     }
 }
 
+/// Sends what changed between the monitors `known` and the connected ones.
+/// False once nobody listens.
+fn announce(sender: &async_channel::Sender<Message>, known: &mut BTreeMap<u32, String>) -> bool {
+    let now: BTreeMap<u32, String> = scan().into_iter().map(|m| (m.id, m.name)).collect();
+    let added = now.iter().filter_map(|(id, name)| match known.get(id) {
+        None => Some((*id, name.clone(), BarOutputEvent::Added)),
+        Some(old) if old != name => Some((*id, name.clone(), BarOutputEvent::Updated)),
+        Some(_) => None,
+    });
+    let removed = known
+        .iter()
+        .filter(|(id, _)| !now.contains_key(id))
+        .map(|(id, name)| (*id, name.clone(), BarOutputEvent::Removed));
+    for (id, name, event) in removed.chain(added).collect::<Vec<_>>() {
+        if sender
+            .send_blocking(Message::BarOutput(id, Some(name), event))
+            .is_err()
+        {
+            return false;
+        }
+    }
+    *known = now;
+    true
+}
+
+unsafe extern "system" fn listener(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_DISPLAYCHANGE {
+        // SAFETY: posts to this live window, handled by the loop in `listen`.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_RESCAN, WPARAM(0), LPARAM(0)) };
+    }
+    // SAFETY: forwards the message this procedure received.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// A hidden top-level window: Windows tells only those of display changes.
+fn listener_window() -> Option<HWND> {
+    // SAFETY: registers a class whose procedure is `listener`, then creates an
+    // invisible window of it; registering twice just fails harmlessly.
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let class = w!("OpenMetersDisplayListener");
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(listener),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&window_class);
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()
+    }
+}
+
+/// Rescans when Windows says the displays changed, a moment later so the
+/// change settles, and every `SAFETY_RESCAN_MS` in case a notice is missed.
+/// False if the listener could not start.
+fn listen(sender: &async_channel::Sender<Message>, known: &mut BTreeMap<u32, String>) -> bool {
+    let Some(window) = listener_window() else {
+        return false;
+    };
+    // SAFETY: timers and messages of this thread's own window, destroyed at the end.
+    unsafe {
+        SetTimer(Some(window), SAFETY_TIMER, SAFETY_RESCAN_MS, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let still_listened = match (msg.message, msg.wParam.0) {
+                (WM_RESCAN, _) => {
+                    SetTimer(Some(window), SETTLE_TIMER, SETTLE_MS, None);
+                    true
+                }
+                (WM_TIMER, SETTLE_TIMER) => {
+                    let _ = KillTimer(Some(window), SETTLE_TIMER);
+                    tracing::debug!("[ui] displays changed, rescanning monitors");
+                    announce(sender, known)
+                        && sender.send_blocking(Message::DisplaysChanged).is_ok()
+                }
+                (WM_TIMER, SAFETY_TIMER) => announce(sender, known),
+                _ => {
+                    DispatchMessageW(&msg);
+                    true
+                }
+            };
+            if !still_listened {
+                break;
+            }
+        }
+        let _ = DestroyWindow(window);
+    }
+    true
+}
+
 /// Announces monitors as bar outputs, then their changes, from a background thread.
 pub(super) fn events(_: &()) -> async_channel::Receiver<Message> {
     let (sender, receiver) = async_channel::unbounded();
@@ -242,28 +361,12 @@ pub(super) fn events(_: &()) -> async_channel::Receiver<Message> {
         .name("openmeters-monitors".into())
         .spawn(move || {
             let mut known: BTreeMap<u32, String> = BTreeMap::new();
-            loop {
-                let now: BTreeMap<u32, String> =
-                    scan().into_iter().map(|m| (m.id, m.name)).collect();
-                let added = now.iter().filter_map(|(id, name)| match known.get(id) {
-                    None => Some((*id, name.clone(), BarOutputEvent::Added)),
-                    Some(old) if old != name => Some((*id, name.clone(), BarOutputEvent::Updated)),
-                    Some(_) => None,
-                });
-                let removed = known
-                    .iter()
-                    .filter(|(id, _)| !now.contains_key(id))
-                    .map(|(id, name)| (*id, name.clone(), BarOutputEvent::Removed));
-                for (id, name, event) in removed.chain(added).collect::<Vec<_>>() {
-                    if sender
-                        .send_blocking(Message::BarOutput(id, Some(name), event))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                known = now;
-                std::thread::sleep(RESCAN_INTERVAL);
+            if !announce(&sender, &mut known) || listen(&sender, &mut known) {
+                return;
+            }
+            tracing::warn!("[ui] no display-change notices; rescanning monitors on a timer");
+            while announce(&sender, &mut known) {
+                std::thread::sleep(FALLBACK_RESCAN);
             }
         });
     if let Err(err) = spawned {

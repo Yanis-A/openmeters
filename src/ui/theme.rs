@@ -216,7 +216,10 @@ pub fn sidebar_item(theme: &Theme, selected: bool, status: button::Status) -> bu
 pub fn sidebar_marker(theme: &Theme, selected: bool) -> container::Style {
     let style = container::Style::default().border(Border::default().rounded(1));
     if selected {
-        style.background(with_alpha(theme.extended_palette().primary.base.color, 0.75))
+        style.background(with_alpha(
+            theme.extended_palette().primary.base.color,
+            0.75,
+        ))
     } else {
         style
     }
