@@ -115,7 +115,10 @@ macro_rules! settings_modules {
                         if changed {
                             let config = VisualConfig::$variant(pane.settings);
                             settings.edit(|s| {
-                                if let Some(instance) = s.current_row_mut().instance_mut(id) {
+                                let instance = s.current_row_mut().instance_mut(id);
+                                if let Some(instance) = instance
+                                    && instance.kind == VisualKind::$variant
+                                {
                                     instance.config = config;
                                 }
                             });
@@ -359,6 +362,26 @@ mod tests {
         let first = row.first_of(VisualKind::Waveform).unwrap().id;
         assert_ne!(speed(first), speed(copy));
         assert_eq!(speed(copy), 123.0);
+    }
+
+    #[test]
+    fn a_page_never_writes_a_config_of_another_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = SettingsHandle::load_from(dir.path());
+        let manager = VisualManagerHandle::default();
+        let mut pane = open(VisualKind::Waveform, &settings);
+        let id = pane.id();
+        let other = VisualConfig::default_for(VisualKind::Loudness);
+        settings.edit(|s| {
+            let instance = s.current_row_mut().instance_mut(id).unwrap();
+            instance.kind = VisualKind::Loudness;
+            instance.config = other;
+        });
+        let message = SettingsMessage::Waveform(ScrollSpeed(123.0));
+        pane.handle(message, &manager, &settings);
+        let settings = settings.borrow();
+        let instance = settings.data.current_row().instance(id).unwrap();
+        assert_eq!(instance.config, other);
     }
 
     #[test]
