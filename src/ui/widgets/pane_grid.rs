@@ -9,11 +9,11 @@ use iced::advanced::widget::{self, tree::Tree};
 use iced::advanced::{Layout, Renderer as _, Shell, Widget, layout, mouse};
 use iced::{Element, Event, Length, Point, Rectangle, Size, keyboard};
 
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::InstanceId;
 use crate::util::color::with_alpha;
 use crate::visuals::render::common::{fill_bordered_rect, fill_rect};
 
-pub type Pane = VisualKind;
+pub type Pane = InstanceId;
 
 const DIVIDER_HIT_WIDTH: f32 = 8.0;
 const EPS: f32 = 0.001;
@@ -63,6 +63,8 @@ pub struct Content<'a, Message> {
     body: Element<'a, Message>,
     min_width: f32,
     basis_width: f32,
+    // A Ctrl drag pans the pane's view instead of moving the pane.
+    pans_with_control: bool,
 }
 
 impl<'a, Message> Content<'a, Message> {
@@ -71,7 +73,13 @@ impl<'a, Message> Content<'a, Message> {
             body: body.into(),
             min_width,
             basis_width,
+            pans_with_control: false,
         }
+    }
+
+    pub fn pans_with_control(mut self, pans: bool) -> Self {
+        self.pans_with_control = pans;
+        self
     }
 }
 
@@ -121,11 +129,15 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             })
     }
 
-    /// The pane a press at `position` drags, unless Ctrl makes it a spectrogram pan.
+    /// The pane a press at `position` drags, unless Ctrl makes it a pan of that pane's view.
     fn draggable_at(&self, layout: Layout<'_>, position: Point, control: bool) -> Option<Pane> {
         self.on_drag?;
-        let pane = self.pane_at(layout, position)?;
-        (pane != Pane::Spectrogram || !control).then_some(pane)
+        let (pane, content) = self
+            .entries
+            .iter()
+            .zip(layout.children())
+            .find_map(|(entry, child)| child.bounds().contains(position).then_some(entry))?;
+        (!content.pans_with_control || !control).then_some(*pane)
     }
 
     fn width_specs(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
@@ -637,7 +649,7 @@ mod tests {
         );
         let loudness = panes
             .iter()
-            .position(|slot| slot.kind() == Pane::Loudness)
+            .position(|slot| slot.kind() == crate::domain::visuals::VisualKind::Loudness)
             .unwrap();
         assert!(
             widths[loudness] >= crate::visuals::loudness::render::MIN_LABELED_WIDTH,

@@ -30,10 +30,6 @@ pub mod visuals {
 
     /// The two places a row of visuals is shown: the bar and the window.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    #[allow(
-        dead_code,
-        reason = "Bar is constructed once the UI is keyed by instance"
-    )]
     pub enum RowMode {
         Bar,
         Window,

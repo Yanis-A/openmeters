@@ -58,7 +58,7 @@ pub(super) enum Message {
     EscapePressed(window::Id),
     #[cfg(windows)]
     MenuPicked(
-        crate::domain::visuals::VisualKind,
+        crate::domain::visuals::InstanceId,
         Option<super::context_menu::MenuChoice>,
     ),
     // The main window's display refreshes at this interval (Windows).
@@ -205,16 +205,16 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::Config(ConfigMessage::Quit) => return app.quit(),
         Message::Config(ConfigMessage::TabSelected(tab)) => return app.show_tab(tab),
         Message::Config(config_msg) => app.config_page.update(config_msg),
-        Message::Visuals(VisualsMessage::SettingsRequested(kind)) => {
+        Message::Visuals(VisualsMessage::SettingsRequested(id)) => {
             #[cfg(windows)]
-            return app.show_context_menu(kind);
+            return app.show_context_menu(id);
             #[cfg(not(windows))]
-            return app.show_tab(crate::ui::config::ConfigTab::Visual(kind));
+            return app.show_tab(crate::ui::config::ConfigTab::Visual(id));
         }
         #[cfg(windows)]
-        Message::MenuPicked(kind, Some(choice)) => {
+        Message::MenuPicked(id, Some(choice)) => {
             let close = app.close_menu();
-            return Task::batch([close, app.on_menu_choice(kind, choice)]);
+            return Task::batch([close, app.on_menu_choice(id, choice)]);
         }
         #[cfg(windows)]
         // A menu previewed in a development build stays put to be looked at.
@@ -227,10 +227,7 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             tracing::debug!("[ui] the right-click menu lost focus or got Escape");
             return app.close_menu();
         }
-        Message::Visuals(visuals_msg) => {
-            let manager = app.visual_manager.borrow();
-            app.visuals_page.update(visuals_msg, &manager);
-        }
+        Message::Visuals(visuals_msg) => app.visuals_page.update(visuals_msg),
         Message::Shortcut(key, at, action) => {
             let previous = app.held_shortcut.replace((key, at));
             let repeat = previous.is_some_and(|(held, last)| {
@@ -334,27 +331,25 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
         AppWindow::Main => app.main_window_view(window_id),
         #[cfg(windows)]
         AppWindow::Menu(state) => super::context_menu::view(&state, move |choice| {
-            Message::MenuPicked(state.kind, Some(choice))
+            Message::MenuPicked(state.id, Some(choice))
         }),
         AppWindow::Config => {
             let manager = app.visual_manager.borrow();
             let bar_outputs = app.bar_supported().then_some(&app.bar_outputs);
             let sidebar = app
                 .config_page
-                .sidebar(&manager, bar_outputs.is_some())
+                .sidebar(bar_outputs.is_some())
                 .map(Message::Config);
             let visual_page = match (app.config_page.tab(), &app.settings_window) {
-                (ConfigTab::Visual(kind), Some((_, panel))) if panel.kind() == kind => {
-                    Some((kind, panel))
-                }
+                (ConfigTab::Visual(id), Some((_, panel))) if panel.id() == id => Some((id, panel)),
                 _ => None,
             };
             let content = match visual_page {
-                Some((kind, panel)) => {
-                    let enabled = manager.slots().any(|s| s.kind() == kind && s.enabled);
+                Some((id, panel)) => {
+                    let enabled = manager.slots().any(|s| s.id == id && s.enabled);
                     let header = app
                         .config_page
-                        .visual_header(kind, enabled)
+                        .visual_header(id, enabled)
                         .map(Message::Config);
                     let body = panel
                         .view()
@@ -363,15 +358,12 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                     app.settings_scroll
                         .vertical(page_body(content), Message::SettingsScrolled)
                 }
-                None => app
-                    .config_page
-                    .page(&manager, bar_outputs)
-                    .map(Message::Config),
+                None => app.config_page.page(bar_outputs).map(Message::Config),
             };
             page(row![sidebar, content]).into()
         }
-        AppWindow::Popout(popout) => {
-            let visual = Element::from(fill(visual_area(popout))).map(Message::Visuals);
+        AppWindow::Popout(id, popout) => {
+            let visual = Element::from(fill(visual_area(id, popout))).map(Message::Visuals);
             app.with_frame_clock(window_id, visual)
         }
         AppWindow::Unknown => fill(text("")).into(),
@@ -657,8 +649,9 @@ mod tests {
         };
 
         edit_file(&|value| {
-            value["visuals"]["popouts"]["spectrum"] =
-                serde_json::json!({"width": 300, "height": 200});
+            value["visuals"]["window"] = serde_json::json!({"instances": [
+                {"id": 1, "kind": "spectrum", "popout": {"width": 300, "height": 200}},
+            ]});
         });
         let opened = actions(update(&mut app, SettingsFilesChanged));
         let [Output(NewBaseWindow { id, settings })] = opened.as_slice() else {
@@ -684,7 +677,12 @@ mod tests {
 
         assert!(spectrum(&app));
         let written = edit_file(&|value| {
-            value["visuals"]["modules"]["spectrum"]["enabled"] = false.into();
+            let instances = value["visuals"]["window"]["instances"].as_array_mut();
+            let spectrum = instances
+                .unwrap()
+                .iter_mut()
+                .find(|i| i["kind"] == "spectrum");
+            spectrum.unwrap()["enabled"] = false.into();
         });
         let [(&popout, _)] = Vec::from_iter(&app.popout_windows)[..] else {
             panic!("expected one popout");
@@ -695,54 +693,12 @@ mod tests {
             app.settings_handle
                 .borrow()
                 .data
-                .visuals
-                .popped_out(VisualKind::Spectrum)
+                .current_row()
+                .first_of(VisualKind::Spectrum)
+                .is_some_and(|spectrum| spectrum.popout.popped_out)
         );
         handle.flush();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
-    }
-
-    #[test]
-    fn hidden_visuals_keep_their_place_in_the_settings_order() {
-        use VisualKind::*;
-        let mut settings = serde_json::json!({
-            "bar": {"enabled": false},
-            "visuals": {"popouts": {"spectrum": {}}},
-        });
-        let (dir, mut app, _) = app(&settings.to_string());
-        let [&popout] = Vec::from_iter(app.popout_windows.keys())[..] else {
-            panic!("expected one popout");
-        };
-        let order = [
-            Waveform,
-            Spectrum,
-            Spectrogram,
-            Oscilloscope,
-            Stereometer,
-            Loudness,
-        ];
-        settings["visuals"]["order"] = serde_json::to_value(order).unwrap();
-        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
-        assert_actions!(update(&mut app, SettingsFilesChanged), []);
-        let move_pane = Visuals(VisualsMessage::PaneMoved(Loudness, 0));
-        assert_actions!(update(&mut app, move_pane), []);
-        assert_actions!(update(&mut app, PopOutOrDock(popout)), [Window(Close(id))] if *id == popout);
-        let order = [
-            Loudness,
-            Spectrum,
-            Waveform,
-            Spectrogram,
-            Oscilloscope,
-            Stereometer,
-        ];
-        assert_eq!(app.settings_handle.borrow().data.visuals.order(), order);
-        let kinds: Vec<_> = app
-            .visual_manager
-            .borrow()
-            .slots()
-            .map(crate::visuals::registry::VisualSlot::kind)
-            .collect();
-        assert_eq!(kinds, order);
     }
 
     #[test]
@@ -779,5 +735,187 @@ mod tests {
         assert_ne!(new_id, id);
         assert_actions!(update(&mut app, WindowClosed(id)), []);
         assert_actions!(update(&mut app, WindowClosed(new_id)), [Exit]);
+    }
+}
+
+// Instance-keyed interface tests that need no window system, so they run everywhere.
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+    use crate::domain::visuals::{InstanceId, VisualKind};
+    use crate::infra::capture::{CaptureControl, test_audio_reader};
+    use crate::persistence::settings::{SettingsHandle, VisualInstance, VisualRow};
+    use crate::ui::app::UiConfig;
+    use crate::ui::config::instance_names;
+    use std::{cell::RefCell, rc::Rc};
+
+    fn app(settings: &serde_json::Value) -> (tempfile::TempDir, UiApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        let (app, _) = UiApp::new(
+            UiConfig {
+                capture: CaptureControl::for_test(),
+                audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
+                settings_handle: SettingsHandle::load_from(dir.path()),
+            },
+            false,
+        );
+        (dir, app)
+    }
+
+    fn window_row(instances: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "bar": {"enabled": false},
+            "visuals": {"window": {"instances": instances}},
+        })
+    }
+
+    #[test]
+    fn instance_names_number_repeated_kinds() {
+        use VisualKind::*;
+        let row = VisualRow {
+            instances: [(1, Spectrum), (2, Stereometer), (3, Stereometer)]
+                .map(|(id, kind)| VisualInstance::new(InstanceId(id), kind))
+                .into(),
+        };
+        let names = instance_names(&row);
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            [
+                (InstanceId(1), Spectrum.label().to_owned()),
+                (InstanceId(2), "Stereometer".to_owned()),
+                (InstanceId(3), "Stereometer 2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn right_click_opens_the_clicked_instance_page() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+            {"id": 2, "kind": "stereometer"},
+        ])));
+        let second = InstanceId(2);
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::SettingsRequested(second)),
+        );
+        #[cfg(windows)]
+        {
+            use crate::ui::app::context_menu::MenuChoice;
+            let state = app.menu.map(|(_, state)| (state.id, state.kind));
+            assert_eq!(state, Some((second, VisualKind::Stereometer)));
+            let pick = Message::MenuPicked(second, Some(MenuChoice::VisualSettings));
+            let _ = update(&mut app, pick);
+            assert!(app.menu.is_none());
+        }
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(second));
+        let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
+        assert_eq!(panel, Some(second));
+    }
+
+    #[test]
+    fn hidden_visuals_keep_their_place_in_the_settings_order() {
+        use VisualKind::*;
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "waveform"},
+            {"id": 2, "kind": "spectrum", "popout": {}},
+            {"id": 3, "kind": "spectrogram"},
+            {"id": 4, "kind": "oscilloscope"},
+            {"id": 5, "kind": "stereometer"},
+            {"id": 6, "kind": "loudness"},
+        ])));
+        let popouts: Vec<_> = app
+            .popout_windows
+            .iter()
+            .map(|(&w, &(id, _))| (w, id))
+            .collect();
+        let [(popout, InstanceId(2))] = popouts[..] else {
+            panic!("expected the spectrum's pop-out: {popouts:?}");
+        };
+        let move_pane = Message::Visuals(VisualsMessage::PaneMoved(InstanceId(6), 0));
+        let _ = update(&mut app, move_pane);
+        let _ = update(&mut app, Message::PopOutOrDock(popout));
+        assert!(app.popout_windows.is_empty());
+        let ids: Vec<_> = {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            assert!(row.instances.iter().all(|i| !i.popout.popped_out));
+            row.instances.iter().map(|i| (i.id.0, i.kind)).collect()
+        };
+        assert_eq!(
+            ids,
+            [
+                (6, Loudness),
+                (2, Spectrum),
+                (1, Waveform),
+                (3, Spectrogram),
+                (4, Oscilloscope),
+                (5, Stereometer),
+            ]
+        );
+        let order = app.visual_manager.borrow().order();
+        assert_eq!(
+            order,
+            ids.iter()
+                .map(|&(id, _)| InstanceId(id))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_shown_row_and_its_open_page_follow_bar_mode() {
+        let (_dir, mut app) = app(&serde_json::json!({
+            "bar": {"enabled": false},
+            "visuals": {
+                "window": {"instances": [{"id": 1, "kind": "stereometer"}]},
+                "bar": {"instances": [
+                    {"id": 2, "kind": "spectrum"},
+                    {"id": 3, "kind": "stereometer"},
+                ]},
+            },
+        }));
+        let order = |app: &UiApp| app.visual_manager.borrow().order();
+        assert_eq!(order(&app), [InstanceId(1)]);
+        let page = ConfigMessage::TabSelected(ConfigTab::Visual(InstanceId(1)));
+        let _ = update(&mut app, Message::Config(page));
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::BarModeToggled(true)),
+        );
+        assert_eq!(order(&app), [InstanceId(2), InstanceId(3)]);
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(InstanceId(3)));
+        let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
+        assert_eq!(panel, Some(InstanceId(3)));
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::BarModeToggled(false)),
+        );
+        assert_eq!(order(&app), [InstanceId(1)]);
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(InstanceId(1)));
+    }
+
+    #[test]
+    fn each_copy_keeps_its_own_width_and_switch() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+            {"id": 2, "kind": "stereometer"},
+        ])));
+        let resized =
+            VisualsMessage::PaneResized(vec![(InstanceId(1), 150.0), (InstanceId(2), 300.0)]);
+        let _ = update(&mut app, Message::Visuals(resized));
+        let toggled = ConfigMessage::VisualToggled {
+            id: InstanceId(1),
+            enabled: false,
+        };
+        let _ = update(&mut app, Message::Config(toggled));
+        let settings = app.settings_handle.borrow();
+        let row = settings.data.current_row();
+        let state = |id| {
+            let instance = row.instance(InstanceId(id)).unwrap();
+            (instance.enabled, instance.width.map(|width| width.get()))
+        };
+        assert_eq!(state(1), (false, Some(150.0)));
+        assert_eq!(state(2), (true, Some(300.0)));
     }
 }

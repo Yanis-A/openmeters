@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
-use super::{document::Stored, lossy, theme::ThemeName, visuals::VisualSettings};
+use super::visuals::{VisualRow, VisualSettings};
+use super::{document::Stored, lossy, theme::ThemeName};
 use crate::domain::routing::{CaptureConfig, CaptureMode, StreamIdentity};
+use crate::domain::visuals::RowMode;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -86,6 +88,24 @@ impl UiSettings {
             disabled_streams: self.disabled_streams.clone(),
         }
     }
+
+    /// The row the mode in use shows: the bar's while bar mode is on.
+    pub(crate) fn row_mode(&self) -> RowMode {
+        if self.bar.enabled {
+            RowMode::Bar
+        } else {
+            RowMode::Window
+        }
+    }
+
+    pub(crate) fn current_row(&self) -> &VisualRow {
+        self.visuals.row(self.row_mode())
+    }
+
+    pub(crate) fn current_row_mut(&mut self) -> &mut VisualRow {
+        let mode = self.row_mode();
+        self.visuals.row_mut(mode)
+    }
 }
 
 impl Stored for UiSettings {
@@ -123,12 +143,11 @@ impl Stored for UiSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::super::visuals::{PopoutWindowSettings, SpectrumSettings, VisualConfig};
-    use super::*;
-    use crate::{
-        domain::visuals::{RowMode, VisualKind},
-        visuals::spectrum::processor::AveragingMode,
+    use super::super::visuals::{
+        PopoutWindowSettings, SpectrumSettings, VisualConfig, VisualInstance,
     };
+    use super::*;
+    use crate::{domain::visuals::VisualKind, visuals::spectrum::processor::AveragingMode};
     use std::assert_matches;
 
     fn load(value: Value) -> UiSettings {
@@ -160,6 +179,21 @@ mod tests {
     }
 
     #[test]
+    fn the_current_row_follows_bar_mode() {
+        let mut settings = UiSettings::default();
+        assert_eq!(settings.row_mode(), RowMode::Bar);
+        let id = settings.visuals.new_id();
+        let copy = VisualInstance::new(id, VisualKind::Spectrum);
+        settings.current_row_mut().instances.push(copy);
+        assert_eq!(settings.current_row(), &settings.visuals.bar);
+        assert_eq!(settings.visuals.bar.instances.len(), 7);
+        settings.bar.enabled = false;
+        assert_eq!(settings.row_mode(), RowMode::Window);
+        assert_eq!(settings.current_row(), &settings.visuals.window);
+        assert!(settings.current_row().instance(id).is_none());
+    }
+
+    #[test]
     fn always_on_top_defaults_off_and_round_trips() {
         assert!(!UiSettings::default().always_on_top);
         assert!(load(serde_json::json!({ "always_on_top": true })).always_on_top);
@@ -168,16 +202,30 @@ mod tests {
     #[test]
     fn persisted_json_formats_are_stable() {
         let mut settings = UiSettings::default();
-        *settings.visuals.popout_mut(VisualKind::Spectrum) = PopoutWindowSettings {
-            width: 640,
-            height: 360,
-            popped_out: true,
+        let mut popout = |kind, popout| {
+            let instances = &mut settings.visuals.window.instances;
+            instances
+                .iter_mut()
+                .find(|i| i.kind == kind)
+                .unwrap()
+                .popout = popout;
         };
-        *settings.visuals.popout_mut(VisualKind::Waveform) = PopoutWindowSettings {
-            width: 320,
-            height: 200,
-            popped_out: false,
-        };
+        popout(
+            VisualKind::Spectrum,
+            PopoutWindowSettings {
+                width: 640,
+                height: 360,
+                popped_out: true,
+            },
+        );
+        popout(
+            VisualKind::Waveform,
+            PopoutWindowSettings {
+                width: 320,
+                height: 200,
+                popped_out: false,
+            },
+        );
         settings
             .disabled_streams
             .insert(StreamIdentity("app.id".into()));
@@ -265,19 +313,21 @@ mod tests {
         let empty_monitor = UiSettings::from_json_lossy(br#"{"bar":{"monitor":""}}"#).unwrap();
         assert!(empty_monitor.bar.monitor.is_none());
 
+        let row = settings.visuals.row(RowMode::Window);
         assert_eq!(
-            settings.visuals.order(),
+            row.instances.iter().map(|i| i.kind).collect::<Vec<_>>(),
             vec![
                 VisualKind::Spectrum,
                 VisualKind::Oscilloscope,
                 VisualKind::Waveform
             ]
         );
-        let basis = |kind| settings.visuals.width_basis(kind).map(|basis| basis.get());
+        let instance = |kind| row.first_of(kind).unwrap();
+        let basis = |kind| instance(kind).width.map(|basis| basis.get());
         assert_eq!(basis(VisualKind::Spectrum), Some(320.0));
         assert_eq!(basis(VisualKind::Oscilloscope), None);
         assert_eq!(basis(VisualKind::Waveform), None);
-        let popout = |kind| settings.visuals.popout(kind).unwrap();
+        let popout = |kind| instance(kind).popout;
         assert_eq!(popout(VisualKind::Spectrum).width, 640);
         assert_eq!(popout(VisualKind::Spectrum).height, 0);
         assert!(popout(VisualKind::Spectrum).popped_out);
@@ -287,8 +337,8 @@ mod tests {
 
         let saved = serde_json::to_value(&settings.visuals).unwrap();
         assert_eq!(saved["window"]["instances"].as_array().unwrap().len(), 3);
-        assert!(settings.visuals.is_enabled(VisualKind::Spectrum));
-        let VisualConfig::Spectrum(spectrum) = settings.visuals.config(VisualKind::Spectrum) else {
+        assert!(instance(VisualKind::Spectrum).enabled);
+        let VisualConfig::Spectrum(spectrum) = instance(VisualKind::Spectrum).config else {
             panic!("expected spectrum settings");
         };
         assert_eq!(
@@ -331,29 +381,30 @@ mod tests {
             },
         }));
         let visuals = &settings.visuals;
+        let row = visuals.row(RowMode::Window);
         // Only the listed module is shown; the order lists spectrum, the rest follow by default.
-        assert_eq!(visuals.order()[0], VisualKind::Spectrum);
-        assert_eq!(visuals.order().len(), VisualKind::ALL.len());
+        assert_eq!(row.instances[0].kind, VisualKind::Spectrum);
+        assert_eq!(row.instances.len(), VisualKind::ALL.len());
         assert_eq!(
             visuals.row(RowMode::Bar).instances.len(),
             VisualKind::ALL.len()
         );
-        let row = visuals.row(RowMode::Window);
         let shown: Vec<_> = row.shown().map(|i| i.kind).collect();
         assert_eq!(shown, [VisualKind::Spectrum]);
-        let basis = |kind| visuals.width_basis(kind).map(|basis| basis.get());
+        let instance = |kind| row.first_of(kind).unwrap();
+        let basis = |kind| instance(kind).width.map(|basis| basis.get());
         assert_eq!(basis(VisualKind::Spectrum), Some(320.0));
         assert_eq!(basis(VisualKind::Waveform), None);
         assert_eq!(basis(VisualKind::Loudness), None);
-        let popout = |kind| visuals.popout(kind).unwrap();
+        let popout = |kind| instance(kind).popout;
         assert_eq!(popout(VisualKind::Spectrum).width, 640);
         assert_eq!(popout(VisualKind::Spectrum).height, 0);
         assert!(popout(VisualKind::Spectrum).popped_out);
         assert_eq!(popout(VisualKind::Oscilloscope).width, 300);
         assert!(!popout(VisualKind::Oscilloscope).popped_out);
         assert!(!popout(VisualKind::Waveform).popped_out);
-        assert!(visuals.is_enabled(VisualKind::Spectrum));
-        let VisualConfig::Spectrum(spectrum) = visuals.config(VisualKind::Spectrum) else {
+        assert!(instance(VisualKind::Spectrum).enabled);
+        let VisualConfig::Spectrum(spectrum) = instance(VisualKind::Spectrum).config else {
             panic!("expected spectrum settings");
         };
         assert_eq!(

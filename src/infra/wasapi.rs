@@ -87,9 +87,7 @@ pub struct CaptureControl {
 }
 
 impl CaptureControl {
-    // Used by the UI tests, which only run on Linux.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn for_test() -> Self {
         Self {
             commands: mpsc::channel().0,

@@ -8,7 +8,7 @@ mod spectrum;
 mod stereometer;
 mod waveform;
 
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::persistence::settings::{PaletteSettings, SettingsHandle, VisualConfig};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::SliderRange;
@@ -50,28 +50,42 @@ macro_rules! settings_modules {
         #[derive(Debug, Clone)]
         pub(in crate::ui) enum SettingsMessage { $($variant($module::Message),)+ }
 
-        pub(in crate::ui) enum ActiveSettings { $($variant($module::Pane),)+ }
+        enum Panel { $($variant($module::Pane),)+ }
+
+        /// The settings page of one instance, kept while its page shows.
+        pub(in crate::ui) struct ActiveSettings {
+            id: InstanceId,
+            panel: Panel,
+        }
 
         impl ActiveSettings {
-            pub(in crate::ui) fn open(kind: VisualKind, settings: &SettingsHandle) -> Self {
+            /// The page of instance `id` in the row the mode in use shows, if it is there.
+            pub(in crate::ui) fn open(id: InstanceId, settings: &SettingsHandle) -> Option<Self> {
                 let settings = settings.borrow();
+                let instance = settings.data.current_row().instance(id)?;
+                let kind = instance.kind;
                 let palette = load_palette(kind, settings.theme().palettes.get(&kind));
-                match settings.data.visuals.config(kind) {
-                    $(VisualConfig::$variant(config) => Self::$variant($module::create(config, palette)),)+
-                }
+                let panel = match instance.config {
+                    $(VisualConfig::$variant(config) => Panel::$variant($module::create(config, palette)),)+
+                };
+                Some(Self { id, panel })
+            }
+
+            pub(in crate::ui) fn id(&self) -> InstanceId {
+                self.id
             }
 
             pub(in crate::ui) fn kind(&self) -> VisualKind {
-                match self { $(Self::$variant(_) => VisualKind::$variant,)+ }
+                match self.panel { $(Panel::$variant(_) => VisualKind::$variant,)+ }
             }
 
             pub(in crate::ui) fn config(&self) -> VisualConfig {
-                match self { $(Self::$variant(pane) => VisualConfig::$variant(pane.settings),)+ }
+                match &self.panel { $(Panel::$variant(pane) => VisualConfig::$variant(pane.settings),)+ }
             }
 
             pub(in crate::ui) fn view(&self) -> Element<'_, SettingsMessage> {
-                match self {
-                    $(Self::$variant(pane) => pane.view().map(SettingsMessage::$variant),)+
+                match &self.panel {
+                    $(Panel::$variant(pane) => pane.view().map(SettingsMessage::$variant),)+
                 }
             }
 
@@ -80,8 +94,8 @@ macro_rules! settings_modules {
                 manager: &VisualManagerHandle,
                 settings: &SettingsHandle,
             ) {
-                let message = match self {
-                    $(Self::$variant(_) => {
+                let message = match self.panel {
+                    $(Panel::$variant(_) => {
                         SettingsMessage::$variant($module::Message::Palette(PaletteEvent::Commit))
                     })+
                 };
@@ -94,12 +108,17 @@ macro_rules! settings_modules {
                 manager: &VisualManagerHandle,
                 settings: &SettingsHandle,
             ) {
-                match (self, message) {
-                    $((Self::$variant(pane), SettingsMessage::$variant(message)) => {
+                let id = self.id;
+                match (&mut self.panel, message) {
+                    $((Panel::$variant(pane), SettingsMessage::$variant(message)) => {
                         let (changed, change) = pane.handle(message);
                         if changed {
                             let config = VisualConfig::$variant(pane.settings);
-                            settings.edit(|s| s.visuals.set_config(config));
+                            settings.edit(|s| {
+                                if let Some(instance) = s.current_row_mut().instance_mut(id) {
+                                    instance.config = config;
+                                }
+                            });
                         }
                         if let Some(change) = change {
                             let palette = pane.palette.settings();
@@ -303,12 +322,51 @@ mod tests {
     use crate::ui::widgets::palette_editor::{HsvEdit::Alpha, PaletteEvent::*};
     use waveform::Message::{Palette, ScrollSpeed};
 
+    fn open(kind: VisualKind, settings: &SettingsHandle) -> ActiveSettings {
+        let id = settings
+            .borrow()
+            .data
+            .current_row()
+            .first_of(kind)
+            .unwrap()
+            .id;
+        ActiveSettings::open(id, settings).unwrap()
+    }
+
+    #[test]
+    fn edits_reach_only_the_instance_whose_page_is_open() {
+        use crate::persistence::settings::VisualInstance;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = SettingsHandle::load_from(dir.path());
+        let manager = VisualManagerHandle::default();
+        let mut copy = InstanceId(0);
+        settings.edit(|s| {
+            copy = s.visuals.new_id();
+            let instance = VisualInstance::new(copy, VisualKind::Waveform);
+            s.current_row_mut().instances.push(instance);
+        });
+        assert!(ActiveSettings::open(InstanceId(999), &settings).is_none());
+        let mut pane = ActiveSettings::open(copy, &settings).unwrap();
+        assert_eq!((pane.id(), pane.kind()), (copy, VisualKind::Waveform));
+        let message = SettingsMessage::Waveform(ScrollSpeed(123.0));
+        pane.handle(message, &manager, &settings);
+        let settings = settings.borrow();
+        let row = settings.data.current_row();
+        let speed = |id| match row.instance(id).unwrap().config {
+            VisualConfig::Waveform(config) => config.scroll_speed.get(),
+            _ => unreachable!(),
+        };
+        let first = row.first_of(VisualKind::Waveform).unwrap().id;
+        assert_ne!(speed(first), speed(copy));
+        assert_eq!(speed(copy), 123.0);
+    }
+
     #[test]
     fn palette_drags_save_with_settings_and_only_when_changed() {
         let dir = tempfile::tempdir().unwrap();
         let settings = SettingsHandle::load_from(dir.path());
         let manager = VisualManagerHandle::default();
-        let mut pane = ActiveSettings::open(VisualKind::Waveform, &settings);
+        let mut pane = open(VisualKind::Waveform, &settings);
         let mut send =
             |message| pane.handle(SettingsMessage::Waveform(message), &manager, &settings);
         let theme = || {
@@ -335,14 +393,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = SettingsHandle::load_from(dir.path());
         let manager = VisualManagerHandle::default();
+        let mut pane = open(VisualKind::Spectrum, &settings);
+        let id = pane.id();
         let config = || {
             let settings = settings.borrow();
             let kind = VisualKind::Spectrum;
             let palette = settings.theme().palettes.get(&kind).cloned();
-            (settings.data.visuals.config(kind), palette)
+            let instance = settings.data.current_row().instance(id);
+            (instance.map(|instance| instance.config), palette)
         };
         let before = config();
-        let mut pane = ActiveSettings::open(VisualKind::Spectrum, &settings);
         let toggles = ["Analysis", "Details", "Colors"]
             .into_iter()
             .flat_map(|title| [Message::Toggle(title), Message::Toggle(title)]);

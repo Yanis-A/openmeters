@@ -10,7 +10,7 @@
 //! The settings window opens on the pointer's monitor too: where the user is.
 #![allow(unsafe_code)]
 
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::ui::theme;
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Element, Length, Size};
@@ -39,6 +39,7 @@ pub(super) enum MenuChoice {
 /// What the menu shows as checked or names, for the visual it opened on.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MenuState {
+    pub id: InstanceId,
     pub kind: VisualKind,
     pub bar: bool,
     pub on_top: bool,

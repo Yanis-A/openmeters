@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::persistence::settings::{SettingsHandle, WidthBasis};
 use crate::ui::widgets::pane_grid::{self, Content as PaneContent, Pane};
-use crate::visuals::registry::{VisualContent, VisualManager, VisualSlot};
+use crate::visuals::registry::{VisualContent, VisualSlot};
 use iced::widget::{MouseArea, container, mouse_area, text};
 use iced::{Element, Length};
 
@@ -13,11 +13,14 @@ pub enum VisualsMessage {
     PaneMoved(Pane, usize),
     PaneResized(pane_grid::ResizeWidths),
     PaneHovered(Option<Pane>),
-    SettingsRequested(VisualKind),
+    SettingsRequested(InstanceId),
 }
 
-pub(in crate::ui) fn visual_area(content: &VisualContent) -> MouseArea<'_, VisualsMessage> {
-    mouse_area(content.render()).on_right_press(VisualsMessage::SettingsRequested(content.kind()))
+pub(in crate::ui) fn visual_area(
+    id: InstanceId,
+    content: &VisualContent,
+) -> MouseArea<'_, VisualsMessage> {
+    mouse_area(content.render()).on_right_press(VisualsMessage::SettingsRequested(id))
 }
 
 pub struct VisualsPage {
@@ -35,22 +38,25 @@ impl VisualsPage {
         }
     }
 
-    pub fn update(&mut self, message: VisualsMessage, manager: &VisualManager) {
+    pub fn update(&mut self, message: VisualsMessage) {
         match message {
             VisualsMessage::PaneResized(widths) => {
                 let bases = widths.into_iter().filter_map(|(pane, basis)| {
-                    let shown = self.panes.iter().any(|visual| visual.kind() == pane);
+                    let shown = self.panes.iter().any(|visual| visual.id == pane);
                     shown.then_some((pane, WidthBasis::new(basis)?))
                 });
                 self.settings.edit(|s| {
-                    for (kind, basis) in bases {
-                        s.visuals.set_width_basis(kind, basis);
+                    let row = s.current_row_mut();
+                    for (id, basis) in bases {
+                        if let Some(instance) = row.instance_mut(id) {
+                            instance.width = Some(basis);
+                        }
                     }
                 });
             }
             VisualsMessage::PaneMoved(pane, to) => {
-                let mut shown: Vec<_> = self.panes.iter().map(VisualSlot::kind).collect();
-                let Some(from) = shown.iter().position(|&kind| kind == pane) else {
+                let mut shown: Vec<_> = self.panes.iter().map(|visual| visual.id).collect();
+                let Some(from) = shown.iter().position(|&id| id == pane) else {
                     return;
                 };
                 if from == to || to >= shown.len() {
@@ -58,22 +64,31 @@ impl VisualsPage {
                 }
                 let moved = shown.remove(from);
                 shown.insert(to, moved);
-                let mut order: Vec<_> = manager.slots().map(VisualSlot::kind).collect();
-                // Shown visuals trade slots; hidden ones keep theirs.
-                let slots = order.iter_mut().filter(|kind| shown.contains(kind));
-                for (slot, &kind) in slots.zip(&shown) {
-                    *slot = kind;
-                }
-                self.settings.edit(|s| s.visuals.set_order(order));
+                self.settings.edit(|s| {
+                    let row = s.current_row_mut();
+                    // Shown visuals trade slots; hidden ones keep theirs.
+                    let slots: Vec<_> = (row.instances.iter().enumerate())
+                        .filter(|(_, instance)| shown.contains(&instance.id))
+                        .map(|(slot, _)| slot)
+                        .collect();
+                    let moved: Vec<_> = (shown.iter())
+                        .filter_map(|&id| row.instance(id).cloned())
+                        .collect();
+                    if moved.len() == slots.len() {
+                        for (slot, instance) in slots.into_iter().zip(moved) {
+                            row.instances[slot] = instance;
+                        }
+                    }
+                });
             }
             VisualsMessage::PaneHovered(pane) => self.hovered_pane = pane,
             VisualsMessage::SettingsRequested(_) => {}
         }
     }
 
-    pub fn hovered_visual(&self) -> Option<VisualKind> {
+    pub fn hovered_visual(&self) -> Option<InstanceId> {
         self.hovered_pane
-            .filter(|&hovered| self.panes.iter().any(|visual| visual.kind() == hovered))
+            .filter(|&hovered| self.panes.iter().any(|visual| visual.id == hovered))
     }
 
     pub fn view(&self, reorder_enabled: bool) -> Element<'_, VisualsMessage> {
@@ -86,14 +101,14 @@ impl VisualsPage {
         Element::new(pane_grid::PaneGrid::new(
             &self.panes,
             |visual| {
-                (
-                    visual.kind(),
-                    PaneContent::new(
-                        visual_area(&visual.content),
-                        visual.min_width,
-                        visual.width_basis.get(),
-                    ),
-                )
+                let content = PaneContent::new(
+                    visual_area(visual.id, &visual.content),
+                    visual.min_width,
+                    visual.width_basis.get(),
+                );
+                // Ctrl drags pan a zoomed spectrogram.
+                let pans = visual.kind() == VisualKind::Spectrogram;
+                (visual.id, content.pans_with_control(pans))
             },
             reorder_enabled.then_some(VisualsMessage::PaneMoved),
             VisualsMessage::PaneResized,
@@ -104,11 +119,11 @@ impl VisualsPage {
     pub(in crate::ui) fn show_slots<'a>(
         &mut self,
         slots: impl IntoIterator<Item = &'a VisualSlot>,
-        exclude: impl Fn(VisualKind) -> bool,
+        exclude: impl Fn(InstanceId) -> bool,
     ) {
         let shown = slots
             .into_iter()
-            .filter(|slot| slot.enabled && !exclude(slot.kind()));
+            .filter(|slot| slot.enabled && !exclude(slot.id));
         self.panes = shown.cloned().collect();
     }
 }

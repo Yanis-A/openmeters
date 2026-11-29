@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{Message, UiApp};
-use crate::domain::visuals::{RowMode, VisualKind};
-use crate::persistence::settings::Snapshot;
+use crate::persistence::settings::{Snapshot, UiSettings};
+use crate::ui::config::ConfigTab;
 use crate::ui::settings::ActiveSettings;
 use iced::Task;
+use std::collections::BTreeSet;
 
 impl UiApp {
     pub(super) fn apply_settings_changes(&mut self) -> Option<Task<Message>> {
@@ -35,16 +36,16 @@ impl UiApp {
         if old.theme.background != new.theme.background || old.theme.recipe != new.theme.recipe {
             self.config_page.show_background();
         }
+        // The other mode's row shares no instances with this one.
+        let same_row = was.row_mode() == now.row_mode();
         let mut manager = self.visual_manager.borrow_mut();
-        manager.apply_row(
-            now.visuals.row(RowMode::Window),
-            Some(was.visuals.row(RowMode::Window)),
-        );
+        manager.apply_row(now.current_row(), same_row.then(|| was.current_row()));
         manager.apply_palettes(&new.theme, Some(&old.theme));
         drop(manager);
-        let toggled =
-            |&kind: &VisualKind| was.visuals.is_enabled(kind) != now.visuals.is_enabled(kind);
-        if VisualKind::ALL.iter().any(toggled) {
+        let shown = |settings: &UiSettings| -> BTreeSet<_> {
+            settings.current_row().shown().map(|i| i.id).collect()
+        };
+        if shown(was) != shown(now) {
             self.frames.borrow_mut().set_active(self.visuals_active());
         }
         Task::batch([
@@ -56,20 +57,39 @@ impl UiApp {
     }
 
     fn sync_settings_panel(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {
+        let row = new.settings.current_row();
+        // A page whose instance left the row shown (the mode changed) moves to the first
+        // instance of its type there.
+        if let ConfigTab::Visual(id) = self.config_page.tab()
+            && row.instance(id).is_none()
+        {
+            let kind = old.settings.current_row().instance(id).map(|i| i.kind);
+            let moved = kind.and_then(|kind| row.first_of(kind));
+            let tab = moved.map_or(ConfigTab::General, |instance| {
+                ConfigTab::Visual(instance.id)
+            });
+            self.config_page.set_tab(tab);
+            if let Some(config) = self.config_window {
+                self.sync_visual_page(config);
+            }
+            return Task::none();
+        }
         // A visual switched off keeps its page, where it can be switched back on.
-        let visuals = &new.settings.visuals;
         let Some((_, panel)) = &mut self.settings_window else {
             return Task::none();
         };
-        let kind = panel.kind();
+        let (id, kind) = (panel.id(), panel.kind());
+        let config = row.instance(id).map(|instance| instance.config);
         // Outside palette changes win over unfinished panel edits
         if old.theme.palettes.get(&kind) == new.theme.palettes.get(&kind) {
-            if panel.config() == visuals.config(kind) {
+            if Some(panel.config()) == config {
                 return Task::none();
             }
             panel.commit_edits(&self.visual_manager, &self.settings_handle);
         }
-        *panel = ActiveSettings::open(kind, &self.settings_handle);
+        if let Some(reopened) = ActiveSettings::open(id, &self.settings_handle) {
+            *panel = reopened;
+        }
         Task::none()
     }
 }

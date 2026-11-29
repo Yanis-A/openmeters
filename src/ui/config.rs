@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::domain::routing::{CaptureMode, StreamIdentity};
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::infra::capture::{CaptureControl, CaptureView};
 use crate::persistence::settings::{
     BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName, ThemeRecipe, ThemeStyle,
-    VisualFrameRate, clamp_bar_height,
+    VisualFrameRate, VisualRow, clamp_bar_height,
 };
 use crate::ui::outputs::{BarMonitorOption, BarOutputs};
 use crate::ui::theme;
@@ -15,13 +15,13 @@ use crate::ui::widgets::scroll_glow::{ScrollEvent, ScrollGlow};
 use crate::ui::widgets::{
     Disclosure, SliderRange, action_button, card, chip, page_body, pick, split, toggle,
 };
-use crate::visuals::registry::VisualManager;
 use iced::alignment::Vertical;
 use iced::widget::text::IntoFragment;
 use iced::widget::{
     Column, Space, Text, button, column, container, pick_list, row, text, text_input,
 };
 use iced::{Color, Element, Length};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const SIDEBAR_WIDTH: f32 = 190.0;
@@ -33,7 +33,26 @@ pub enum ConfigTab {
     Audio,
     Bar,
     Appearance,
-    Visual(VisualKind),
+    Visual(InstanceId),
+}
+
+/// What the settings call each instance of `row`: its type, numbered from the
+/// second instance of a type on ("Stereometer", "Stereometer 2").
+pub(in crate::ui) fn instance_names(row: &VisualRow) -> BTreeMap<InstanceId, String> {
+    let mut seen: BTreeMap<VisualKind, usize> = BTreeMap::new();
+    row.instances
+        .iter()
+        .map(|instance| {
+            let count = seen.entry(instance.kind).or_default();
+            *count += 1;
+            let label = instance.kind.label();
+            let name = match *count {
+                1 => label.to_owned(),
+                n => format!("{label} {n}"),
+            };
+            (instance.id, name)
+        })
+        .collect()
 }
 const MAX_DEVICE_NAME_LEN: usize = 48;
 #[cfg(target_os = "linux")]
@@ -69,7 +88,7 @@ pub enum ConfigMessage {
     },
     ToggleSection(&'static str),
     VisualToggled {
-        kind: VisualKind,
+        id: InstanceId,
         enabled: bool,
     },
     CaptureModeChanged(CaptureMode),
@@ -185,9 +204,11 @@ impl ConfigPage {
                 }
             }),
             ConfigMessage::ToggleSection(title) => self.disclosure.toggle(title),
-            ConfigMessage::VisualToggled { kind, enabled } => {
-                settings.edit(|s| s.visuals.set_enabled(kind, enabled));
-            }
+            ConfigMessage::VisualToggled { id, enabled } => settings.edit(|s| {
+                if let Some(instance) = s.current_row_mut().instance_mut(id) {
+                    instance.enabled = enabled;
+                }
+            }),
             ConfigMessage::CaptureModeChanged(mode) => settings.edit(|s| s.capture_mode = mode),
             ConfigMessage::CaptureDeviceChanged(token) => {
                 settings.edit(|s| s.last_device_name = token);
@@ -262,7 +283,7 @@ impl ConfigPage {
             }
             ConfigMessage::DecorationsToggled(value) => settings.edit(|s| s.decorations = value),
             ConfigMessage::AlwaysOnTopToggled(value) => settings.edit(|s| s.always_on_top = value),
-            ConfigMessage::ResetLayout => settings.edit(|s| s.visuals.reset_layout()),
+            ConfigMessage::ResetLayout => settings.edit(|s| s.visuals.reset_row(s.row_mode())),
             ConfigMessage::Quit => {}
             ConfigMessage::BarModeToggled(value) => settings.edit(|s| s.bar.enabled = value),
             ConfigMessage::BarAlignmentChanged(value) => {
@@ -296,11 +317,7 @@ impl ConfigPage {
     }
 
     /// The list of pages down the window's left side, as a full-height panel.
-    pub(in crate::ui) fn sidebar(
-        &self,
-        manager: &VisualManager,
-        has_bar: bool,
-    ) -> Element<'_, ConfigMessage> {
+    pub(in crate::ui) fn sidebar(&self, has_bar: bool) -> Element<'_, ConfigMessage> {
         let entry =
             |label: String, tab: ConfigTab, state: Option<bool>| -> Element<'_, ConfigMessage> {
                 let selected = self.tab == tab;
@@ -362,13 +379,13 @@ impl ConfigPage {
         }
         items.push(entry("Appearance".into(), ConfigTab::Appearance, None));
         items.push(heading("VISUALS"));
-        for slot in manager.slots() {
-            let kind = slot.kind();
-            items.push(entry(
-                kind.label().to_owned(),
-                ConfigTab::Visual(kind),
-                Some(slot.enabled),
-            ));
+        let settings = self.settings.borrow();
+        let row = settings.data.current_row();
+        let mut names = instance_names(row);
+        for instance in &row.instances {
+            let name = names.remove(&instance.id).unwrap_or_default();
+            let tab = ConfigTab::Visual(instance.id);
+            items.push(entry(name, tab, Some(instance.enabled)));
         }
         container(column(items).spacing(2))
             .width(Length::Fixed(SIDEBAR_WIDTH))
@@ -381,7 +398,6 @@ impl ConfigPage {
     /// The selected page, unless it is a visual's, which the app draws.
     pub(in crate::ui) fn page(
         &self,
-        manager: &VisualManager,
         bar_outputs: Option<&BarOutputs>,
     ) -> Element<'_, ConfigMessage> {
         let (title, subtitle) = match self.tab {
@@ -392,12 +408,20 @@ impl ConfigPage {
             ConfigTab::Audio => ("Audio", "What the meters listen to."),
             ConfigTab::Bar => ("Bar", "A strip of the screen kept for the meters."),
             ConfigTab::Appearance => ("Appearance", "Themes and colors, for every visual at once."),
-            ConfigTab::Visual(kind) => (kind.label(), ""),
+            // The app draws a visual's page; this one only shows until its panel opens.
+            ConfigTab::Visual(id) => {
+                let settings = self.settings.borrow();
+                let instance = settings.data.current_row().instance(id);
+                (
+                    instance.map_or("Visual", |instance| instance.kind.label()),
+                    "",
+                )
+            }
         };
         let cards: Element<'_, ConfigMessage> = match self.tab {
             ConfigTab::General => column![
                 self.render_global_card(),
-                self.render_visuals_card(manager),
+                self.render_visuals_card(),
                 render_shortcuts_card(),
             ]
             .spacing(theme::SECTION_GAP)
@@ -419,14 +443,15 @@ impl ConfigPage {
     /// The top of a visual's page: its name, what opens it, and whether it shows.
     pub(in crate::ui) fn visual_header(
         &self,
-        kind: VisualKind,
+        id: InstanceId,
         enabled: bool,
     ) -> Element<'_, ConfigMessage> {
         let switch = toggle("Enabled", enabled, move |enabled| {
-            ConfigMessage::VisualToggled { kind, enabled }
+            ConfigMessage::VisualToggled { id, enabled }
         });
+        let name = instance_names(self.settings.borrow().data.current_row()).remove(&id);
         page_header(
-            kind.label(),
+            name.unwrap_or_default(),
             "Right click this visual to open this page.",
             Some(switch.into()),
         )
@@ -762,16 +787,17 @@ impl ConfigPage {
         card("Bar Mode", content)
     }
 
-    fn render_visuals_card(
-        &self,
-        manager: &VisualManager,
-    ) -> container::Container<'_, ConfigMessage> {
-        let grid = toggle_grid(manager.slots().map(|slot| {
+    fn render_visuals_card(&self) -> container::Container<'_, ConfigMessage> {
+        let settings = self.settings.borrow();
+        let row = settings.data.current_row();
+        let mut names = instance_names(row);
+        let grid = toggle_grid(row.instances.iter().map(|instance| {
             let message = ConfigMessage::VisualToggled {
-                kind: slot.kind(),
-                enabled: !slot.enabled,
+                id: instance.id,
+                enabled: !instance.enabled,
             };
-            (slot.kind().label().to_owned(), slot.enabled, message)
+            let name = names.remove(&instance.id).unwrap_or_default();
+            (name, instance.enabled, message)
         }));
         card("Visuals", grid)
     }
@@ -940,7 +966,7 @@ fn keycap<'a>(keys: &'a str) -> Element<'a, ConfigMessage> {
 
 /// A page's title, a line on what it holds, and an optional control on the right.
 fn page_header<'a>(
-    title: &'a str,
+    title: impl IntoFragment<'a>,
     subtitle: &'a str,
     trailing: Option<Element<'a, ConfigMessage>>,
 ) -> Element<'a, ConfigMessage> {

@@ -5,7 +5,7 @@
 use super::message;
 use super::message::Message;
 use super::{ActiveSettings, UiApp};
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::InstanceId;
 #[cfg(target_os = "linux")]
 use crate::persistence::settings::BarAlignment;
 use crate::persistence::settings::{
@@ -297,6 +297,8 @@ pub(super) struct BarResizeState {
     pub pending_height: BarHeight,
 }
 
+type Popouts = HashMap<window::Id, (InstanceId, VisualContent)>;
+
 pub(super) enum AppWindow<'a> {
     Main,
     /// The right-click menu (Windows).
@@ -304,7 +306,7 @@ pub(super) enum AppWindow<'a> {
     Menu(super::context_menu::MenuState),
     /// The settings window, whose visual pages show the panel in `settings_window`.
     Config,
-    Popout(&'a VisualContent),
+    Popout(InstanceId, &'a VisualContent),
     Unknown,
 }
 
@@ -321,7 +323,9 @@ impl UiApp {
         } else {
             self.popout_windows
                 .get(&id)
-                .map_or(AppWindow::Unknown, AppWindow::Popout)
+                .map_or(AppWindow::Unknown, |(id, content)| {
+                    AppWindow::Popout(*id, content)
+                })
         }
     }
 
@@ -341,26 +345,29 @@ impl UiApp {
 
     /// Keeps the panel of the visual page shown, and only that one.
     pub(super) fn sync_visual_page(&mut self, config: window::Id) {
-        let ConfigTab::Visual(kind) = self.config_page.tab() else {
+        let ConfigTab::Visual(id) = self.config_page.tab() else {
             self.take_settings_if(|_| true);
             return;
         };
         if self
             .settings_window
             .as_ref()
-            .is_some_and(|(_, panel)| panel.kind() == kind)
+            .is_some_and(|(_, panel)| panel.id() == id)
         {
             return;
         }
         self.take_settings_if(|_| true);
         self.settings_scroll = ScrollGlow::default();
-        let panel = ActiveSettings::open(kind, &self.settings_handle);
-        self.settings_window = Some((config, panel));
+        match ActiveSettings::open(id, &self.settings_handle) {
+            Some(panel) => self.settings_window = Some((config, panel)),
+            // Gone from the row shown: there is no page to show.
+            None => self.config_page.set_tab(ConfigTab::General),
+        }
     }
 
-    fn open_popout_base_window(&self, kind: VisualKind) -> (window::Id, Task<Message>) {
+    fn open_popout_base_window(&self, id: InstanceId) -> (window::Id, Task<Message>) {
         let settings = &self.settings_handle.borrow().data;
-        let saved = settings.visuals.popout(kind);
+        let saved = settings.current_row().instance(id).map(|i| i.popout);
         let size = popout_window_size(saved.unwrap_or_default());
         open_base_window(
             self.use_layershell,
@@ -375,10 +382,10 @@ impl UiApp {
     pub(super) fn take_settings_if(
         &mut self,
         take: impl FnOnce(&(window::Id, ActiveSettings)) -> bool,
-    ) -> Option<(window::Id, VisualKind)> {
+    ) -> Option<(window::Id, InstanceId)> {
         let (id, mut panel) = self.settings_window.take_if(|window| take(window))?;
         panel.commit_edits(&self.visual_manager, &self.settings_handle);
-        Some((id, panel.kind()))
+        Some((id, panel.id()))
     }
 
     pub(super) fn quit(&mut self) -> Task<Message> {
@@ -410,9 +417,8 @@ impl UiApp {
             self.config_page.commit_edits();
         }
         self.take_settings_if(|(window, _)| *window == id);
-        if let Some(popout) = self.popout_windows.remove(&id) {
-            self.settings_handle
-                .edit(|s| s.visuals.popout_mut(popout.kind()).popped_out = false);
+        if let Some((popout, _)) = self.popout_windows.remove(&id) {
+            self.set_popped_out(popout, false);
         }
         Task::none()
     }
@@ -422,36 +428,34 @@ impl UiApp {
         old: &UiSettings,
         new: &UiSettings,
     ) -> Task<Message> {
-        let visuals = &new.visuals;
-        let wanted = |kind| visuals.is_enabled(kind) && visuals.popped_out(kind);
+        // Pop-outs belong to the row shown: the other mode's close.
+        let row = new.current_row();
+        let wanted = |id| row.shown().any(|i| i.id == id && i.popout.popped_out);
         let restyle = old.decorations != new.decorations;
         let mut tasks: Vec<_> = self
             .popout_windows
-            .extract_if(|_, popout| restyle || !wanted(popout.kind()))
+            .extract_if(|_, (popout, _)| restyle || !wanted(*popout))
             .map(|(id, _)| window::close(id))
             .collect();
-        let has_window = |windows: &HashMap<window::Id, VisualContent>, kind| {
-            windows.values().any(|popout| popout.kind() == kind)
-        };
+        let has_window = |windows: &Popouts, id| windows.values().any(|(popout, _)| *popout == id);
         let manager = self.visual_manager.borrow();
         for slot in manager.slots() {
-            let kind = slot.kind();
-            if wanted(kind) && !has_window(&self.popout_windows, kind) {
-                let (id, open) = self.open_popout_base_window(kind);
-                self.popout_windows.insert(id, slot.content.clone());
+            if wanted(slot.id) && !has_window(&self.popout_windows, slot.id) {
+                let (window, open) = self.open_popout_base_window(slot.id);
+                let popout = (slot.id, slot.content.clone());
+                self.popout_windows.insert(window, popout);
                 tasks.push(open);
             }
         }
-        self.visuals_page.show_slots(manager.slots(), |kind| {
-            has_window(&self.popout_windows, kind)
-        });
+        self.visuals_page
+            .show_slots(manager.slots(), |id| has_window(&self.popout_windows, id));
         Task::batch(tasks)
     }
 
     pub(super) fn title(&self, window_id: window::Id) -> String {
         match self.window(window_id) {
             AppWindow::Config => format!("Settings - {APP_NAME}"),
-            AppWindow::Popout(popout) => format!("{} - {APP_NAME}", popout.kind().label()),
+            AppWindow::Popout(_, popout) => format!("{} - {APP_NAME}", popout.kind().label()),
             AppWindow::Main | AppWindow::Unknown => APP_NAME.into(),
             #[cfg(windows)]
             AppWindow::Menu(_) => APP_NAME.into(),
@@ -464,7 +468,7 @@ impl UiApp {
             AppWindow::Config => tool,
             #[cfg(windows)]
             AppWindow::Menu(_) => tool,
-            AppWindow::Main | AppWindow::Popout(_) => visual,
+            AppWindow::Main | AppWindow::Popout(..) => visual,
             AppWindow::Unknown => fallback,
         }
         .clone()
@@ -482,19 +486,23 @@ impl UiApp {
         .map(Message::DisplayInterval)
     }
 
-    /// Opens the right-click menu for `kind`, on the window that shows it.
+    /// Opens the right-click menu for instance `id`, on the window that shows it.
     #[cfg(windows)]
-    pub(super) fn show_context_menu(&mut self, kind: VisualKind) -> Task<Message> {
+    pub(super) fn show_context_menu(&mut self, id: InstanceId) -> Task<Message> {
         use super::context_menu::{MenuState, place, size};
         let close = self.close_menu();
         let state = {
             let data = &self.settings_handle.borrow().data;
+            let Some(instance) = data.current_row().instance(id) else {
+                return close;
+            };
             MenuState {
-                kind,
+                id,
+                kind: instance.kind,
                 bar: data.bar.enabled,
                 on_top: data.always_on_top,
                 paused: self.rendering_paused,
-                popped_out: data.visuals.popped_out(kind),
+                popped_out: instance.popout.popped_out,
             }
         };
         let size = size(&state);
@@ -538,13 +546,13 @@ impl UiApp {
     #[cfg(windows)]
     pub(super) fn on_menu_choice(
         &mut self,
-        kind: VisualKind,
+        id: InstanceId,
         choice: super::context_menu::MenuChoice,
     ) -> Task<Message> {
         use super::context_menu::MenuChoice::*;
         let settings = &self.settings_handle;
         match choice {
-            VisualSettings => return self.show_tab(ConfigTab::Visual(kind)),
+            VisualSettings => return self.show_tab(ConfigTab::Visual(id)),
             Configuration => {
                 return match self.config_window {
                     Some(id) => window::gain_focus(id),
@@ -555,10 +563,11 @@ impl UiApp {
             AlwaysOnTop => settings.edit(|s| s.always_on_top = !s.always_on_top),
             Pause => self.set_rendering_paused(!self.rendering_paused),
             PopOut => settings.edit(|s| {
-                let popout = s.visuals.popout_mut(kind);
-                popout.popped_out = !popout.popped_out;
+                if let Some(instance) = s.current_row_mut().instance_mut(id) {
+                    instance.popout.popped_out = !instance.popout.popped_out;
+                }
             }),
-            ResetLayout => settings.edit(|s| s.visuals.reset_layout()),
+            ResetLayout => settings.edit(|s| s.visuals.reset_row(s.row_mode())),
             Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),
         }
@@ -566,15 +575,22 @@ impl UiApp {
     }
 
     pub(super) fn pop_out_or_dock(&self, source_window: window::Id) {
-        let (kind, popped_out) = match self.popout_windows.get(&source_window) {
-            Some(popout) => (popout.kind(), false),
+        let (id, popped_out) = match self.popout_windows.get(&source_window) {
+            Some(&(id, _)) => (id, false),
             None => match self.visuals_page.hovered_visual() {
-                Some(kind) => (kind, true),
+                Some(id) => (id, true),
                 None => return,
             },
         };
-        self.settings_handle
-            .edit(|s| s.visuals.popout_mut(kind).popped_out = popped_out);
+        self.set_popped_out(id, popped_out);
+    }
+
+    fn set_popped_out(&self, id: InstanceId, popped_out: bool) {
+        self.settings_handle.edit(|s| {
+            if let Some(instance) = s.current_row_mut().instance_mut(id) {
+                instance.popout.popped_out = popped_out;
+            }
+        });
     }
 
     /// Whether bar mode can be used here: Wayland with layer-shell, or Windows.
@@ -625,12 +641,13 @@ impl UiApp {
         window_id: window::Id,
         new_size: Size,
     ) -> Task<Message> {
-        if let Some(popout) = self.popout_windows.get(&window_id) {
-            let kind = popout.kind();
+        if let Some(&(id, _)) = self.popout_windows.get(&window_id) {
             let (width, height) = persisted_window_size(new_size);
             self.settings_handle.observe(|s| {
-                let popout = s.visuals.popout_mut(kind);
-                (popout.width, popout.height) = (width, height);
+                if let Some(instance) = s.current_row_mut().instance_mut(id) {
+                    let popout = &mut instance.popout;
+                    (popout.width, popout.height) = (width, height);
+                }
             });
             return Task::none();
         }

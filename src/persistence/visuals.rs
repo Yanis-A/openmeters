@@ -133,13 +133,23 @@ impl VisualRow {
         self.instances.iter().find(|instance| instance.id == id)
     }
 
-    #[allow(dead_code, reason = "used once the UI is keyed by instance")]
     pub fn instance_mut(&mut self, id: InstanceId) -> Option<&mut VisualInstance> {
         self.instances.iter_mut().find(|instance| instance.id == id)
     }
 
+    /// The first instance of `kind`: the first shown one, else the first hidden one.
+    pub fn first_of(&self, kind: VisualKind) -> Option<&VisualInstance> {
+        let of_kind = || {
+            self.instances
+                .iter()
+                .filter(move |instance| instance.kind == kind)
+        };
+        of_kind()
+            .find(|instance| instance.enabled)
+            .or_else(|| of_kind().next())
+    }
+
     /// The enabled instances, in order.
-    #[allow(dead_code, reason = "used once the UI is keyed by instance")]
     pub fn shown(&self) -> impl Iterator<Item = &VisualInstance> {
         self.instances.iter().filter(|instance| instance.enabled)
     }
@@ -287,7 +297,6 @@ impl VisualSettings {
         }
     }
 
-    #[allow(dead_code, reason = "used once the UI is keyed by instance")]
     pub fn row_mut(&mut self, mode: RowMode) -> &mut VisualRow {
         match mode {
             RowMode::Bar => &mut self.bar,
@@ -301,90 +310,26 @@ impl VisualSettings {
         id
     }
 
-    // Stage-1 bridge: per-kind access to the window row, removed when the UI is keyed by instance.
-    fn window_instance(&self, kind: VisualKind) -> Option<&VisualInstance> {
-        self.window.instances.iter().find(|i| i.kind == kind)
-    }
-
-    fn window_instance_mut(&mut self, kind: VisualKind) -> &mut VisualInstance {
-        let at = match self.window.instances.iter().position(|i| i.kind == kind) {
-            Some(at) => at,
-            None => {
-                let id = self.new_id();
-                let hidden = VisualInstance {
-                    enabled: false,
-                    ..VisualInstance::new(id, kind)
-                };
-                self.window.instances.push(hidden);
-                self.window.instances.len() - 1
-            }
-        };
-        &mut self.window.instances[at]
-    }
-
-    pub(crate) fn config(&self, kind: VisualKind) -> VisualConfig {
-        self.window_instance(kind)
-            .map_or_else(|| VisualConfig::default_for(kind), |i| i.config)
-    }
-
-    pub(crate) fn is_enabled(&self, kind: VisualKind) -> bool {
-        self.window_instance(kind).is_some_and(|i| i.enabled)
-    }
-
-    pub(crate) fn set_enabled(&mut self, kind: VisualKind, enabled: bool) {
-        self.window_instance_mut(kind).enabled = enabled;
-    }
-
-    pub(crate) fn set_config(&mut self, config: VisualConfig) {
-        self.window_instance_mut(config.kind()).config = config;
-    }
-
-    pub(crate) fn popped_out(&self, kind: VisualKind) -> bool {
-        self.window_instance(kind)
-            .is_some_and(|i| i.popout.popped_out)
-    }
-
-    pub(crate) fn popout(&self, kind: VisualKind) -> Option<PopoutWindowSettings> {
-        self.window_instance(kind).map(|i| i.popout)
-    }
-
-    pub(crate) fn popout_mut(&mut self, kind: VisualKind) -> &mut PopoutWindowSettings {
-        &mut self.window_instance_mut(kind).popout
-    }
-
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "bridge, read by tests until removed")
-    )]
-    pub(crate) fn width_basis(&self, kind: VisualKind) -> Option<WidthBasis> {
-        self.window_instance(kind).and_then(|i| i.width)
-    }
-
-    pub(crate) fn set_width_basis(&mut self, kind: VisualKind, basis: WidthBasis) {
-        self.window_instance_mut(kind).width = Some(basis);
-    }
-
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "bridge, read by tests until removed")
-    )]
-    pub(crate) fn order(&self) -> Vec<VisualKind> {
-        self.window.instances.iter().map(|i| i.kind).collect()
-    }
-
-    /// Listed kinds come first, in that order; the others keep their relative order after them.
-    pub(crate) fn set_order(&mut self, order: Vec<VisualKind>) {
-        let rank = |kind| order.iter().position(|&k| k == kind).unwrap_or(order.len());
-        self.window.instances.sort_by_key(|i| rank(i.kind));
-    }
-
-    /// Back to the default order and widths, every visual docked; pop-out sizes stay.
-    pub(crate) fn reset_layout(&mut self) {
-        self.set_order(VisualKind::ALL.to_vec());
-        for instance in &mut self.window.instances {
-            instance.width = None;
-            instance.popout.popped_out = false;
-        }
+    /// Back to the default layout: each type once, in default order and widths, docked.
+    /// The first instance of each type stays, with its settings and pop-out size; copies go.
+    pub fn reset_row(&mut self, mode: RowMode) {
+        let old = std::mem::take(&mut self.row_mut(mode).instances);
+        let old = VisualRow { instances: old };
+        let instances = VisualKind::ALL
+            .iter()
+            .map(|&kind| match old.first_of(kind) {
+                Some(kept) => VisualInstance {
+                    width: None,
+                    popout: PopoutWindowSettings {
+                        popped_out: false,
+                        ..kept.popout
+                    },
+                    ..kept.clone()
+                },
+                None => VisualInstance::new(self.new_id(), kind),
+            })
+            .collect();
+        self.row_mut(mode).instances = instances;
     }
 }
 
@@ -523,6 +468,7 @@ macro_rules! visual_configs {
         }
 
         impl VisualConfig {
+            #[cfg(test)]
             pub(crate) fn kind(&self) -> VisualKind {
                 match self { $(Self::$variant(_) => VisualKind::$variant),* }
             }
@@ -836,17 +782,30 @@ mod tests {
             {"id": 2, "kind": "waveform", "enabled": true, "config": false},
             {"id": 3, "kind": "spectrogram", "enabled": true, "config": {"source": "side"}}
         ]}}));
+        let waveform = settings.window.first_of(VisualKind::Waveform).unwrap();
         assert_eq!(
-            settings.config(VisualKind::Waveform),
+            waveform.config,
             VisualConfig::Waveform(WaveformSettings::default())
         );
-        assert!(settings.is_enabled(VisualKind::Waveform));
-        settings.set_enabled(VisualKind::Spectrum, false);
-        settings.set_enabled(VisualKind::Loudness, true);
-        settings.set_config(VisualConfig::Waveform(WaveformSettings {
-            scroll_speed: ScrollSpeed::must(72.0),
-            ..Default::default()
-        }));
+        assert!(waveform.enabled);
+        let mut edit = |kind, edit: &dyn Fn(&mut VisualInstance)| {
+            let at = settings
+                .window
+                .instances
+                .iter()
+                .position(|i| i.kind == kind);
+            edit(&mut settings.window.instances[at.unwrap()]);
+        };
+        edit(VisualKind::Spectrum, &|i| i.enabled = false);
+        edit(VisualKind::Waveform, &|i| {
+            i.config = VisualConfig::Waveform(WaveformSettings {
+                scroll_speed: ScrollSpeed::must(72.0),
+                ..Default::default()
+            });
+        });
+        let id = settings.new_id();
+        let loudness = VisualInstance::new(id, VisualKind::Loudness);
+        settings.window.instances.push(loudness);
         let saved = serde_json::to_value(&settings).unwrap();
         let by_kind = |kind: &str| {
             saved["window"]["instances"]
@@ -878,7 +837,8 @@ mod tests {
             let settings = load_visuals(json!({"window": {"instances": [
                 {"id": 1, "kind": "spectrum", "config": {"rotation": rotation, "fft_size": 2048}}
             ]}}));
-            let VisualConfig::Spectrum(config) = settings.config(VisualKind::Spectrum) else {
+            let spectrum = settings.window.first_of(VisualKind::Spectrum).unwrap();
+            let VisualConfig::Spectrum(config) = spectrum.config else {
                 panic!("expected spectrum settings");
             };
             assert_eq!((config.rotation, config.fft_size.get()), (expected, 2048));
@@ -886,33 +846,75 @@ mod tests {
     }
 
     #[test]
-    fn bridge_acts_on_the_first_window_instance() {
+    fn first_of_prefers_a_shown_instance() {
         let mut visuals = VisualSettings::default();
-        visuals
-            .window
-            .instances
-            .retain(|i| i.kind != VisualKind::Waveform);
-        assert!(!visuals.is_enabled(VisualKind::Waveform));
-        assert!(visuals.popout(VisualKind::Waveform).is_none());
-        visuals.set_width_basis(VisualKind::Waveform, WidthBasis::must(300.0));
-        let last = visuals.window.instances.last().unwrap();
-        assert_eq!((last.kind, last.enabled), (VisualKind::Waveform, false));
+        let row = &mut visuals.window;
+        row.instances[0].enabled = false;
+        let copy = VisualInstance::new(InstanceId(40), VisualKind::Loudness);
+        row.instances.push(copy);
         assert_eq!(
-            visuals.width_basis(VisualKind::Waveform).unwrap().get(),
-            300.0
+            row.first_of(VisualKind::Loudness).unwrap().id,
+            InstanceId(40)
         );
+        row.instances[6].enabled = false;
+        assert_eq!(
+            row.first_of(VisualKind::Loudness).unwrap().id,
+            InstanceId(1)
+        );
+        row.instances.retain(|i| i.kind != VisualKind::Waveform);
+        assert!(row.first_of(VisualKind::Waveform).is_none());
+    }
 
-        visuals.set_order(vec![VisualKind::Spectrum, VisualKind::Loudness]);
+    #[test]
+    fn reset_row_keeps_each_type_once_with_its_settings() {
+        let mut visuals = VisualSettings::default();
+        let bar_before = visuals.bar.clone();
+        let row = &mut visuals.window;
+        row.instances.reverse();
+        row.instances.retain(|i| i.kind != VisualKind::Waveform);
+        let spectrum = row
+            .instances
+            .iter_mut()
+            .find(|i| i.kind == VisualKind::Spectrum);
+        let spectrum = spectrum.unwrap();
+        spectrum.enabled = false;
+        spectrum.width = WidthBasis::new(300.0);
+        spectrum.popout = PopoutWindowSettings {
+            width: 640,
+            height: 360,
+            popped_out: true,
+        };
+        let tuned = StereometerSettings {
+            mode: StereometerMode::DotCloud,
+            ..Default::default()
+        };
+        let copy = VisualInstance {
+            config: VisualConfig::Stereometer(tuned),
+            ..VisualInstance::new(InstanceId(50), VisualKind::Stereometer)
+        };
+        row.instances.insert(0, copy);
+        let next = visuals.next_id;
+
+        visuals.reset_row(RowMode::Window);
+        let row = &visuals.window;
+        let kinds: Vec<_> = row.instances.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, VisualKind::ALL);
+        let spectrum = row.first_of(VisualKind::Spectrum).unwrap();
+        assert_eq!(spectrum.id, InstanceId(5));
+        assert!(!spectrum.enabled && spectrum.width.is_none());
+        let popout = spectrum.popout;
         assert_eq!(
-            visuals.order()[..2],
-            [VisualKind::Spectrum, VisualKind::Loudness]
+            (popout.width, popout.height, popout.popped_out),
+            (640, 360, false)
         );
-        visuals.popout_mut(VisualKind::Spectrum).popped_out = true;
-        assert!(visuals.popped_out(VisualKind::Spectrum));
-        visuals.reset_layout();
-        assert_eq!(visuals.order(), VisualKind::ALL);
-        assert!(!visuals.popped_out(VisualKind::Spectrum));
-        assert!(visuals.width_basis(VisualKind::Waveform).is_none());
+        // The copy was the first instance of its type, so it stays; the other goes.
+        let stereometer = row.first_of(VisualKind::Stereometer).unwrap();
+        assert_eq!(stereometer.id, InstanceId(50));
+        assert_eq!(stereometer.config, VisualConfig::Stereometer(tuned));
+        let waveform = row.first_of(VisualKind::Waveform).unwrap();
+        assert_eq!(waveform.id, InstanceId(next));
+        assert_eq!(visuals.next_id, next + 1);
+        assert_eq!(visuals.bar, bar_before);
     }
 
     fn load_settings(raw: &str) -> super::super::schema::UiSettings {

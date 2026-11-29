@@ -250,7 +250,7 @@ impl VisualManager {
     pub fn slots(&self) -> impl Iterator<Item = &VisualSlot> {
         self.entries.iter().map(|entry| &entry.slot)
     }
-    #[allow(dead_code, reason = "used once the UI is keyed by instance")]
+    #[cfg(test)]
     pub fn order(&self) -> Vec<InstanceId> {
         self.entries.iter().map(|entry| entry.slot.id).collect()
     }

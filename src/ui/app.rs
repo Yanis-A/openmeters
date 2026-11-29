@@ -19,7 +19,7 @@ mod monitors;
 mod sync;
 mod windowing;
 
-use crate::domain::visuals::RowMode;
+use crate::domain::visuals::InstanceId;
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::settings::{BarAlignment, SettingsHandle, clamp_bar_height};
@@ -150,8 +150,8 @@ struct UiApp {
     use_layershell: bool,
     settings_window: Option<(window::Id, ActiveSettings)>,
     settings_scroll: ScrollGlow,
-    // at most one popout exists for each VisualKind
-    popout_windows: HashMap<window::Id, VisualContent>,
+    // At most one pop-out exists for each instance of the current row.
+    popout_windows: HashMap<window::Id, (InstanceId, VisualContent)>,
     exit_warning_until: Option<Instant>,
     held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
     // The right-click menu's window and what it shows (Windows).
@@ -173,7 +173,7 @@ impl UiApp {
         } = config;
         let data = settings_handle.borrow().data.clone();
         let mut manager = VisualManager::default();
-        manager.apply_row(data.visuals.row(RowMode::Window), None);
+        manager.apply_row(data.current_row(), None);
         manager.apply_palettes(&settings_handle.borrow().resolved_theme(), None);
         let visuals_page = VisualsPage::new(settings_handle.clone());
         let visual_manager = Rc::new(RefCell::new(manager));
@@ -269,9 +269,19 @@ impl UiApp {
         if let Ok(name) = std::env::var("OPENMETERS_SETTINGS_PAGE") {
             use crate::domain::visuals::VisualKind;
             use crate::ui::config::ConfigTab;
+            // A visual's page is its type's first instance in the current row.
+            let first = |kind| {
+                let settings = self.settings_handle.borrow();
+                let row = settings.data.current_row();
+                row.first_of(kind).map(|instance| instance.id)
+            };
             #[cfg(windows)]
             if name.eq_ignore_ascii_case("menu") {
-                return self.show_context_menu(VisualKind::Spectrogram);
+                let id = first(VisualKind::Spectrogram).or_else(|| {
+                    let settings = self.settings_handle.borrow();
+                    settings.data.current_row().instances.first().map(|i| i.id)
+                });
+                return id.map_or_else(Task::none, |id| self.show_context_menu(id));
             }
             let tab = match name.to_lowercase().as_str() {
                 "general" => Some(ConfigTab::General),
@@ -281,7 +291,8 @@ impl UiApp {
                 other => VisualKind::ALL
                     .iter()
                     .find(|kind| kind.label().to_lowercase().starts_with(other))
-                    .map(|&kind| ConfigTab::Visual(kind)),
+                    .and_then(|&kind| first(kind))
+                    .map(ConfigTab::Visual),
             };
             if let Some(tab) = tab {
                 return self.show_tab(tab);
