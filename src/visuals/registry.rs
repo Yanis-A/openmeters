@@ -69,6 +69,7 @@ macro_rules! visuals {
                             state,
                             pending_audio: false,
                         }),
+                        fresh: true,
                     }
                 })*
             }
@@ -205,6 +206,8 @@ trait VisualModule {
 struct Entry {
     slot: VisualSlot,
     module: Box<dyn VisualModule>,
+    // Built since the last palette pass, so it still wears the default palette.
+    fresh: bool,
 }
 impl Entry {
     // Disabled visuals hold no audio, nor the GPU history tied to it.
@@ -319,7 +322,8 @@ impl VisualManager {
         for entry in &mut self.entries {
             let kind = entry.slot.kind();
             let palette = theme.palettes.get(&kind);
-            if previous.is_none_or(|previous| previous.palettes.get(&kind) != palette) {
+            let changed = previous.is_none_or(|previous| previous.palettes.get(&kind) != palette);
+            if std::mem::take(&mut entry.fresh) || changed {
                 entry.module.apply_palette(palette);
             }
         }
@@ -434,6 +438,42 @@ mod tests {
         );
         assert!(!quiescent(&manager, b), "changed instance is restarted");
         assert!(stereometer_mode(&manager, a).is_some(), "history kept");
+    }
+
+    #[test]
+    fn new_instances_get_the_theme_palette_even_when_the_theme_is_unchanged() {
+        use crate::visuals::palettes::Palette;
+        let kind = VisualKind::Stereometer;
+        let colors =
+            vec![iced::Color::from_rgb(1.0, 0.0, 1.0); Palette::for_kind(kind).defaults.len()];
+        let mut theme = ThemeFile::default();
+        theme.palettes.insert(
+            kind,
+            PaletteSettings::from_state(&Palette::for_kind(kind), &colors, &[], &[]).unwrap(),
+        );
+        let params = |manager: &VisualManager, id| {
+            let slot = manager.slots().find(|slot| slot.id == id).unwrap();
+            let VisualContent::Stereometer(state) = &slot.content else {
+                unreachable!()
+            };
+            let bounds = iced::Rectangle::with_size(iced::Size::new(100.0, 100.0));
+            state.borrow().visual_params(bounds).unwrap().palette
+        };
+        let first = row(&[(1, kind)]);
+        let mut manager = VisualManager::default();
+        manager.apply_row(&first, None);
+        manager.apply_palettes(&theme, None);
+        let second = row(&[(1, kind), (2, kind)]);
+        manager.apply_row(&second, Some(&first));
+        manager.apply_palettes(&theme, Some(&theme));
+        let format = AudioFormat::fallback(2, crate::dsp::SampleRate::DEFAULT);
+        manager.ingest_samples(&[0.5; 2_048], format);
+        let themed = params(&manager, InstanceId(1));
+        assert_eq!(params(&manager, InstanceId(2)), themed);
+        let mut plain = VisualManager::default();
+        plain.apply_row(&first, None);
+        plain.ingest_samples(&[0.5; 2_048], format);
+        assert_ne!(params(&plain, InstanceId(1)), themed);
     }
 
     #[test]
