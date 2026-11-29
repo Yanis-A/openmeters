@@ -70,6 +70,7 @@ macro_rules! visuals {
                             pending_audio: false,
                         }),
                         fresh: true,
+                        applied: None,
                     }
                 })*
             }
@@ -208,6 +209,8 @@ struct Entry {
     module: Box<dyn VisualModule>,
     // Built since the last palette pass, so it still wears the default palette.
     fresh: bool,
+    // The config last applied to the module; None while it still runs its defaults.
+    applied: Option<VisualConfig>,
 }
 impl Entry {
     // Disabled visuals hold no audio, nor the GPU history tied to it.
@@ -258,7 +261,9 @@ impl VisualManager {
     #[cfg(test)]
     pub fn apply_config(&mut self, id: InstanceId, config: VisualConfig) {
         let index = self.position(id);
-        self.entries[index].module.apply(&config);
+        let entry = &mut self.entries[index];
+        entry.module.apply(&config);
+        entry.applied = Some(config);
     }
     #[cfg(test)]
     pub fn set_enabled(&mut self, id: InstanceId, enabled: bool) {
@@ -287,28 +292,35 @@ impl VisualManager {
             entry.module.reset_audio();
         }
     }
-    /// Entries follow `row`: new ids are built, absent ones dropped. Configs equal in
-    /// `previous` are kept, since applying one restarts its processing.
+    /// Entries follow `row`: absent ids are dropped. A new id takes over a spare entry of the
+    /// same kind and config (the other row after a mode switch), keeping its history; only
+    /// when none fits is one built. Configs equal in `previous` are kept, since applying one
+    /// restarts its processing.
     pub fn apply_row(&mut self, row: &VisualRow, previous: Option<&VisualRow>) {
         let mut old = std::mem::take(&mut self.entries);
         for instance in &row.instances {
-            let reused = old
-                .iter()
-                .position(|entry| {
-                    entry.slot.id == instance.id && entry.slot.kind() == instance.kind
-                })
-                .map(|index| old.remove(index));
-            let (mut current, unchanged) = match reused {
-                Some(reused_entry) => {
-                    let unchanged = previous
-                        .and_then(|previous| previous.instance(instance.id))
-                        .is_some_and(|before| before.config == instance.config);
-                    (reused_entry, unchanged)
-                }
-                None => (entry(instance.kind, instance.id), false),
+            let same_id = old.iter().position(|entry| {
+                entry.slot.id == instance.id && entry.slot.kind() == instance.kind
+            });
+            let (mut current, unchanged) = if let Some(index) = same_id {
+                let unchanged = previous
+                    .and_then(|previous| previous.instance(instance.id))
+                    .is_some_and(|before| before.config == instance.config);
+                (old.remove(index), unchanged)
+            } else if let Some(index) = old.iter().position(|entry| {
+                entry.slot.kind() == instance.kind
+                    && entry.applied.as_ref() == Some(&instance.config)
+                    && !row.instances.iter().any(|other| other.id == entry.slot.id)
+            }) {
+                let mut taken = old.remove(index);
+                taken.slot.id = instance.id;
+                (taken, true)
+            } else {
+                (entry(instance.kind, instance.id), false)
             };
             if !unchanged {
                 current.module.apply(&instance.config);
+                current.applied = Some(instance.config);
             }
             current.set_enabled(instance.enabled);
             current.slot.width_basis = instance
@@ -438,6 +450,56 @@ mod tests {
         );
         assert!(!quiescent(&manager, b), "changed instance is restarted");
         assert!(stereometer_mode(&manager, a).is_some(), "history kept");
+    }
+
+    #[test]
+    fn switching_rows_keeps_entries_with_the_same_kind_and_config() {
+        use settings_cfg::StereometerSettings;
+        let lissajous = VisualConfig::Stereometer(StereometerSettings {
+            mode: StereometerMode::Lissajous,
+            ..Default::default()
+        });
+        let dots = VisualConfig::Stereometer(StereometerSettings {
+            mode: StereometerMode::DotCloud,
+            ..Default::default()
+        });
+        let mut window = row(&[(1, VisualKind::Stereometer), (2, VisualKind::Stereometer)]);
+        window.instances[0].config = lissajous;
+        window.instances[1].config = dots;
+        // The bar holds the same visuals under other ids, in the other order.
+        let mut bar = row(&[(11, VisualKind::Stereometer), (12, VisualKind::Stereometer)]);
+        bar.instances[0].config = dots;
+        bar.instances[1].config = lissajous;
+        let mut manager = VisualManager::default();
+        manager.apply_row(&window, None);
+        let format = AudioFormat::fallback(2, crate::dsp::SampleRate::DEFAULT);
+        let tone: Vec<f32> = crate::util::audio::sine_wave(440.0, 48_000.0, 4_096, 0.5)
+            .into_iter()
+            .flat_map(|sample| [sample, sample * 0.5])
+            .collect();
+        for chunk in tone
+            .chunks(1_024)
+            .chain(std::iter::repeat_n(&[0.0; 1_024][..], 400))
+        {
+            manager.ingest_samples(chunk, format);
+        }
+        assert!(quiescent(&manager, InstanceId(1)) && quiescent(&manager, InstanceId(2)));
+
+        manager.apply_row(&bar, None);
+        let (a, b) = (InstanceId(11), InstanceId(12));
+        assert_eq!(manager.order(), [a, b]);
+        assert!(
+            quiescent(&manager, a) && quiescent(&manager, b),
+            "not restarted"
+        );
+        assert_eq!(
+            stereometer_mode(&manager, a),
+            Some(StereometerMode::DotCloud)
+        );
+        assert_eq!(
+            stereometer_mode(&manager, b),
+            Some(StereometerMode::Lissajous)
+        );
     }
 
     #[test]
