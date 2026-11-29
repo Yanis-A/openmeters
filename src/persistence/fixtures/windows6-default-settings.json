@@ -1,0 +1,112 @@
+{
+  "always_on_top": false,
+  "bar": {
+    "alignment": "bottom",
+    "enabled": true,
+    "height": 100
+  },
+  "capture_mode": "applications",
+  "decorations": false,
+  "follow_fl_theme": false,
+  "last_device_name": "Speakers (Realtek Audio)",
+  "main_window": {
+    "width": 1200,
+    "height": 520
+  },
+  "visual_frame_rate": "fps60",
+  "visuals": {
+    "modules": {
+      "loudness": {
+        "config": {
+          "left_mode": "true_peak",
+          "right_mode": "lufs_short_term"
+        },
+        "enabled": true
+      },
+      "oscilloscope": {
+        "config": {
+          "channel_1": "mid",
+          "channel_2": "none",
+          "persistence_time_constant": 0.0,
+          "segment_duration": 0.05000000074505806,
+          "stacked": false,
+          "trigger_mode": {
+            "Stable": {
+              "num_cycles": 2
+            }
+          },
+          "trigger_source": "none"
+        },
+        "enabled": true
+      },
+      "spectrogram": {
+        "config": {
+          "fft_size": 4096,
+          "floor_db": -120.0,
+          "frequency_scale": "logarithmic",
+          "hop_size": 256,
+          "piano_roll_overlay": "off",
+          "rotation": 0,
+          "source": "mid",
+          "tilt_db": 4.5,
+          "use_reassignment": true,
+          "window": "hann",
+          "zero_padding_factor": 1
+        },
+        "enabled": true
+      },
+      "spectrum": {
+        "config": {
+          "averaging": {
+            "mode": "none"
+          },
+          "bar_count": 64,
+          "bar_gap": 0.1599999964237213,
+          "display_mode": "line",
+          "fft_size": 16384,
+          "floor_db": -120.0,
+          "frequency_scale": "logarithmic",
+          "hop_size": 1024,
+          "reverse_frequency": false,
+          "rotation": 0,
+          "secondary_source": "side",
+          "secondary_weighting_mode": "a_weighted",
+          "show_grid": true,
+          "show_peak_label": false,
+          "source": "mid",
+          "weighting_mode": "a_weighted",
+          "window": "hann"
+        },
+        "enabled": true
+      },
+      "stereometer": {
+        "config": {
+          "correlation_meter": "multi_band",
+          "correlation_meter_side": "right",
+          "correlation_window": 0.30000001192092896,
+          "dot_radius": 1.0,
+          "flip": true,
+          "mode": "lissajous",
+          "rotation": -1,
+          "scale": "scaled",
+          "segment_duration": 0.019999999552965164,
+          "target_sample_count": 2000,
+          "unipolar": true
+        },
+        "enabled": true
+      },
+      "waveform": {
+        "config": {
+          "band_db_floor": -50.0,
+          "channel_1": "mid",
+          "channel_2": "none",
+          "color_mode": "frequency",
+          "history_mode": "rms_fast",
+          "scroll_speed": 200.0
+        },
+        "enabled": true
+      }
+    },
+    "order": []
+  }
+}

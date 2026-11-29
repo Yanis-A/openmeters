@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::lossy;
-use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
+use crate::domain::visuals::{DEFAULT_ORDER, InstanceId, RowMode, VisualKind};
 use crate::util::Finite;
 use crate::util::audio::{Channel, FftSize, FrequencyScale, NegativeDb, Seconds, WindowKind};
 use crate::visuals::options::{
@@ -42,6 +42,8 @@ lossy::settings_struct! {
 
 /// Most instances one row keeps; the rest of an oversized file is cut.
 pub const MAX_ROW_INSTANCES: usize = 16;
+/// The most instances one row shows at once.
+pub const MAX_SHOWN_INSTANCES: usize = 8;
 
 /// One visual in a row: its own kind, settings, width and pop-out window.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -122,7 +124,7 @@ impl VisualRow {
     /// The six visual types once each, in their default order.
     pub fn default_row(ids: &mut impl FnMut() -> InstanceId) -> Self {
         Self {
-            instances: VisualKind::ALL
+            instances: DEFAULT_ORDER
                 .iter()
                 .map(|&kind| VisualInstance::new(ids(), kind))
                 .collect(),
@@ -175,6 +177,16 @@ impl VisualRow {
             if out.instances.len() > MAX_ROW_INSTANCES {
                 warn!("[settings] {scope} keeps its first {MAX_ROW_INSTANCES} instances");
                 out.instances.truncate(MAX_ROW_INSTANCES);
+            }
+            let mut shown = 0;
+            for instance in &mut out.instances {
+                if instance.enabled {
+                    shown += 1;
+                    if shown > MAX_SHOWN_INSTANCES {
+                        warn!("[settings] {scope} shows at most {MAX_SHOWN_INSTANCES} instances");
+                        instance.enabled = false;
+                    }
+                }
             }
         })
     }
@@ -315,7 +327,7 @@ impl VisualSettings {
     pub fn reset_row(&mut self, mode: RowMode) {
         let old = std::mem::take(&mut self.row_mut(mode).instances);
         let old = VisualRow { instances: old };
-        let instances = VisualKind::ALL
+        let instances = DEFAULT_ORDER
             .iter()
             .map(|&kind| match old.first_of(kind) {
                 Some(kept) => VisualInstance {
@@ -354,7 +366,6 @@ impl LegacyVisuals {
         let present = ["modules", "order", "width_basis", "popouts"]
             .iter()
             .any(|key| map.contains_key(*key));
-        let has_modules = map.contains_key("modules");
         let mut modules = BTreeMap::new();
         let module = |kind: VisualKind, value, scope: &str| {
             let default = (false, VisualConfig::default_for(kind));
@@ -366,7 +377,8 @@ impl LegacyVisuals {
                 }
             })
         };
-        visual_map(map, scope, "modules", &mut modules, module);
+        // Only an object counts as the old `modules`; anything else keeps every type shown.
+        let has_modules = visual_map(map, scope, "modules", &mut modules, module);
         let order = match map.remove("order") {
             Some(value) => visual_order(value, &format!("{scope}.order")),
             None => Vec::new(),
@@ -396,7 +408,7 @@ impl LegacyVisuals {
             return None;
         }
         let mut kinds: Vec<VisualKind> = Vec::new();
-        for &kind in self.order.iter().chain(VisualKind::ALL.iter()) {
+        for &kind in self.order.iter().chain(DEFAULT_ORDER.iter()) {
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
@@ -441,13 +453,13 @@ pub(super) fn visual_map<T>(
     key: &str,
     out: &mut BTreeMap<VisualKind, T>,
     mut parse: impl FnMut(VisualKind, Value, &str) -> Option<T>,
-) {
+) -> bool {
     let Some(value) = map.remove(key) else {
-        return;
+        return false;
     };
     let scope = format!("{scope}.{key}");
     let Some(map) = lossy::object(value, &scope) else {
-        return;
+        return false;
     };
     *out = map
         .into_iter()
@@ -457,6 +469,7 @@ pub(super) fn visual_map<T>(
             parse(kind, value, &scope).map(|value| (kind, value))
         })
         .collect();
+    true
 }
 
 macro_rules! visual_configs {
@@ -626,7 +639,7 @@ mod tests {
         assert_eq!(ids(&visuals.bar), vec![7, 8, 9, 10, 11, 12]);
         assert_eq!(visuals.next_id, 13);
         let kinds: Vec<_> = visuals.window.instances.iter().map(|i| i.kind).collect();
-        assert_eq!(kinds, VisualKind::ALL);
+        assert_eq!(kinds, DEFAULT_ORDER);
         assert_eq!(visuals.row(RowMode::Window).shown().count(), 6);
         assert_eq!(visuals.row(RowMode::Bar), &visuals.bar);
     }
@@ -691,7 +704,7 @@ mod tests {
         assert!(first.get("width").is_none());
         assert!(first.get("popout").is_none());
         assert_eq!(first["id"], 1);
-        assert_eq!(first["kind"], "loudness");
+        assert_eq!(first["kind"], "spectrogram");
         assert_eq!(first["enabled"], true);
         assert!(value["last_settings"].as_object().unwrap().is_empty());
     }
@@ -849,7 +862,7 @@ mod tests {
     fn first_of_prefers_a_shown_instance() {
         let mut visuals = VisualSettings::default();
         let row = &mut visuals.window;
-        row.instances[0].enabled = false;
+        row.instances[5].enabled = false;
         let copy = VisualInstance::new(InstanceId(40), VisualKind::Loudness);
         row.instances.push(copy);
         assert_eq!(
@@ -859,7 +872,7 @@ mod tests {
         row.instances[6].enabled = false;
         assert_eq!(
             row.first_of(VisualKind::Loudness).unwrap().id,
-            InstanceId(1)
+            InstanceId(6)
         );
         row.instances.retain(|i| i.kind != VisualKind::Waveform);
         assert!(row.first_of(VisualKind::Waveform).is_none());
@@ -898,9 +911,9 @@ mod tests {
         visuals.reset_row(RowMode::Window);
         let row = &visuals.window;
         let kinds: Vec<_> = row.instances.iter().map(|i| i.kind).collect();
-        assert_eq!(kinds, VisualKind::ALL);
+        assert_eq!(kinds, DEFAULT_ORDER);
         let spectrum = row.first_of(VisualKind::Spectrum).unwrap();
-        assert_eq!(spectrum.id, InstanceId(5));
+        assert_eq!(spectrum.id, InstanceId(2));
         assert!(!spectrum.enabled && spectrum.width.is_none());
         let popout = spectrum.popout;
         assert_eq!(
@@ -1070,11 +1083,63 @@ mod tests {
         ] {
             let visuals = load_visuals(value);
             let kinds: Vec<_> = visuals.window.instances.iter().map(|i| i.kind).collect();
-            assert_eq!(kinds, VisualKind::ALL);
+            assert_eq!(kinds, DEFAULT_ORDER);
             let mut all = all_ids(&visuals);
             all.sort();
             all.dedup();
             assert_eq!(all.len(), 12);
         }
+    }
+
+    const WINDOWS6_DEFAULT: &str = include_str!("fixtures/windows6-default-settings.json");
+
+    fn kinds_of(row: &VisualRow) -> Vec<VisualKind> {
+        row.instances.iter().map(|i| i.kind).collect()
+    }
+
+    #[test]
+    fn untouched_windows6_settings_keep_the_old_default_order() {
+        let visuals = load_settings(WINDOWS6_DEFAULT).visuals;
+        for mode in [RowMode::Bar, RowMode::Window] {
+            let row = visuals.row(mode);
+            assert_eq!(kinds_of(row), DEFAULT_ORDER);
+            assert!(row.instances.iter().all(|i| i.enabled && i.width.is_none()));
+        }
+    }
+
+    #[test]
+    fn old_files_without_an_order_or_visuals_use_the_old_default_order() {
+        let empty = load_visuals(json!({"order": []}));
+        assert_eq!(kinds_of(&empty.window), DEFAULT_ORDER);
+        let none = load_settings("{}").visuals;
+        assert_eq!(kinds_of(&none.window), DEFAULT_ORDER);
+        assert_eq!(kinds_of(&none.bar), DEFAULT_ORDER);
+    }
+
+    #[test]
+    fn reset_row_uses_the_old_default_order() {
+        let mut visuals = VisualSettings::default();
+        visuals.window.instances.reverse();
+        visuals.reset_row(RowMode::Window);
+        assert_eq!(kinds_of(&visuals.window), DEFAULT_ORDER);
+    }
+
+    #[test]
+    fn a_corrupt_modules_key_keeps_every_type_shown() {
+        let visuals = load_visuals(json!({"modules": 5}));
+        assert_eq!(visuals.window.shown().count(), VisualKind::ALL.len());
+    }
+
+    #[test]
+    fn a_hand_edited_row_shows_at_most_eight_instances() {
+        let instances: Vec<_> = (1..=12)
+            .map(|id| json!({"id": id, "kind": "spectrum"}))
+            .collect();
+        let visuals = load_visuals(json!({"window": {"instances": instances}}));
+        let row = &visuals.window;
+        assert_eq!(row.instances.len(), 12);
+        assert_eq!(row.shown().count(), MAX_SHOWN_INSTANCES);
+        let ids: Vec<_> = row.shown().map(|i| i.id.0).collect();
+        assert_eq!(ids, (1..=8).collect::<Vec<_>>());
     }
 }

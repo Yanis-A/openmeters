@@ -46,4 +46,14 @@ pub mod visuals {
             Stereometer => "Stereometer",
         }
     );
+
+    /// The order the visuals are shown in until the user rearranges them.
+    pub const DEFAULT_ORDER: [VisualKind; 6] = [
+        VisualKind::Spectrogram,
+        VisualKind::Spectrum,
+        VisualKind::Waveform,
+        VisualKind::Oscilloscope,
+        VisualKind::Stereometer,
+        VisualKind::Loudness,
+    ];
 }
