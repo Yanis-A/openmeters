@@ -736,7 +736,13 @@ mod tests {
             Stereometer,
         ];
         assert_eq!(app.settings_handle.borrow().data.visuals.order(), order);
-        assert_eq!(app.visual_manager.borrow().order(), order);
+        let kinds: Vec<_> = app
+            .visual_manager
+            .borrow()
+            .slots()
+            .map(crate::visuals::registry::VisualSlot::kind)
+            .collect();
+        assert_eq!(kinds, order);
     }
 
     #[test]

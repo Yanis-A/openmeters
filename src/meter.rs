@@ -150,15 +150,26 @@ impl MeterEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::visuals::VisualKind;
+    use crate::domain::visuals::{InstanceId, VisualKind};
     use crate::dsp::AudioBlock;
+    use crate::persistence::settings::{VisualInstance, VisualRow};
     use crate::util::audio::sine_wave;
     use crate::visuals::loudness::processor::{LoudnessProcessor, LoudnessSnapshot, Programme};
     use crate::visuals::registry::VisualContent;
 
+    const LOUDNESS: InstanceId = InstanceId(1);
+
+    fn loudness_row(enabled: bool) -> VisualRow {
+        let mut instance = VisualInstance::new(LOUDNESS, VisualKind::Loudness);
+        instance.enabled = enabled;
+        VisualRow {
+            instances: vec![instance],
+        }
+    }
+
     fn loudness() -> (VisualManager, impl Fn() -> (LoudnessSnapshot, Programme)) {
         let mut manager = VisualManager::default();
-        manager.set_enabled(VisualKind::Loudness, true);
+        manager.apply_row(&loudness_row(true), None);
         let state = manager
             .slots()
             .find_map(|slot| match &slot.content {
@@ -223,15 +234,15 @@ mod tests {
             manager.ingest_samples(&signal, format);
             let before = snapshot();
             assert!(before.0.momentary_loudness > reset.0.momentary_loudness);
-            manager.set_enabled(VisualKind::Loudness, true);
+            manager.set_enabled(LOUDNESS, true);
             assert_eq!(snapshot(), before);
-            manager.set_enabled(VisualKind::Loudness, false);
+            manager.set_enabled(LOUDNESS, false);
             manager.ingest_samples(&vec![0.0; 4 * 48_000], format);
             assert_eq!(snapshot(), reset);
             if bulk {
-                manager.apply_visual_settings(&Default::default(), None);
+                manager.apply_row(&loudness_row(true), Some(&loudness_row(false)));
             } else {
-                manager.set_enabled(VisualKind::Loudness, true);
+                manager.set_enabled(LOUDNESS, true);
             }
             assert_eq!(snapshot(), reset, "bulk={bulk}");
             let silence = AudioBlock::new(&[0.0; 256], format);

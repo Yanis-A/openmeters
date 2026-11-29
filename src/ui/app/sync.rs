@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{Message, UiApp};
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::{RowMode, VisualKind};
 use crate::persistence::settings::Snapshot;
 use crate::ui::settings::ActiveSettings;
 use iced::Task;
@@ -36,7 +36,10 @@ impl UiApp {
             self.config_page.show_background();
         }
         let mut manager = self.visual_manager.borrow_mut();
-        manager.apply_visual_settings(&now.visuals, Some(&was.visuals));
+        manager.apply_row(
+            now.visuals.row(RowMode::Window),
+            Some(was.visuals.row(RowMode::Window)),
+        );
         manager.apply_palettes(&new.theme, Some(&old.theme));
         drop(manager);
         let toggled =

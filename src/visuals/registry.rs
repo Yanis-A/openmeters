@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{loudness, oscilloscope, spectrogram, spectrum, stereometer, waveform};
-use crate::domain::visuals::VisualKind;
+use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::{
     dsp::{AudioBlock, AudioFormat},
-    persistence::settings::{PaletteSettings, ThemeFile, VisualConfig, VisualSettings, WidthBasis},
+    persistence::settings::{PaletteSettings, ThemeFile, VisualConfig, VisualRow, WidthBasis},
     util::set_if_changed,
 };
 use iced::Element;
@@ -46,31 +46,32 @@ macro_rules! visuals {
             }
         }
 
-        const DEFAULT_ORDER: &[VisualKind] = &[$(VisualKind::$variant),*];
-
         fn default_width_basis(kind: VisualKind) -> WidthBasis {
             match kind {
                 $(VisualKind::$variant => WidthBasis::must($default_width_basis),)*
             }
         }
 
-        fn entries() -> Vec<Entry> {
-            vec![$({
-                let state = Rc::new(RefCell::new($module::state::$state::default()));
-                Entry {
-                    slot: VisualSlot {
-                        enabled: false,
-                        width_basis: default_width_basis(VisualKind::$variant),
-                        min_width: $min_w,
-                        content: VisualContent::$variant(Rc::clone(&state)),
-                    },
-                    module: Box::new(Visual {
-                        processor: $module::processor::$processor::new(Default::default()),
-                        state,
-                        pending_audio: false,
-                    }),
-                }
-            }),*]
+        fn entry(kind: VisualKind, id: InstanceId) -> Entry {
+            match kind {
+                $(VisualKind::$variant => {
+                    let state = Rc::new(RefCell::new($module::state::$state::default()));
+                    Entry {
+                        slot: VisualSlot {
+                            id,
+                            enabled: false,
+                            width_basis: default_width_basis(VisualKind::$variant),
+                            min_width: $min_w,
+                            content: VisualContent::$variant(Rc::clone(&state)),
+                        },
+                        module: Box::new(Visual {
+                            processor: $module::processor::$processor::new(Default::default()),
+                            state,
+                            pending_audio: false,
+                        }),
+                    }
+                })*
+            }
         }
 
         $(impl VisualModule for Visual<$module::processor::$processor, Shared<$module::state::$state>> {
@@ -216,6 +217,7 @@ impl Entry {
 
 #[derive(Clone)]
 pub struct VisualSlot {
+    pub id: InstanceId,
     pub enabled: bool,
     pub width_basis: WidthBasis,
     pub min_width: f32,
@@ -230,37 +232,43 @@ impl VisualSlot {
 
 crate::macros::default_struct! {
     pub(crate) struct VisualManager {
-        entries: Vec<Entry> = entries(),
+        entries: Vec<Entry> = Vec::new(),
         format_generation: Option<u64> = None,
     }
 }
 impl VisualManager {
-    fn position(&self, kind: VisualKind) -> usize {
+    #[cfg(test)]
+    fn position(&self, id: InstanceId) -> usize {
         self.entries
             .iter()
-            .position(|entry| entry.slot.kind() == kind)
-            .expect("visual kind missing from registry")
+            .position(|entry| entry.slot.id == id)
+            .expect("instance missing from manager")
     }
     pub fn slots(&self) -> impl Iterator<Item = &VisualSlot> {
         self.entries.iter().map(|entry| &entry.slot)
     }
-    pub fn order(&self) -> Vec<VisualKind> {
-        self.entries.iter().map(|entry| entry.slot.kind()).collect()
+    #[allow(dead_code, reason = "used once the UI is keyed by instance")]
+    pub fn order(&self) -> Vec<InstanceId> {
+        self.entries.iter().map(|entry| entry.slot.id).collect()
     }
-    // Outside tests, settings drive visuals through `apply_visual_settings`.
+    // Outside tests, settings drive visuals through `apply_row`.
     #[cfg(test)]
-    pub fn apply_config(&mut self, config: VisualConfig) {
-        let index = self.position(config.kind());
+    pub fn apply_config(&mut self, id: InstanceId, config: VisualConfig) {
+        let index = self.position(id);
         self.entries[index].module.apply(&config);
     }
     #[cfg(test)]
-    pub fn set_enabled(&mut self, kind: VisualKind, enabled: bool) {
-        let index = self.position(kind);
+    pub fn set_enabled(&mut self, id: InstanceId, enabled: bool) {
+        let index = self.position(id);
         self.entries[index].set_enabled(enabled);
     }
+    /// Shows `palette` on every instance of `kind`.
     pub fn apply_palette(&mut self, kind: VisualKind, palette: Option<&PaletteSettings>) {
-        let index = self.position(kind);
-        self.entries[index].module.apply_palette(palette);
+        for entry in &mut self.entries {
+            if entry.slot.kind() == kind {
+                entry.module.apply_palette(palette);
+            }
+        }
     }
     pub fn has_enabled(&self) -> bool {
         self.entries.iter().any(|entry| entry.slot.enabled)
@@ -276,33 +284,35 @@ impl VisualManager {
             entry.module.reset_audio();
         }
     }
-    /// Configs equal in `previous` are kept, since applying one restarts its processing.
-    pub fn apply_visual_settings(
-        &mut self,
-        settings: &VisualSettings,
-        previous: Option<&VisualSettings>,
-    ) {
-        for entry in &mut self.entries {
-            let kind = entry.slot.kind();
-            let config = settings.config(kind);
-            if previous.is_none_or(|previous| previous.config(kind) != config) {
-                entry.module.apply(&config);
+    /// Entries follow `row`: new ids are built, absent ones dropped. Configs equal in
+    /// `previous` are kept, since applying one restarts its processing.
+    pub fn apply_row(&mut self, row: &VisualRow, previous: Option<&VisualRow>) {
+        let mut old = std::mem::take(&mut self.entries);
+        for instance in &row.instances {
+            let reused = old
+                .iter()
+                .position(|entry| {
+                    entry.slot.id == instance.id && entry.slot.kind() == instance.kind
+                })
+                .map(|index| old.remove(index));
+            let (mut current, unchanged) = match reused {
+                Some(reused_entry) => {
+                    let unchanged = previous
+                        .and_then(|previous| previous.instance(instance.id))
+                        .is_some_and(|before| before.config == instance.config);
+                    (reused_entry, unchanged)
+                }
+                None => (entry(instance.kind, instance.id), false),
+            };
+            if !unchanged {
+                current.module.apply(&instance.config);
             }
-            entry.set_enabled(settings.is_enabled(kind));
-            entry.slot.width_basis = settings
-                .width_basis(kind)
-                .unwrap_or_else(|| default_width_basis(kind));
+            current.set_enabled(instance.enabled);
+            current.slot.width_basis = instance
+                .width
+                .unwrap_or_else(|| default_width_basis(instance.kind));
+            self.entries.push(current);
         }
-        self.reorder(&settings.order());
-    }
-    fn reorder(&mut self, order: &[VisualKind]) {
-        let rank = |kind| {
-            let position = |list: &[VisualKind]| list.iter().position(|&listed| listed == kind);
-            position(order).unwrap_or_else(|| {
-                order.len() + position(DEFAULT_ORDER).expect("visual kind missing from registry")
-            })
-        };
-        self.entries.sort_by_key(|entry| rank(entry.slot.kind()));
     }
     /// Palettes equal in `previous` are kept, so a drag previewed elsewhere stays shown.
     pub fn apply_palettes(&mut self, theme: &ThemeFile, previous: Option<&ThemeFile>) {
@@ -337,17 +347,148 @@ pub(crate) type VisualManagerHandle = Shared<VisualManager>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::persistence::settings as settings_cfg;
+    use crate::persistence::settings::{self as settings_cfg, VisualInstance, VisualRow};
+    use crate::visuals::options::StereometerMode;
     use crate::visuals::options::WaveformHistoryMode;
+
+    fn row(kinds: &[(u32, VisualKind)]) -> VisualRow {
+        VisualRow {
+            instances: kinds
+                .iter()
+                .map(|&(id, kind)| VisualInstance::new(InstanceId(id), kind))
+                .collect(),
+        }
+    }
+
+    fn default_row() -> VisualRow {
+        let mut next = 0;
+        VisualRow::default_row(&mut || {
+            next += 1;
+            InstanceId(next)
+        })
+    }
+
+    fn quiescent(manager: &VisualManager, id: InstanceId) -> bool {
+        let index = manager.position(id);
+        manager.entries[index].module.is_quiescent()
+    }
+
+    fn stereometer_mode(manager: &VisualManager, id: InstanceId) -> Option<StereometerMode> {
+        let slot = manager.slots().find(|slot| slot.id == id)?;
+        let VisualContent::Stereometer(state) = &slot.content else {
+            return None;
+        };
+        let params = state
+            .borrow()
+            .visual_params(iced::Rectangle::with_size(iced::Size::new(100.0, 100.0)));
+        params.map(|params| params.mode)
+    }
+
+    #[test]
+    fn two_stereometers_process_and_restart_independently() {
+        use settings_cfg::StereometerSettings;
+        let (a, b) = (InstanceId(1), InstanceId(2));
+        let mut row = row(&[(1, VisualKind::Stereometer), (2, VisualKind::Stereometer)]);
+        row.instances[0].config = VisualConfig::Stereometer(StereometerSettings {
+            mode: StereometerMode::Lissajous,
+            ..Default::default()
+        });
+        row.instances[1].config = VisualConfig::Stereometer(StereometerSettings {
+            mode: StereometerMode::DotCloud,
+            ..Default::default()
+        });
+        let mut manager = VisualManager::default();
+        manager.apply_row(&row, None);
+        assert_eq!(manager.order(), [a, b]);
+        let format = AudioFormat::fallback(2, crate::dsp::SampleRate::DEFAULT);
+        let tone: Vec<f32> = crate::util::audio::sine_wave(440.0, 48_000.0, 4_096, 0.5)
+            .into_iter()
+            .flat_map(|sample| [sample, sample * 0.5])
+            .collect();
+        for chunk in tone
+            .chunks(1_024)
+            .chain(std::iter::repeat_n(&[0.0; 1_024][..], 400))
+        {
+            manager.ingest_samples(chunk, format);
+        }
+        assert_eq!(
+            stereometer_mode(&manager, a),
+            Some(StereometerMode::Lissajous)
+        );
+        assert_eq!(
+            stereometer_mode(&manager, b),
+            Some(StereometerMode::DotCloud)
+        );
+        assert!(quiescent(&manager, a) && quiescent(&manager, b));
+
+        let previous = row.clone();
+        row.instances[1].config = VisualConfig::Stereometer(StereometerSettings {
+            mode: StereometerMode::DotCloud,
+            flip: false,
+            ..Default::default()
+        });
+        manager.apply_row(&row, Some(&previous));
+        assert!(
+            quiescent(&manager, a),
+            "unchanged instance is not restarted"
+        );
+        assert!(!quiescent(&manager, b), "changed instance is restarted");
+        assert!(stereometer_mode(&manager, a).is_some(), "history kept");
+    }
+
+    #[test]
+    fn instances_leaving_the_row_are_dropped_and_new_ones_built() {
+        let mut manager = VisualManager::default();
+        let first = row(&[(1, VisualKind::Loudness), (2, VisualKind::Spectrum)]);
+        manager.apply_row(&first, None);
+        let second = row(&[(2, VisualKind::Spectrum), (3, VisualKind::Loudness)]);
+        manager.apply_row(&second, Some(&first));
+        assert_eq!(manager.order(), [InstanceId(2), InstanceId(3)]);
+        let kinds: Vec<_> = manager.slots().map(VisualSlot::kind).collect();
+        assert_eq!(kinds, [VisualKind::Spectrum, VisualKind::Loudness]);
+    }
+
+    #[test]
+    fn entries_follow_the_row_order() {
+        let mut manager = VisualManager::default();
+        let first = row(&[
+            (1, VisualKind::Loudness),
+            (2, VisualKind::Spectrum),
+            (3, VisualKind::Waveform),
+        ]);
+        manager.apply_row(&first, None);
+        let mut second = first.clone();
+        second.instances.reverse();
+        second.instances[1].enabled = false;
+        second.instances[0].width = Some(WidthBasis::must(123.0));
+        manager.apply_row(&second, Some(&first));
+        assert_eq!(
+            manager.order(),
+            [InstanceId(3), InstanceId(2), InstanceId(1)]
+        );
+        let slots: Vec<_> = manager.slots().collect();
+        assert_eq!(slots[0].width_basis, WidthBasis::must(123.0));
+        assert!(slots[0].enabled && !slots[1].enabled && slots[2].enabled);
+    }
 
     #[test]
     fn typed_updates_follow_the_variant_after_reordering_and_keep_enablement() {
         use settings_cfg::*;
         let mut manager = VisualManager::default();
-        let mut order = manager.order();
-        order.reverse();
-        manager.reorder(&order);
-        manager.set_enabled(VisualKind::Spectrum, true);
+        let mut row = default_row();
+        row.instances.reverse();
+        for instance in &mut row.instances {
+            instance.enabled = instance.kind == VisualKind::Spectrum;
+        }
+        manager.apply_row(&row, None);
+        let order = manager.order();
+        let id = |kind| {
+            manager
+                .slots()
+                .find(|slot| slot.kind() == kind)
+                .map(|slot| slot.id)
+                .unwrap()
+        };
         let configs = [
             VisualConfig::Loudness(LoudnessSettings {
                 left_mode: crate::visuals::options::MeterMode::RmsFast,
@@ -380,8 +521,9 @@ mod tests {
                 ..Default::default()
             }),
         ];
-        for config in configs {
-            manager.apply_config(config);
+        let ids: Vec<_> = configs.iter().map(|config| id(config.kind())).collect();
+        for (id, config) in ids.into_iter().zip(configs) {
+            manager.apply_config(id, config);
         }
         assert_eq!(manager.order(), order);
         assert!(
@@ -398,9 +540,10 @@ mod tests {
         let tone = crate::util::audio::sine_wave(440.0, 48_000.0, 96_000, 0.5);
         for &kind in VisualKind::ALL {
             let mut manager = VisualManager::default();
-            manager.apply_visual_settings(&Default::default(), None);
-            for &other in VisualKind::ALL {
-                manager.set_enabled(other, other == kind);
+            manager.apply_row(&default_row(), None);
+            let ids: Vec<_> = manager.slots().map(|slot| (slot.id, slot.kind())).collect();
+            for (id, other) in ids {
+                manager.set_enabled(id, other == kind);
             }
             for slot in manager.slots() {
                 if let VisualContent::Spectrogram(state) = &slot.content {

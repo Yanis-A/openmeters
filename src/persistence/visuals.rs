@@ -129,7 +129,6 @@ impl VisualRow {
         }
     }
 
-    #[allow(dead_code, reason = "used once the UI is keyed by instance")]
     pub fn instance(&self, id: InstanceId) -> Option<&VisualInstance> {
         self.instances.iter().find(|instance| instance.id == id)
     }
@@ -281,7 +280,6 @@ impl VisualSettings {
         }
     }
 
-    #[allow(dead_code, reason = "used once the UI is keyed by instance")]
     pub fn row(&self, mode: RowMode) -> &VisualRow {
         match mode {
             RowMode::Bar => &self.bar,
@@ -354,6 +352,10 @@ impl VisualSettings {
         &mut self.window_instance_mut(kind).popout
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "bridge, read by tests until removed")
+    )]
     pub(crate) fn width_basis(&self, kind: VisualKind) -> Option<WidthBasis> {
         self.window_instance(kind).and_then(|i| i.width)
     }
@@ -362,6 +364,10 @@ impl VisualSettings {
         self.window_instance_mut(kind).width = Some(basis);
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "bridge, read by tests until removed")
+    )]
     pub(crate) fn order(&self) -> Vec<VisualKind> {
         self.window.instances.iter().map(|i| i.kind).collect()
     }

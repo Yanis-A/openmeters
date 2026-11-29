@@ -798,9 +798,9 @@ mod tests {
 
     #[test]
     fn view_changes_reach_cached_spectrum_without_new_audio() {
-        use crate::domain::visuals::VisualKind;
+        use crate::domain::visuals::{InstanceId, VisualKind};
         use crate::dsp::AudioFormat;
-        use crate::persistence::settings::VisualConfig;
+        use crate::persistence::settings::{VisualConfig, VisualInstance, VisualRow};
         use crate::util::audio::NegativeDb;
         use crate::visuals::registry::{VisualContent, VisualManager};
 
@@ -809,9 +809,15 @@ mod tests {
             ..Default::default()
         };
         let original_floor = settings.floor_db.get();
+        let id = InstanceId(1);
         let mut manager = VisualManager::default();
-        manager.apply_config(VisualConfig::Spectrum(settings));
-        manager.set_enabled(VisualKind::Spectrum, true);
+        manager.apply_row(
+            &VisualRow {
+                instances: vec![VisualInstance::new(id, VisualKind::Spectrum)],
+            },
+            None,
+        );
+        manager.apply_config(id, VisualConfig::Spectrum(settings));
         let format = AudioFormat::fallback(1, crate::dsp::SampleRate::DEFAULT);
         manager.ingest_samples(
             &crate::util::audio::sine_wave(1_000.0, 48_000.0, settings.fft_size.get(), 0.5),
@@ -834,7 +840,7 @@ mod tests {
                 settings.floor_db = NegativeDb::must(floor);
                 settings.reverse_frequency = reverse;
                 settings.rotation = rotation;
-                manager.apply_config(VisualConfig::Spectrum(settings));
+                manager.apply_config(id, VisualConfig::Spectrum(settings));
                 let state = state.borrow();
                 for (before, after) in original.iter().zip(&state.points) {
                     let mut expected: Vec<_> = before
@@ -867,7 +873,7 @@ mod tests {
 
         manager.ingest_samples(&vec![0.0; settings.fft_size.get()], format);
         settings.floor_db = NegativeDb::must(-140.0);
-        manager.apply_config(VisualConfig::Spectrum(settings));
+        manager.apply_config(id, VisualConfig::Spectrum(settings));
         assert!(state.borrow().is_quiescent());
     }
 

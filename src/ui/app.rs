@@ -19,6 +19,7 @@ mod monitors;
 mod sync;
 mod windowing;
 
+use crate::domain::visuals::RowMode;
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::settings::{BarAlignment, SettingsHandle, clamp_bar_height};
@@ -172,7 +173,7 @@ impl UiApp {
         } = config;
         let data = settings_handle.borrow().data.clone();
         let mut manager = VisualManager::default();
-        manager.apply_visual_settings(&data.visuals, None);
+        manager.apply_row(data.visuals.row(RowMode::Window), None);
         manager.apply_palettes(&settings_handle.borrow().resolved_theme(), None);
         let visuals_page = VisualsPage::new(settings_handle.clone());
         let visual_manager = Rc::new(RefCell::new(manager));

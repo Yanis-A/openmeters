@@ -58,7 +58,7 @@ impl VisualsPage {
                 }
                 let moved = shown.remove(from);
                 shown.insert(to, moved);
-                let mut order = manager.order();
+                let mut order: Vec<_> = manager.slots().map(VisualSlot::kind).collect();
                 // Shown visuals trade slots; hidden ones keep theirs.
                 let slots = order.iter_mut().filter(|kind| shown.contains(kind));
                 for (slot, &kind) in slots.zip(&shown) {

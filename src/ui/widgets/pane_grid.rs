@@ -626,7 +626,8 @@ mod tests {
     #[test]
     fn default_window_has_room_for_loudness_labels() {
         let mut manager = crate::visuals::registry::VisualManager::default();
-        manager.apply_visual_settings(&Default::default(), None);
+        let settings = crate::persistence::settings::VisualSettings::default();
+        manager.apply_row(settings.row(crate::domain::visuals::RowMode::Window), None);
         let panes: Vec<_> = manager.slots().filter(|slot| slot.enabled).collect();
         let widths = solve_widths(
             panes
