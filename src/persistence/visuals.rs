@@ -201,38 +201,84 @@ impl VisualSettings {
     pub(super) fn read_fields(map: &mut Map<String, Value>, out: &mut Self, scope: &str) {
         let read_row = |map: &mut Map<String, Value>, key: &str| {
             let value = map.remove(key)?;
-            VisualRow::from_value_lossy(value, &format!("{scope}.{key}"))
+            let scope = format!("{scope}.{key}");
+            let row = VisualRow::from_value_lossy(value, &scope)?;
+            // A row always keeps at least one instance; an empty one reads as the default row.
+            if row.instances.is_empty() {
+                warn!("[settings] {scope} has no instances, using the default row");
+                return None;
+            }
+            Some(row)
         };
+        let has_new_rows = map.contains_key("window") || map.contains_key("bar");
         let mut window = read_row(map, "window");
         let mut bar = read_row(map, "bar");
+        let legacy = LegacyVisuals::take(map, scope);
+        if !has_new_rows && let Some(row) = legacy.into_row() {
+            // One row converted from the old per-type keys, copied for the other mode.
+            bar = Some(row.clone());
+            window = Some(row);
+        }
         let mut next_id = 0;
         lossy::field(map, "next_id", &mut next_id, scope);
         let last =
             |kind, value, scope: &str| Some(VisualConfig::from_value_lossy(kind, value, scope));
         visual_map(map, scope, "last_settings", &mut out.last_settings, last);
 
-        // Ids are unique across both rows; a missing or repeated one gets a fresh id.
+        // Ids are unique across both rows; a missing or repeated one gets a fresh id, and an
+        // instance that cannot get one (the counter ran out) is dropped.
         let rows = [window.as_ref(), bar.as_ref()];
         let ids = rows.into_iter().flatten().flat_map(|row| &row.instances);
         let highest = ids.map(|instance| instance.id.0).max().unwrap_or(0);
         let mut next = next_id.max(highest.saturating_add(1)).max(1);
         let mut seen = HashSet::new();
         for row in [&mut window, &mut bar].into_iter().flatten() {
-            for instance in &mut row.instances {
-                if instance.id.0 == 0 || !seen.insert(instance.id) {
-                    instance.id = InstanceId(next);
-                    next += 1;
-                    seen.insert(instance.id);
+            row.instances.retain_mut(|instance| {
+                let usable = instance.id.0 != 0 && instance.id.0 != u32::MAX;
+                if usable && seen.insert(instance.id) {
+                    return true;
                 }
+                let Some(id) = take_id(&mut next) else {
+                    warn!("[settings] {scope} has no free instance id left, dropping an instance");
+                    return false;
+                };
+                instance.id = id;
+                seen.insert(id);
+                true
+            });
+            if row.instances.is_empty() {
+                warn!("[settings] {scope} lost every instance, using the default row");
             }
         }
+        let mut exhausted = false;
         let mut fresh = || {
-            next += 1;
-            InstanceId(next - 1)
+            take_id(&mut next).unwrap_or_else(|| {
+                exhausted = true;
+                InstanceId(0)
+            })
         };
-        out.window = window.unwrap_or_else(|| VisualRow::default_row(&mut fresh));
-        out.bar = bar.unwrap_or_else(|| VisualRow::default_row(&mut fresh));
+        let mut row_or_default = |row: Option<VisualRow>| {
+            row.filter(|row| !row.instances.is_empty())
+                .unwrap_or_else(|| VisualRow::default_row(&mut fresh))
+        };
+        out.window = row_or_default(window);
+        out.bar = row_or_default(bar);
         out.next_id = next;
+        if exhausted || next == u32::MAX {
+            // Ids are only labels: start over rather than risk a reused one.
+            warn!("[settings] {scope} ran out of instance ids, renumbering");
+            let mut count = 0;
+            let all = out
+                .window
+                .instances
+                .iter_mut()
+                .chain(&mut out.bar.instances);
+            for instance in all {
+                count += 1;
+                instance.id = InstanceId(count);
+            }
+            out.next_id = count + 1;
+        }
     }
 
     #[allow(dead_code, reason = "used once the UI is keyed by instance")]
@@ -253,7 +299,7 @@ impl VisualSettings {
 
     pub fn new_id(&mut self) -> InstanceId {
         let id = InstanceId(self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 
@@ -334,6 +380,108 @@ impl VisualSettings {
             instance.popout.popped_out = false;
         }
     }
+}
+
+/// The next free id, or None when the counter has run out (`u32::MAX` is never handed out).
+fn take_id(next: &mut u32) -> Option<InstanceId> {
+    let id = *next;
+    *next = id.checked_add(1)?;
+    Some(InstanceId(id))
+}
+
+/// The per-type keys of the windows.6 settings: read forever, never written again.
+struct LegacyVisuals {
+    modules: Option<BTreeMap<VisualKind, (bool, VisualConfig)>>,
+    order: Vec<VisualKind>,
+    width_basis: BTreeMap<VisualKind, WidthBasis>,
+    popouts: BTreeMap<VisualKind, PopoutWindowSettings>,
+    present: bool,
+}
+
+impl LegacyVisuals {
+    fn take(map: &mut Map<String, Value>, scope: &str) -> Self {
+        let present = ["modules", "order", "width_basis", "popouts"]
+            .iter()
+            .any(|key| map.contains_key(*key));
+        let has_modules = map.contains_key("modules");
+        let mut modules = BTreeMap::new();
+        let module = |kind: VisualKind, value, scope: &str| {
+            let default = (false, VisualConfig::default_for(kind));
+            lossy::read(value, scope, default, |map, out, scope| {
+                lossy::field(map, "enabled", &mut out.0, scope);
+                if let Some(value) = map.remove("config") {
+                    let scope = format!("{scope}.config");
+                    out.1 = VisualConfig::from_value_lossy(kind, value, &scope);
+                }
+            })
+        };
+        visual_map(map, scope, "modules", &mut modules, module);
+        let order = match map.remove("order") {
+            Some(value) => visual_order(value, &format!("{scope}.order")),
+            None => Vec::new(),
+        };
+        let mut width_basis = BTreeMap::new();
+        let basis = |_, value, scope: &str| lossy::value(value, scope);
+        visual_map(map, scope, "width_basis", &mut width_basis, basis);
+        let mut popouts = BTreeMap::new();
+        let popout = |_, value, scope: &str| {
+            let default = PopoutWindowSettings::default();
+            lossy::read(value, scope, default, PopoutWindowSettings::read_fields)
+        };
+        visual_map(map, scope, "popouts", &mut popouts, popout);
+        Self {
+            modules: has_modules.then_some(modules),
+            order,
+            width_basis,
+            popouts,
+            present,
+        }
+    }
+
+    /// The old order first, then the other types in default order. Without a `modules` key every
+    /// type was shown; with one, the types it does not list were hidden.
+    fn into_row(self) -> Option<VisualRow> {
+        if !self.present {
+            return None;
+        }
+        let mut kinds: Vec<VisualKind> = Vec::new();
+        for &kind in self.order.iter().chain(VisualKind::ALL.iter()) {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        let instances = kinds
+            .into_iter()
+            .map(|kind| {
+                let default = (false, VisualConfig::default_for(kind));
+                let (enabled, config) = match &self.modules {
+                    Some(modules) => modules.get(&kind).copied().unwrap_or(default),
+                    None => (true, default.1),
+                };
+                VisualInstance {
+                    id: InstanceId(0),
+                    kind,
+                    enabled,
+                    width: self.width_basis.get(&kind).copied(),
+                    config,
+                    popout: (self.popouts.get(&kind).copied()).unwrap_or_else(docked_popout),
+                }
+            })
+            .collect();
+        Some(VisualRow { instances })
+    }
+}
+
+fn visual_order(value: Value, scope: &str) -> Vec<VisualKind> {
+    let Value::Array(items) = value else {
+        warn!("[settings] {scope} must be an array");
+        return Vec::new();
+    };
+    let item = format!("{scope} item");
+    items
+        .into_iter()
+        .filter_map(|value| lossy::value(value, &item))
+        .collect()
 }
 
 pub(super) fn visual_map<T>(
@@ -759,5 +907,166 @@ mod tests {
         assert_eq!(visuals.order(), VisualKind::ALL);
         assert!(!visuals.popped_out(VisualKind::Spectrum));
         assert!(visuals.width_basis(VisualKind::Waveform).is_none());
+    }
+
+    fn load_settings(raw: &str) -> super::super::schema::UiSettings {
+        use super::super::document::Stored;
+        super::super::schema::UiSettings::from_json_lossy(raw.as_bytes()).unwrap()
+    }
+
+    const WINDOWS6: &str = include_str!("fixtures/windows6-settings.json");
+
+    fn all_ids(visuals: &VisualSettings) -> Vec<InstanceId> {
+        let both = visuals
+            .window
+            .instances
+            .iter()
+            .chain(&visuals.bar.instances);
+        both.map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn windows6_settings_become_the_same_row_in_both_modes() {
+        let settings = load_settings(WINDOWS6);
+        let visuals = &settings.visuals;
+        for mode in [RowMode::Bar, RowMode::Window] {
+            let row = visuals.row(mode);
+            let kinds: Vec<_> = row.instances.iter().map(|i| i.kind).collect();
+            assert_eq!(
+                kinds,
+                [
+                    VisualKind::Spectrum,
+                    VisualKind::Spectrogram,
+                    VisualKind::Oscilloscope,
+                    VisualKind::Stereometer,
+                    VisualKind::Waveform,
+                    VisualKind::Loudness,
+                ]
+            );
+            let by = |kind| row.instances.iter().find(|i| i.kind == kind).unwrap();
+            assert!(!by(VisualKind::Loudness).enabled);
+            assert!(by(VisualKind::Spectrum).enabled);
+            let VisualConfig::Stereometer(stereometer) = by(VisualKind::Stereometer).config else {
+                panic!("expected stereometer settings");
+            };
+            assert_eq!(stereometer.mode, StereometerMode::Lissajous);
+            assert_eq!(by(VisualKind::Spectrum).width.unwrap().get(), 420.0);
+            assert_eq!(by(VisualKind::Waveform).width.unwrap().get(), 260.0);
+            assert!(by(VisualKind::Spectrogram).width.is_none());
+            let popout = by(VisualKind::Spectrum).popout;
+            assert_eq!((popout.width, popout.height), (640, 360));
+            assert!(popout.popped_out);
+            assert!(!by(VisualKind::Waveform).popout.popped_out);
+        }
+        let mut all = all_ids(visuals);
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
+        assert_eq!(count, 12);
+        assert!(all.iter().all(|id| id.0 >= 1 && id.0 < visuals.next_id));
+        // Everything outside `visuals` is read as before.
+        assert_eq!(
+            settings.last_device_name.as_deref(),
+            Some("Speakers (Realtek Audio)")
+        );
+    }
+
+    #[test]
+    fn new_keys_win_over_old_ones() {
+        let visuals = load_visuals(json!({
+            "window": {"instances": [{"id": 1, "kind": "waveform"}]},
+            "modules": {"spectrum": {"enabled": true}},
+            "order": ["spectrum", "loudness"],
+            "width_basis": {"spectrum": 300.0},
+            "popouts": {"spectrum": {"width": 640, "height": 360}}
+        }));
+        let kinds: Vec<_> = visuals.window.instances.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, [VisualKind::Waveform]);
+        // The bar row is missing, so it is the default row, not a converted one.
+        assert_eq!(visuals.bar.instances.len(), VisualKind::ALL.len());
+        assert!(visuals.bar.instances.iter().all(|i| i.enabled));
+        assert!(visuals.bar.instances.iter().all(|i| i.width.is_none()));
+    }
+
+    #[test]
+    fn converted_settings_are_saved_in_the_new_shape_only() {
+        let settings = load_settings(WINDOWS6);
+        let saved = serde_json::to_value(&settings).unwrap();
+        let visuals = saved["visuals"].as_object().unwrap();
+        for old in ["modules", "order", "width_basis", "popouts"] {
+            assert!(!visuals.contains_key(old), "{old} was written");
+        }
+        assert!(visuals.contains_key("window") && visuals.contains_key("bar"));
+        let back = load_settings(&saved.to_string());
+        assert_eq!(back.visuals, settings.visuals);
+    }
+
+    #[test]
+    fn old_keys_without_modules_show_every_type_and_ignore_junk() {
+        let visuals = load_visuals(json!({
+            "order": ["waveform", "made_up", "waveform", 4],
+            "popouts": {"loudness": {"width": 10, "height": 20}}
+        }));
+        let kinds: Vec<_> = visuals.window.instances.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds[0], VisualKind::Waveform);
+        assert_eq!(kinds.len(), VisualKind::ALL.len());
+        assert!(visuals.window.instances.iter().all(|i| i.enabled));
+        let loudness = visuals
+            .window
+            .instances
+            .iter()
+            .find(|i| i.kind == VisualKind::Loudness);
+        assert!(loudness.unwrap().popout.popped_out);
+    }
+
+    #[test]
+    fn modules_key_hides_the_types_it_does_not_list() {
+        let visuals = load_visuals(json!({"modules": {"spectrum": {"enabled": true}}}));
+        let shown: Vec<_> = visuals.window.shown().map(|i| i.kind).collect();
+        assert_eq!(shown, [VisualKind::Spectrum]);
+    }
+
+    #[test]
+    fn ids_at_the_top_of_the_range_never_overflow_or_repeat() {
+        let visuals = load_visuals(json!({
+            "window": {"instances": [
+                {"id": u32::MAX, "kind": "spectrum"},
+                {"id": u32::MAX - 1, "kind": "waveform"},
+                {"kind": "loudness"}
+            ]},
+            "bar": {"instances": [{"id": u32::MAX, "kind": "spectrogram"}]},
+            "next_id": u32::MAX
+        }));
+        let all = all_ids(&visuals);
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len());
+        assert!(!all.is_empty());
+        assert!(all.iter().all(|id| id.0 != 0 && id.0 < visuals.next_id));
+        let mut visuals = visuals;
+        let fresh = visuals.new_id();
+        assert!(!all.contains(&fresh));
+        let again = load_visuals(json!({"next_id": u32::MAX}));
+        assert!(again.next_id < u32::MAX);
+        assert_eq!(again.window.instances.len(), VisualKind::ALL.len());
+    }
+
+    #[test]
+    fn an_empty_row_reads_as_the_default_row() {
+        for value in [
+            json!({"window": {}}),
+            json!({"window": {"instances": []}}),
+            json!({"window": {"instances": [{"kind": "made_up"}, "x"]}}),
+        ] {
+            let visuals = load_visuals(value);
+            let kinds: Vec<_> = visuals.window.instances.iter().map(|i| i.kind).collect();
+            assert_eq!(kinds, VisualKind::ALL);
+            let mut all = all_ids(&visuals);
+            all.sort();
+            all.dedup();
+            assert_eq!(all.len(), 12);
+        }
     }
 }

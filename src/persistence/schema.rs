@@ -125,7 +125,10 @@ impl Stored for UiSettings {
 mod tests {
     use super::super::visuals::{PopoutWindowSettings, SpectrumSettings, VisualConfig};
     use super::*;
-    use crate::{domain::visuals::VisualKind, visuals::spectrum::processor::AveragingMode};
+    use crate::{
+        domain::visuals::{RowMode, VisualKind},
+        visuals::spectrum::processor::AveragingMode,
+    };
     use std::assert_matches;
 
     fn load(value: Value) -> UiSettings {
@@ -299,5 +302,68 @@ mod tests {
         assert_eq!(spectrum.hop_size, SpectrumSettings::default().hop_size);
         assert_eq!(spectrum.bar_gap, SpectrumSettings::default().bar_gap);
         assert_matches!(spectrum.averaging, AveragingMode::None);
+    }
+
+    #[test]
+    fn old_visual_keys_are_read_through_the_window_row() {
+        let settings = load(serde_json::json!({
+            "visuals": {
+                "modules": {
+                    "spectrum": {
+                        "enabled": true,
+                        "config": {"fft_size": 2048, "hop_size": 0, "floor_db": "quiet", "show_grid": false},
+                    },
+                    "made_up": { "enabled": true },
+                },
+                "order": ["spectrum", "made_up", 4],
+                "width_basis": {
+                    "spectrum": 320.0,
+                    "waveform": "wide",
+                    "loudness": -1.0,
+                    "made_up": 1.0,
+                },
+                "popouts": {
+                    "spectrum": { "width": 640, "height": "tall" },
+                    "oscilloscope": { "width": 300, "height": 200, "popped_out": false },
+                    "waveform": "wide",
+                    "made_up": { "width": 300, "height": 200 }
+                },
+            },
+        }));
+        let visuals = &settings.visuals;
+        // Only the listed module is shown; the order lists spectrum, the rest follow by default.
+        assert_eq!(visuals.order()[0], VisualKind::Spectrum);
+        assert_eq!(visuals.order().len(), VisualKind::ALL.len());
+        assert_eq!(
+            visuals.row(RowMode::Bar).instances.len(),
+            VisualKind::ALL.len()
+        );
+        let row = visuals.row(RowMode::Window);
+        let shown: Vec<_> = row.shown().map(|i| i.kind).collect();
+        assert_eq!(shown, [VisualKind::Spectrum]);
+        let basis = |kind| visuals.width_basis(kind).map(|basis| basis.get());
+        assert_eq!(basis(VisualKind::Spectrum), Some(320.0));
+        assert_eq!(basis(VisualKind::Waveform), None);
+        assert_eq!(basis(VisualKind::Loudness), None);
+        let popout = |kind| visuals.popout(kind).unwrap();
+        assert_eq!(popout(VisualKind::Spectrum).width, 640);
+        assert_eq!(popout(VisualKind::Spectrum).height, 0);
+        assert!(popout(VisualKind::Spectrum).popped_out);
+        assert_eq!(popout(VisualKind::Oscilloscope).width, 300);
+        assert!(!popout(VisualKind::Oscilloscope).popped_out);
+        assert!(!popout(VisualKind::Waveform).popped_out);
+        assert!(visuals.is_enabled(VisualKind::Spectrum));
+        let VisualConfig::Spectrum(spectrum) = visuals.config(VisualKind::Spectrum) else {
+            panic!("expected spectrum settings");
+        };
+        assert_eq!(
+            (
+                spectrum.fft_size.get(),
+                spectrum.floor_db,
+                spectrum.show_grid
+            ),
+            (2048, SpectrumSettings::default().floor_db, false)
+        );
+        assert_eq!(spectrum.hop_size, SpectrumSettings::default().hop_size);
     }
 }
