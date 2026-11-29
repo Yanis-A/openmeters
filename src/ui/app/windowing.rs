@@ -360,7 +360,7 @@ impl UiApp {
 
     fn open_popout_base_window(&self, kind: VisualKind) -> (window::Id, Task<Message>) {
         let settings = &self.settings_handle.borrow().data;
-        let saved = settings.visuals.popouts.get(&kind).copied();
+        let saved = settings.visuals.popout(kind);
         let size = popout_window_size(saved.unwrap_or_default());
         open_base_window(
             self.use_layershell,

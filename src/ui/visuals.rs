@@ -42,7 +42,11 @@ impl VisualsPage {
                     let shown = self.panes.iter().any(|visual| visual.kind() == pane);
                     shown.then_some((pane, WidthBasis::new(basis)?))
                 });
-                self.settings.edit(|s| s.visuals.width_basis.extend(bases));
+                self.settings.edit(|s| {
+                    for (kind, basis) in bases {
+                        s.visuals.set_width_basis(kind, basis);
+                    }
+                });
             }
             VisualsMessage::PaneMoved(pane, to) => {
                 let mut shown: Vec<_> = self.panes.iter().map(VisualSlot::kind).collect();
@@ -60,7 +64,7 @@ impl VisualsPage {
                 for (slot, &kind) in slots.zip(&shown) {
                     *slot = kind;
                 }
-                self.settings.edit(|s| s.visuals.order = order);
+                self.settings.edit(|s| s.visuals.set_order(order));
             }
             VisualsMessage::PaneHovered(pane) => self.hovered_pane = pane,
             VisualsMessage::SettingsRequested(_) => {}

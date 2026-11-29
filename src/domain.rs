@@ -21,6 +21,21 @@ pub mod routing {
 }
 
 pub mod visuals {
+    use serde::{Deserialize, Serialize};
+
+    /// Identifies one visual instance for as long as the settings keep it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct InstanceId(pub u32);
+
+    /// The two places a row of visuals is shown: the bar and the window.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code, reason = "constructed once the UI is keyed by instance")]
+    pub enum RowMode {
+        Bar,
+        Window,
+    }
+
     crate::macros::choice_enum!(
         #[derive(PartialOrd, Ord)]
         pub enum VisualKind {

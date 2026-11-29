@@ -290,12 +290,10 @@ impl VisualManager {
             }
             entry.set_enabled(settings.is_enabled(kind));
             entry.slot.width_basis = settings
-                .width_basis
-                .get(&kind)
-                .copied()
+                .width_basis(kind)
                 .unwrap_or_else(|| default_width_basis(kind));
         }
-        self.reorder(&settings.order);
+        self.reorder(&settings.order());
     }
     fn reorder(&mut self, order: &[VisualKind]) {
         let rank = |kind| {

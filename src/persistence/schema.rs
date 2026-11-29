@@ -165,22 +165,16 @@ mod tests {
     #[test]
     fn persisted_json_formats_are_stable() {
         let mut settings = UiSettings::default();
-        settings.visuals.popouts.insert(
-            VisualKind::Spectrum,
-            PopoutWindowSettings {
-                width: 640,
-                height: 360,
-                popped_out: true,
-            },
-        );
-        settings.visuals.popouts.insert(
-            VisualKind::Waveform,
-            PopoutWindowSettings {
-                width: 320,
-                height: 200,
-                popped_out: false,
-            },
-        );
+        *settings.visuals.popout_mut(VisualKind::Spectrum) = PopoutWindowSettings {
+            width: 640,
+            height: 360,
+            popped_out: true,
+        };
+        *settings.visuals.popout_mut(VisualKind::Waveform) = PopoutWindowSettings {
+            width: 320,
+            height: 200,
+            popped_out: false,
+        };
         settings
             .disabled_streams
             .insert(StreamIdentity("app.id".into()));
@@ -188,9 +182,13 @@ mod tests {
 
         let value = serde_json::to_value(&settings).unwrap();
         assert!(value["bar"].get("monitor").is_none());
-        let popouts = &value["visuals"]["popouts"];
-        assert!(popouts["spectrum"].get("popped_out").is_none());
-        assert_eq!(popouts["waveform"]["popped_out"], false);
+        let popout = |kind: &str| {
+            let instances = value["visuals"]["window"]["instances"].as_array().unwrap();
+            instances.iter().find(|i| i["kind"] == kind).unwrap()["popout"].clone()
+        };
+        assert!(popout("spectrum").get("popped_out").is_none());
+        assert_eq!(popout("spectrum")["width"], 640);
+        assert_eq!(popout("waveform")["popped_out"], false);
         assert_eq!(value["disabled_streams"], serde_json::json!(["app.id"]));
         assert_eq!(value["last_device_name"], "device.name");
         assert_eq!(
@@ -224,9 +222,13 @@ mod tests {
                 "monitor": "HDMI-A-1",
             },
             "visuals": {
-                "modules": {
-                    "spectrum": {
+                "window": {"instances": [
+                    {
+                        "id": 1,
+                        "kind": "spectrum",
                         "enabled": true,
+                        "width": 320.0,
+                        "popout": { "width": 640, "height": "tall" },
                         "config": {
                             "fft_size": 2048,
                             "hop_size": 0,
@@ -236,21 +238,15 @@ mod tests {
                             "averaging": {"mode": "peak_hold", "decay_per_second": 1e100},
                         },
                     },
-                    "made_up": { "enabled": true },
-                },
-                "order": ["spectrum", "made_up", 4],
-                "width_basis": {
-                    "spectrum": 320.0,
-                    "waveform": "wide",
-                    "loudness": -1.0,
-                    "made_up": 1.0,
-                },
-                "popouts": {
-                    "spectrum": { "width": 640, "height": "tall" },
-                    "oscilloscope": { "width": 300, "height": 200, "popped_out": false },
-                    "waveform": "wide",
-                    "made_up": { "width": 300, "height": 200 }
-                },
+                    { "id": 2, "kind": "made_up", "enabled": true },
+                    {
+                        "id": 3,
+                        "kind": "oscilloscope",
+                        "width": -1.0,
+                        "popout": { "width": 300, "height": 200, "popped_out": false },
+                    },
+                    { "id": 4, "kind": "waveform", "width": "wide", "popout": "wide" },
+                ]},
             },
         }));
 
@@ -266,22 +262,28 @@ mod tests {
         let empty_monitor = UiSettings::from_json_lossy(br#"{"bar":{"monitor":""}}"#).unwrap();
         assert!(empty_monitor.bar.monitor.is_none());
 
-        assert_eq!(settings.visuals.order, vec![VisualKind::Spectrum]);
-        assert_eq!(settings.visuals.width_basis.len(), 1);
         assert_eq!(
-            settings.visuals.width_basis[&VisualKind::Spectrum].get(),
-            320.0
+            settings.visuals.order(),
+            vec![
+                VisualKind::Spectrum,
+                VisualKind::Oscilloscope,
+                VisualKind::Waveform
+            ]
         );
-        let popouts = &settings.visuals.popouts;
-        assert_eq!(popouts.len(), 2);
-        assert_eq!(popouts[&VisualKind::Spectrum].width, 640);
-        assert_eq!(popouts[&VisualKind::Spectrum].height, 0);
-        assert!(popouts[&VisualKind::Spectrum].popped_out);
-        assert_eq!(popouts[&VisualKind::Oscilloscope].width, 300);
-        assert!(!popouts[&VisualKind::Oscilloscope].popped_out);
+        let basis = |kind| settings.visuals.width_basis(kind).map(|basis| basis.get());
+        assert_eq!(basis(VisualKind::Spectrum), Some(320.0));
+        assert_eq!(basis(VisualKind::Oscilloscope), None);
+        assert_eq!(basis(VisualKind::Waveform), None);
+        let popout = |kind| settings.visuals.popout(kind).unwrap();
+        assert_eq!(popout(VisualKind::Spectrum).width, 640);
+        assert_eq!(popout(VisualKind::Spectrum).height, 0);
+        assert!(popout(VisualKind::Spectrum).popped_out);
+        assert_eq!(popout(VisualKind::Oscilloscope).width, 300);
+        assert!(!popout(VisualKind::Oscilloscope).popped_out);
+        assert!(!popout(VisualKind::Waveform).popped_out);
 
         let saved = serde_json::to_value(&settings.visuals).unwrap();
-        assert_eq!(saved["modules"].as_object().unwrap().len(), 1);
+        assert_eq!(saved["window"]["instances"].as_array().unwrap().len(), 3);
         assert!(settings.visuals.is_enabled(VisualKind::Spectrum));
         let VisualConfig::Spectrum(spectrum) = settings.visuals.config(VisualKind::Spectrum) else {
             panic!("expected spectrum settings");

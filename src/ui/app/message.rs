@@ -735,7 +735,7 @@ mod tests {
             Oscilloscope,
             Stereometer,
         ];
-        assert_eq!(app.settings_handle.borrow().data.visuals.order, order);
+        assert_eq!(app.settings_handle.borrow().data.visuals.order(), order);
         assert_eq!(app.visual_manager.borrow().order(), order);
     }
 
