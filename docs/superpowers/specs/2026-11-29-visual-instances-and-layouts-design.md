@@ -86,8 +86,8 @@ and a technical need, and as the fork's way to stand apart.
   disabled visuals convert). "Remove" deletes an instance.
 - A cap of **8 shown instances** in the row *(my call)*: hidden ones cost
   nothing and do not count, but the list holds at most 16 in all. Adding
-  or showing past the cap is refused with a note; a layout file listing
-  more is cut to the cap, with a warning in the log. Settings → General
+  or showing past the cap is refused with a note; a file or layout
+  showing more reads the extra ones as hidden, with a warning in the log. Settings → General
   shows how many are on.
 - The row always keeps **at least one instance** *(my call)*: removing the
   last one is refused with a note, so the right-click menu always has a
