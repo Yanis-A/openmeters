@@ -918,4 +918,99 @@ mod instance_tests {
         assert_eq!(state(1), (false, Some(150.0)));
         assert_eq!(state(2), (true, Some(300.0)));
     }
+
+    fn two_rows(popout: bool) -> serde_json::Value {
+        let mut spectrum = serde_json::json!({"id": 1, "kind": "spectrum"});
+        if popout {
+            spectrum["popout"] = serde_json::json!({});
+        }
+        serde_json::json!({
+            "bar": {"enabled": false},
+            "visuals": {
+                "window": {"instances": [spectrum]},
+                "bar": {"instances": [
+                    {"id": 2, "kind": "spectrogram"},
+                    {"id": 3, "kind": "loudness"},
+                ]},
+            },
+        })
+    }
+
+    #[test]
+    fn each_mode_shows_its_own_row() {
+        let (_dir, mut app) = app(&two_rows(false));
+        let order = |app: &UiApp| app.visual_manager.borrow().order();
+        assert_eq!(order(&app), [InstanceId(1)]);
+        let toggle = |app: &mut UiApp, on| {
+            let _ = update(app, Message::Config(ConfigMessage::BarModeToggled(on)));
+        };
+        toggle(&mut app, true);
+        assert_eq!(order(&app), [InstanceId(2), InstanceId(3)]);
+        toggle(&mut app, false);
+        assert_eq!(order(&app), [InstanceId(1)]);
+    }
+
+    #[test]
+    fn popouts_follow_their_row() {
+        let (_dir, mut app) = app(&two_rows(true));
+        let popped = |app: &UiApp| {
+            app.popout_windows
+                .values()
+                .map(|&(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(popped(&app), [InstanceId(1)]);
+        let toggle = |app: &mut UiApp, on| {
+            let _ = update(app, Message::Config(ConfigMessage::BarModeToggled(on)));
+        };
+        toggle(&mut app, true);
+        assert!(popped(&app).is_empty());
+        toggle(&mut app, false);
+        assert_eq!(popped(&app), [InstanceId(1)]);
+    }
+
+    #[test]
+    fn only_the_popped_out_copy_gets_a_window() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+            {"id": 2, "kind": "stereometer", "popout": {}},
+        ])));
+        let [(&window, &(InstanceId(2), _))] = Vec::from_iter(&app.popout_windows)[..] else {
+            panic!("expected one pop-out for id 2");
+        };
+        let panes = app.visuals_page.pane_ids();
+        assert_eq!(panes, [InstanceId(1)]);
+        let _ = update(
+            &mut app,
+            Message::WindowResized(window, Size::new(410.0, 230.0)),
+        );
+        let settings = app.settings_handle.borrow();
+        let row = settings.data.current_row();
+        let size = |id| {
+            let popout = &row.instance(InstanceId(id)).unwrap().popout;
+            (popout.width, popout.height)
+        };
+        assert_eq!(size(1), (0, 0));
+        assert_eq!(size(2), (410, 230));
+    }
+
+    #[test]
+    fn a_popout_whose_instance_changed_kind_is_reopened() {
+        let (dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "spectrum", "popout": {}},
+        ])));
+        let old = *app.popout_windows.keys().next().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["visuals"]["window"]["instances"][0]["kind"] = "waveform".into();
+        std::fs::write(&path, value.to_string()).unwrap();
+        let _ = update(&mut app, Message::SettingsFilesChanged);
+        let windows = Vec::from_iter(&app.popout_windows);
+        let [(&new, &(InstanceId(1), ref content))] = windows[..] else {
+            panic!("expected one pop-out, got {}", windows.len());
+        };
+        assert_ne!(new, old);
+        assert_eq!(content.kind(), VisualKind::Waveform);
+    }
 }

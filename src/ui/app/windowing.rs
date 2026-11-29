@@ -432,9 +432,24 @@ impl UiApp {
         let row = new.current_row();
         let wanted = |id| row.shown().any(|i| i.id == id && i.popout.popped_out);
         let restyle = old.decorations != new.decorations;
+        // A window keeps showing the visual it was opened with: one whose instance changed
+        // kind (same id) is stale and reopens below.
+        let kinds: Vec<_> = self
+            .visual_manager
+            .borrow()
+            .slots()
+            .map(|slot| (slot.id, slot.kind()))
+            .collect();
+        let stale = |id, content: &VisualContent| {
+            kinds
+                .iter()
+                .any(|&(slot, kind)| slot == id && kind != content.kind())
+        };
         let mut tasks: Vec<_> = self
             .popout_windows
-            .extract_if(|_, (popout, _)| restyle || !wanted(*popout))
+            .extract_if(|_, (popout, content)| {
+                restyle || !wanted(*popout) || stale(*popout, content)
+            })
             .map(|(id, _)| window::close(id))
             .collect();
         let has_window = |windows: &Popouts, id| windows.values().any(|(popout, _)| *popout == id);

@@ -116,6 +116,11 @@ impl VisualsPage {
         ))
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn pane_ids(&self) -> Vec<InstanceId> {
+        self.panes.iter().map(|visual| visual.id).collect()
+    }
+
     pub(in crate::ui) fn show_slots<'a>(
         &mut self,
         slots: impl IntoIterator<Item = &'a VisualSlot>,
