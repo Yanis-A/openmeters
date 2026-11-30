@@ -72,7 +72,11 @@ enum RowEdit {
     /// A new instance of the kind at its position among the row's shown instances;
     /// `None` puts it last.
     Add(VisualKind, Option<usize>),
-    /// A row as it was before a layout change, put back whole by an undo.
+    /// Shows or hides an instance (the settings' Enabled switches); never undone.
+    SetEnabled(InstanceId, bool),
+    /// Back to the default layout.
+    Reset,
+    /// The layout of a row as it was before a layout change, put back by an undo.
     Restore(VisualRow),
 }
 
@@ -84,6 +88,35 @@ fn refusal_text(refusal: RowRefusal) -> Option<String> {
         RowRefusal::LastInstance => Some("keep at least one visual".into()),
         RowRefusal::UnknownInstance => None,
     }
+}
+
+/// `current` with the layout of `stored`: its instances, order and widths. An instance
+/// that stayed keeps its switch, pop-out and settings as they are now. One back from a
+/// removal comes docked with its own settings, and hidden when the row already shows
+/// [`MAX_SHOWN_INSTANCES`].
+fn restored_layout(current: &VisualRow, mut stored: VisualRow) -> VisualRow {
+    let stayed = |id, kind| current.instance(id).filter(|now| now.kind == kind);
+    let mut shown = (stored.instances.iter())
+        .filter_map(|instance| stayed(instance.id, instance.kind))
+        .filter(|now| now.enabled)
+        .count();
+    for instance in &mut stored.instances {
+        match stayed(instance.id, instance.kind) {
+            Some(now) => {
+                let width = instance.width;
+                instance.clone_from(now);
+                instance.width = width;
+            }
+            None => {
+                instance.popout.popped_out = false;
+                if instance.enabled {
+                    instance.enabled = shown < MAX_SHOWN_INSTANCES;
+                    shown += usize::from(instance.enabled);
+                }
+            }
+        }
+    }
+    stored
 }
 
 /// The colour of FL Studio's top bar, if FL is open (Windows).
@@ -388,16 +421,18 @@ impl UiApp {
         self.refusal_toast.take_if(|(_, deadline)| now >= *deadline);
     }
 
-    /// The one path every edit of a row takes: a drop, a resize, a duplicate, a removal or
-    /// an addition. It writes the settings once; when `mode` is the mode in use the change
-    /// reaches the visuals and the windows like any settings change, and the other row's
-    /// leaves the screen alone. A refused edit changes nothing and says why. Only a copy
-    /// opens its page; a new visual starts from known settings. In layout mode a change
-    /// that took effect is remembered for [`UiApp::undo_layout`].
+    /// The one path every edit of a row takes: a drop, a resize, a duplicate, a removal, an
+    /// addition, a switch shown or hidden, a reset or an undo. It writes the settings once;
+    /// when `mode` is the mode in use the change reaches the visuals and the windows like
+    /// any settings change, and the other row's leaves the screen alone. A refused edit
+    /// changes nothing and says why. Only a copy opens its page; a new visual starts from
+    /// known settings. In layout mode a layout change that took effect is remembered for
+    /// [`UiApp::undo_layout`].
     fn edit_row(&mut self, mode: RowMode, edit: RowEdit) -> Task<Message> {
         let page = &self.visuals_page;
         let before = self.settings_handle.borrow().data.visuals.row(mode).clone();
-        let undoing = matches!(edit, RowEdit::Restore(_));
+        // An undo is no change to undo, and an undo leaves switches as they are.
+        let layout_change = !matches!(edit, RowEdit::Restore(_) | RowEdit::SetEnabled(..));
         let mut outcome = Ok(None);
         self.settings_handle.edit(|s| {
             outcome = match edit {
@@ -424,30 +459,24 @@ impl UiApp {
                 RowEdit::Duplicate(id) => s.visuals.duplicate(mode, id).map(Some),
                 RowEdit::Remove(id) => s.visuals.remove(mode, id).map(|()| None),
                 RowEdit::Add(kind, at) => s.visuals.add(mode, kind, at).map(|_| None),
-                RowEdit::Restore(mut stored) => {
+                RowEdit::SetEnabled(id, enabled) => {
+                    s.visuals.set_enabled(mode, id, enabled).map(|()| None)
+                }
+                RowEdit::Reset => {
+                    s.visuals.reset_row(mode);
+                    Ok(None)
+                }
+                RowEdit::Restore(stored) => {
                     let row = s.visuals.row_mut(mode);
-                    // Membership, order, widths, switches and pop-out state come from the
-                    // snapshot; the settings of an instance that stayed are as tuned since.
-                    for instance in &mut stored.instances {
-                        match row.instance(instance.id) {
-                            Some(current) if current.kind == instance.kind => {
-                                instance.config = current.config;
-                            }
-                            Some(_) => {}
-                            // Back from a removal: its own settings, docked.
-                            None => instance.popout.popped_out = false,
-                        }
-                    }
-                    *row = stored;
+                    *row = restored_layout(row, stored);
                     Ok(None)
                 }
             };
         });
-        // Only a change that took effect in layout mode can be undone, and an undo is not
-        // one itself.
+        // Only a layout change that took effect in layout mode can be undone.
         if outcome.is_ok()
             && self.layout_mode
-            && !undoing
+            && layout_change
             && self.settings_handle.borrow().data.visuals.row(mode) != &before
         {
             self.layout_history.push((mode, before));

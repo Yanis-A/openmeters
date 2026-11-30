@@ -648,7 +648,7 @@ impl UiApp {
                 }
             }),
             EditLayout => self.set_layout_mode(!self.layout_mode),
-            ResetLayout => settings.edit(|s| s.visuals.reset_row(s.row_mode())),
+            ResetLayout => return self.edit_row(self.mode_in_use(), RowEdit::Reset),
             Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),
         }

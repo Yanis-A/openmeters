@@ -233,6 +233,14 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             let mode = app.config_page.edited_mode();
             return app.edit_row(mode, RowEdit::Add(kind, None));
         }
+        Message::Config(ConfigMessage::VisualToggled { id, enabled }) => {
+            let mode = app.config_page.edited_mode();
+            return app.edit_row(mode, RowEdit::SetEnabled(id, enabled));
+        }
+        // The screen's layout, like the menu's: the mode in use, not the row edited.
+        Message::Config(ConfigMessage::ResetLayout) => {
+            return app.edit_row(app.mode_in_use(), RowEdit::Reset);
+        }
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(id)) => {
             #[cfg(windows)]
@@ -2222,5 +2230,147 @@ mod instance_tests {
         assert_eq!(row_ids(&app), [1, 2, 3]);
         assert!(is_stacked(&app, 3));
         assert_eq!(speed_of(&app, 2), tuned);
+    }
+
+    fn switch(id: u32, enabled: bool) -> Message {
+        let id = InstanceId(id);
+        Message::Config(ConfigMessage::VisualToggled { id, enabled })
+    }
+
+    fn is_enabled(app: &UiApp, id: u32) -> bool {
+        let settings = app.settings_handle.borrow();
+        let row = settings.data.current_row();
+        row.instance(InstanceId(id)).unwrap().enabled
+    }
+
+    fn popouts(app: &UiApp) -> Vec<u32> {
+        let mut ids: Vec<_> = app.popout_windows.values().map(|&(id, _)| id.0).collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn the_enabled_switch_shows_at_most_eight_and_is_never_undone() {
+        // Eight shown, the ninth hidden.
+        let (_dir, mut app) = app(&many(9, 8));
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let before = app.settings_handle.writes();
+        let _ = update(&mut app, switch(9, true));
+        assert_eq!(app.refusal_toast(), Some("at most 8 visuals at once"));
+        assert!(!is_enabled(&app, 9));
+        assert_eq!(app.settings_handle.writes(), before);
+
+        // Hiding one makes room for it; neither switch is a layout change to undo.
+        let _ = update(&mut app, switch(1, false));
+        let _ = update(&mut app, switch(9, true));
+        assert!(!is_enabled(&app, 1) && is_enabled(&app, 9));
+        assert!(app.layout_history.is_empty());
+        let _ = update(&mut app, Message::UndoLayout);
+        assert!(!is_enabled(&app, 1) && is_enabled(&app, 9));
+    }
+
+    #[test]
+    fn an_undo_keeps_a_popout_opened_since() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        drop_first_last(&mut app);
+        // Ctrl+Space over the oscilloscope pops it out.
+        let hovered = VisualsMessage::PaneHovered(Some(InstanceId(3)));
+        let _ = update(&mut app, Message::Visuals(hovered));
+        let main = app.main_window.id().expect("a main window");
+        let _ = update(&mut app, Message::PopOutOrDock(main));
+        assert_eq!(popouts(&app), [3]);
+
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2, 3, 4], "the order is back");
+        assert_eq!(popouts(&app), [3], "the pop-out stays open");
+        let settings = app.settings_handle.borrow();
+        let row = settings.data.current_row();
+        assert!(row.instance(InstanceId(3)).unwrap().popout.popped_out);
+    }
+
+    #[test]
+    fn an_undo_keeps_a_visual_hidden_since() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        drop_first_last(&mut app);
+        let _ = update(&mut app, switch(2, false));
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+        assert!(!is_enabled(&app, 2));
+        let docked = [1, 3, 4].map(InstanceId);
+        assert_eq!(app.visuals_page.pane_ids(), docked);
+    }
+
+    #[test]
+    fn a_visual_back_from_a_removal_comes_hidden_when_eight_are_shown() {
+        // Eight shown, the ninth hidden.
+        let (_dir, mut app) = app(&many(9, 8));
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let remove = VisualsMessage::RemoveRequested(InstanceId(1));
+        let _ = update(&mut app, Message::Visuals(remove));
+        // The ninth takes its place on screen meanwhile.
+        let _ = update(&mut app, switch(9, true));
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), (1..=9).collect::<Vec<_>>());
+        assert!(!is_enabled(&app, 1), "it comes back hidden");
+        assert!(is_enabled(&app, 9));
+        let settings = app.settings_handle.borrow();
+        assert_eq!(settings.data.current_row().shown().count(), 8);
+    }
+
+    #[test]
+    fn ctrl_z_undoes_a_reset_alone() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        drop_first_last(&mut app);
+        let before_reset = app.settings_handle.borrow().data.current_row().clone();
+        let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+        let kinds = |app: &UiApp| {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            row.instances.iter().map(|i| i.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&app), crate::domain::visuals::DEFAULT_ORDER);
+        assert_eq!(app.layout_history.len(), 2);
+
+        // The reset goes, and only the reset.
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(
+            app.settings_handle.borrow().data.current_row(),
+            &before_reset
+        );
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+
+        // The menu's Reset is recorded too.
+        #[cfg(windows)]
+        {
+            use crate::ui::app::context_menu::MenuChoice;
+            open_menu(&mut app, 1);
+            pick(&mut app, 1, MenuChoice::ResetLayout);
+            assert_eq!(kinds(&app), crate::domain::visuals::DEFAULT_ORDER);
+            let _ = update(&mut app, Message::UndoLayout);
+            assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn a_reset_after_a_removal_brings_the_type_back_with_its_settings() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "spectrum"},
+            {"id": 2, "kind": "waveform"},
+            {"id": 3, "kind": "oscilloscope", "config": {"stacked": true}},
+        ])));
+        let remove = VisualsMessage::RemoveRequested(InstanceId(3));
+        let _ = update(&mut app, Message::Visuals(remove));
+        let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+        let back = {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            row.first_of(VisualKind::Oscilloscope).unwrap().id
+        };
+        assert_ne!(back, InstanceId(3));
+        assert!(is_stacked(&app, back.0));
     }
 }

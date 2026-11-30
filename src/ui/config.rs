@@ -215,14 +215,8 @@ impl ConfigPage {
                 }
             }),
             ConfigMessage::ToggleSection(title) => self.disclosure.toggle(title),
-            ConfigMessage::VisualToggled { id, enabled } => {
-                let mode = self.edited_mode;
-                settings.edit(|s| {
-                    if let Some(instance) = s.visuals.row_mut(mode).instance_mut(id) {
-                        instance.enabled = enabled;
-                    }
-                });
-            }
+            // The app shows or hides it, and resets the layout (`UiApp::edit_row`).
+            ConfigMessage::VisualToggled { .. } | ConfigMessage::ResetLayout => {}
             ConfigMessage::EditRow(mode) => self.set_edited_mode(mode),
             ConfigMessage::ToggleAddList => self.add_list_open = !self.add_list_open,
             // The app adds it (`UiApp::edit_row`); the list closes either way.
@@ -301,8 +295,6 @@ impl ConfigPage {
             }
             ConfigMessage::DecorationsToggled(value) => settings.edit(|s| s.decorations = value),
             ConfigMessage::AlwaysOnTopToggled(value) => settings.edit(|s| s.always_on_top = value),
-            // The screen's layout, like the menu's: the mode in use, not the edited row.
-            ConfigMessage::ResetLayout => settings.edit(|s| s.visuals.reset_row(s.row_mode())),
             ConfigMessage::Quit => {}
             ConfigMessage::BarModeToggled(value) => settings.edit(|s| s.bar.enabled = value),
             ConfigMessage::BarAlignmentChanged(value) => {

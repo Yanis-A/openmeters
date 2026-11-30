@@ -456,8 +456,26 @@ impl VisualSettings {
         Ok(id)
     }
 
+    /// Shows or hides `id`. Showing one more than [`MAX_SHOWN_INSTANCES`] is refused.
+    pub fn set_enabled(
+        &mut self,
+        mode: RowMode,
+        id: InstanceId,
+        enabled: bool,
+    ) -> Result<(), RowRefusal> {
+        let row = self.row_mut(mode);
+        let shown = row.shown().count();
+        let instance = row.instance_mut(id).ok_or(RowRefusal::UnknownInstance)?;
+        if enabled && !instance.enabled && shown >= MAX_SHOWN_INSTANCES {
+            return Err(RowRefusal::TooManyShown);
+        }
+        instance.enabled = enabled;
+        Ok(())
+    }
+
     /// Back to the default layout: each type once, in default order and widths, docked.
     /// The first instance of each type stays, with its settings and pop-out size; copies go.
+    /// A type the row lacks comes back from [`Self::base_config`].
     pub fn reset_row(&mut self, mode: RowMode) {
         let old = std::mem::take(&mut self.row_mut(mode).instances);
         let old = VisualRow { instances: old };
@@ -472,7 +490,11 @@ impl VisualSettings {
                     },
                     ..kept.clone()
                 },
-                None => VisualInstance::new(self.new_id(), kind),
+                // The row is empty meanwhile, so only a removed one's settings count.
+                None => VisualInstance {
+                    config: self.base_config(mode, kind),
+                    ..VisualInstance::new(self.new_id(), kind)
+                },
             })
             .collect();
         self.row_mut(mode).instances = instances;
@@ -1062,6 +1084,73 @@ mod tests {
         assert_eq!(waveform.id, InstanceId(next));
         assert_eq!(visuals.next_id, next + 1);
         assert_eq!(visuals.bar, bar_before);
+    }
+
+    #[test]
+    fn a_reset_after_a_removal_brings_the_type_back_with_its_settings() {
+        let mut visuals = VisualSettings::default();
+        let tuned = StereometerSettings {
+            mode: StereometerMode::DotCloud,
+            ..Default::default()
+        };
+        let stereometer = visuals
+            .window
+            .instances
+            .iter_mut()
+            .find(|i| i.kind == VisualKind::Stereometer)
+            .unwrap();
+        stereometer.config = VisualConfig::Stereometer(tuned);
+        let id = stereometer.id;
+        visuals.remove(RowMode::Window, id).unwrap();
+        visuals.reset_row(RowMode::Window);
+        let back = visuals.window.first_of(VisualKind::Stereometer).unwrap();
+        assert_ne!(back.id, id);
+        assert_eq!(back.config, VisualConfig::Stereometer(tuned));
+        // A type never seen starts from the defaults.
+        let mut fresh = VisualSettings::default();
+        fresh
+            .window
+            .instances
+            .retain(|i| i.kind != VisualKind::Loudness);
+        fresh.reset_row(RowMode::Window);
+        let loudness = fresh.window.first_of(VisualKind::Loudness).unwrap();
+        assert_eq!(
+            loudness.config,
+            VisualConfig::default_for(VisualKind::Loudness)
+        );
+    }
+
+    #[test]
+    fn showing_past_eight_is_refused() {
+        let mut visuals = VisualSettings::default();
+        let row = &mut visuals.window;
+        while row.instances.len() < MAX_SHOWN_INSTANCES + 1 {
+            let copy = VisualInstance::new(
+                InstanceId(100 + row.instances.len() as u32),
+                VisualKind::Spectrum,
+            );
+            row.instances.push(copy);
+        }
+        let last = row.instances.last_mut().unwrap();
+        last.enabled = false;
+        let hidden = last.id;
+        assert_eq!(visuals.window.shown().count(), MAX_SHOWN_INSTANCES);
+        let mode = RowMode::Window;
+        assert_eq!(
+            visuals.set_enabled(mode, hidden, true),
+            Err(RowRefusal::TooManyShown)
+        );
+        assert!(!visuals.window.instance(hidden).unwrap().enabled);
+        // Showing one already shown, or hiding one, is always fine.
+        let first = visuals.window.instances[0].id;
+        assert_eq!(visuals.set_enabled(mode, first, true), Ok(()));
+        assert_eq!(visuals.set_enabled(mode, first, false), Ok(()));
+        assert_eq!(visuals.set_enabled(mode, hidden, true), Ok(()));
+        assert_eq!(visuals.window.shown().count(), MAX_SHOWN_INSTANCES);
+        assert_eq!(
+            visuals.set_enabled(mode, InstanceId(999), true),
+            Err(RowRefusal::UnknownInstance)
+        );
     }
 
     fn load_settings(raw: &str) -> super::super::schema::UiSettings {
