@@ -8,7 +8,7 @@ mod spectrum;
 mod stereometer;
 mod waveform;
 
-use crate::domain::visuals::{InstanceId, VisualKind};
+use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::persistence::settings::{PaletteSettings, SettingsHandle, VisualConfig};
 use crate::ui::theme::Palette;
 use crate::ui::widgets::SliderRange;
@@ -55,24 +55,35 @@ macro_rules! settings_modules {
         /// The settings page of one instance, kept while its page shows.
         pub(in crate::ui) struct ActiveSettings {
             id: InstanceId,
+            /// The row the instance is in, which may not be the one on screen.
+            mode: RowMode,
             panel: Panel,
         }
 
         impl ActiveSettings {
-            /// The page of instance `id` in the row the mode in use shows, if it is there.
-            pub(in crate::ui) fn open(id: InstanceId, settings: &SettingsHandle) -> Option<Self> {
+            /// The page of instance `id` in the row of `mode`, if it is there. It needs the
+            /// settings only, not a live visual: the row may not be the one on screen.
+            pub(in crate::ui) fn open(
+                id: InstanceId,
+                mode: RowMode,
+                settings: &SettingsHandle,
+            ) -> Option<Self> {
                 let settings = settings.borrow();
-                let instance = settings.data.current_row().instance(id)?;
+                let instance = settings.data.visuals.row(mode).instance(id)?;
                 let kind = instance.kind;
                 let palette = load_palette(kind, settings.theme().palettes.get(&kind));
                 let panel = match instance.config {
                     $(VisualConfig::$variant(config) => Panel::$variant($module::create(config, palette)),)+
                 };
-                Some(Self { id, panel })
+                Some(Self { id, mode, panel })
             }
 
             pub(in crate::ui) fn id(&self) -> InstanceId {
                 self.id
+            }
+
+            pub(in crate::ui) fn mode(&self) -> RowMode {
+                self.mode
             }
 
             pub(in crate::ui) fn kind(&self) -> VisualKind {
@@ -108,14 +119,14 @@ macro_rules! settings_modules {
                 manager: &VisualManagerHandle,
                 settings: &SettingsHandle,
             ) {
-                let id = self.id;
+                let (id, mode) = (self.id, self.mode);
                 match (&mut self.panel, message) {
                     $((Panel::$variant(pane), SettingsMessage::$variant(message)) => {
                         let (changed, change) = pane.handle(message);
                         if changed {
                             let config = VisualConfig::$variant(pane.settings);
                             settings.edit(|s| {
-                                let instance = s.current_row_mut().instance_mut(id);
+                                let instance = s.visuals.row_mut(mode).instance_mut(id);
                                 if let Some(instance) = instance
                                     && instance.kind == VisualKind::$variant
                                 {
@@ -333,7 +344,8 @@ mod tests {
             .first_of(kind)
             .unwrap()
             .id;
-        ActiveSettings::open(id, settings).unwrap()
+        let mode = settings.borrow().data.row_mode();
+        ActiveSettings::open(id, mode, settings).unwrap()
     }
 
     #[test]
@@ -348,8 +360,9 @@ mod tests {
             let instance = VisualInstance::new(copy, VisualKind::Waveform);
             s.current_row_mut().instances.push(instance);
         });
-        assert!(ActiveSettings::open(InstanceId(999), &settings).is_none());
-        let mut pane = ActiveSettings::open(copy, &settings).unwrap();
+        assert!(ActiveSettings::open(InstanceId(999), RowMode::Bar, &settings).is_none());
+        let mut pane =
+            ActiveSettings::open(copy, settings.borrow().data.row_mode(), &settings).unwrap();
         assert_eq!((pane.id(), pane.kind()), (copy, VisualKind::Waveform));
         let message = SettingsMessage::Waveform(ScrollSpeed(123.0));
         pane.handle(message, &manager, &settings);
@@ -362,6 +375,37 @@ mod tests {
         let first = row.first_of(VisualKind::Waveform).unwrap().id;
         assert_ne!(speed(first), speed(copy));
         assert_eq!(speed(copy), 123.0);
+    }
+
+    #[test]
+    fn a_page_of_the_other_row_opens_and_edits_without_a_live_visual() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = SettingsHandle::load_from(dir.path());
+        settings.edit(|s| s.bar.enabled = false);
+        // No visual manager entry exists for it: the manager is empty and never fed.
+        let manager = VisualManagerHandle::default();
+        let id = settings
+            .borrow()
+            .data
+            .visuals
+            .row(RowMode::Bar)
+            .first_of(VisualKind::Waveform)
+            .unwrap()
+            .id;
+        assert!(ActiveSettings::open(id, RowMode::Window, &settings).is_none());
+        let mut pane = ActiveSettings::open(id, RowMode::Bar, &settings).unwrap();
+        assert_eq!(pane.mode(), RowMode::Bar);
+        let _ = pane.view();
+        let window_before = settings.borrow().data.visuals.window.clone();
+        let message = SettingsMessage::Waveform(ScrollSpeed(123.0));
+        pane.handle(message, &manager, &settings);
+        let settings = settings.borrow();
+        let instance = settings.data.visuals.bar.instance(id).unwrap();
+        let VisualConfig::Waveform(config) = instance.config else {
+            unreachable!()
+        };
+        assert_eq!(config.scroll_speed.get(), 123.0);
+        assert_eq!(settings.data.visuals.window, window_before);
     }
 
     #[test]

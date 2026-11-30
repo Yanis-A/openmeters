@@ -360,7 +360,7 @@ impl UiApp {
         }
         self.take_settings_if(|_| true);
         self.settings_scroll = ScrollGlow::default();
-        match ActiveSettings::open(id, &self.settings_handle) {
+        match ActiveSettings::open(id, self.config_page.edited_mode(), &self.settings_handle) {
             Some(panel) => self.settings_window = Some((config, panel)),
             // Gone from the row shown: there is no page to show.
             None => self.config_page.set_tab(ConfigTab::General),
@@ -599,8 +599,8 @@ impl UiApp {
         let settings = &self.settings_handle;
         match choice {
             VisualSettings => return self.show_tab(ConfigTab::Visual(id)),
-            Duplicate => return self.edit_row(RowEdit::Duplicate(id)),
-            Remove => return self.edit_row(RowEdit::Remove(id)),
+            Duplicate => return self.edit_row(self.mode_in_use(), RowEdit::Duplicate(id)),
+            Remove => return self.edit_row(self.mode_in_use(), RowEdit::Remove(id)),
             AddList => return self.toggle_menu_add_list(),
             // Just right of the visual the menu opened on.
             AddVisual(kind) => {
@@ -609,7 +609,7 @@ impl UiApp {
                     let row = row.current_row();
                     row.shown().position(|instance| instance.id == id)
                 };
-                return self.edit_row(RowEdit::Add(kind, at.map(|at| at + 1)));
+                return self.edit_row(self.mode_in_use(), RowEdit::Add(kind, at.map(|at| at + 1)));
             }
             Configuration => {
                 return match self.config_window {

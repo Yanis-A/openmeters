@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::domain::routing::{CaptureMode, StreamIdentity};
-use crate::domain::visuals::{InstanceId, VisualKind};
+use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::infra::capture::{CaptureControl, CaptureView};
 use crate::persistence::settings::{
     BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName, ThemeRecipe, ThemeStyle,
@@ -91,6 +91,11 @@ pub enum ConfigMessage {
         id: InstanceId,
         enabled: bool,
     },
+    // The row the sidebar, General and the visual pages edit.
+    EditRow(RowMode),
+    ToggleAddList,
+    // Handled by the app, which owns the row edits.
+    AddVisual(VisualKind),
     CaptureModeChanged(CaptureMode),
     CaptureDeviceChanged(Option<Arc<str>>),
     BgPalette(PaletteEvent),
@@ -131,6 +136,9 @@ pub struct ConfigPage {
     settings: SettingsHandle,
     disclosure: Disclosure,
     tab: ConfigTab,
+    /// The row the sidebar, General's list and the visual pages edit.
+    edited_mode: RowMode,
+    add_list_open: bool,
     bg_palette: PaletteEditor,
     recipe_palette: PaletteEditor,
     #[cfg(windows)]
@@ -146,12 +154,15 @@ pub struct ConfigPage {
 impl ConfigPage {
     pub fn new(capture: CaptureControl, settings: SettingsHandle) -> Self {
         let theme_choices = settings.borrow().themes();
+        let edited_mode = settings.borrow().data.row_mode();
         let mut page = Self {
             capture,
             capture_view: None,
             settings,
             disclosure: Disclosure::default(),
             tab: ConfigTab::General,
+            edited_mode,
+            add_list_open: false,
             bg_palette: PaletteEditor::new(theme::background::PALETTE),
             recipe_palette: PaletteEditor::new(crate::visuals::palettes::recipe::PALETTE),
             #[cfg(windows)]
@@ -204,11 +215,18 @@ impl ConfigPage {
                 }
             }),
             ConfigMessage::ToggleSection(title) => self.disclosure.toggle(title),
-            ConfigMessage::VisualToggled { id, enabled } => settings.edit(|s| {
-                if let Some(instance) = s.current_row_mut().instance_mut(id) {
-                    instance.enabled = enabled;
-                }
-            }),
+            ConfigMessage::VisualToggled { id, enabled } => {
+                let mode = self.edited_mode;
+                settings.edit(|s| {
+                    if let Some(instance) = s.visuals.row_mut(mode).instance_mut(id) {
+                        instance.enabled = enabled;
+                    }
+                });
+            }
+            ConfigMessage::EditRow(mode) => self.set_edited_mode(mode),
+            ConfigMessage::ToggleAddList => self.add_list_open = !self.add_list_open,
+            // The app adds it (`UiApp::edit_row`); the list closes either way.
+            ConfigMessage::AddVisual(_) => self.add_list_open = false,
             ConfigMessage::CaptureModeChanged(mode) => settings.edit(|s| s.capture_mode = mode),
             ConfigMessage::CaptureDeviceChanged(token) => {
                 settings.edit(|s| s.last_device_name = token);
@@ -283,6 +301,7 @@ impl ConfigPage {
             }
             ConfigMessage::DecorationsToggled(value) => settings.edit(|s| s.decorations = value),
             ConfigMessage::AlwaysOnTopToggled(value) => settings.edit(|s| s.always_on_top = value),
+            // The screen's layout, like the menu's: the mode in use, not the edited row.
             ConfigMessage::ResetLayout => settings.edit(|s| s.visuals.reset_row(s.row_mode())),
             ConfigMessage::Quit => {}
             ConfigMessage::BarModeToggled(value) => settings.edit(|s| s.bar.enabled = value),
@@ -304,6 +323,16 @@ impl ConfigPage {
         }
     }
 
+    /// The row the sidebar, General's list and the visual pages edit.
+    pub(in crate::ui) fn edited_mode(&self) -> RowMode {
+        self.edited_mode
+    }
+
+    pub(in crate::ui) fn set_edited_mode(&mut self, mode: RowMode) {
+        self.edited_mode = mode;
+        self.add_list_open = false;
+    }
+
     pub(in crate::ui) fn tab(&self) -> ConfigTab {
         self.tab
     }
@@ -317,7 +346,12 @@ impl ConfigPage {
     }
 
     /// The list of pages down the window's left side, as a full-height panel.
-    pub(in crate::ui) fn sidebar(&self, has_bar: bool) -> Element<'_, ConfigMessage> {
+    /// `notice` is a refused edit's reason, shown under the list it concerns.
+    pub(in crate::ui) fn sidebar(
+        &self,
+        has_bar: bool,
+        notice: Option<&str>,
+    ) -> Element<'_, ConfigMessage> {
         let entry =
             |label: String, tab: ConfigTab, state: Option<bool>| -> Element<'_, ConfigMessage> {
                 let selected = self.tab == tab;
@@ -348,7 +382,7 @@ impl ConfigPage {
                     .on_press(ConfigMessage::TabSelected(tab))
                     .into()
             };
-        let heading = |label: &'static str| -> Element<'_, ConfigMessage> {
+        let heading = |label: String| -> Element<'_, ConfigMessage> {
             container(
                 text(label)
                     .size(theme::SMALL_TEXT_SIZE)
@@ -378,14 +412,37 @@ impl ConfigPage {
             items.push(entry("Bar".into(), ConfigTab::Bar, None));
         }
         items.push(entry("Appearance".into(), ConfigTab::Appearance, None));
-        items.push(heading("VISUALS"));
+        let mode = self.edited_mode;
+        // Said only where there are two rows to tell apart.
+        let title = match (has_bar, mode) {
+            (false, _) => "VISUALS",
+            (true, RowMode::Bar) => "VISUALS {2014} BAR",
+            (true, RowMode::Window) => "VISUALS {2014} WINDOW",
+        };
+        items.push(heading(title.into()));
+        if has_bar {
+            items.push(self.row_switch());
+        }
         let settings = self.settings.borrow();
-        let row = settings.data.current_row();
+        let row = settings.data.visuals.row(mode);
         let mut names = instance_names(row);
         for instance in &row.instances {
             let name = names.remove(&instance.id).unwrap_or_default();
             let tab = ConfigTab::Visual(instance.id);
             items.push(entry(name, tab, Some(instance.enabled)));
+        }
+        drop(settings);
+        items.push(self.add_visual_entry());
+        if let Some(notice) = notice {
+            items.push(
+                container(
+                    text(notice.to_owned())
+                        .size(theme::SMALL_TEXT_SIZE)
+                        .style(theme::weak_text_style),
+                )
+                .padding([4, 8])
+                .into(),
+            );
         }
         container(column(items).spacing(2))
             .width(Length::Fixed(SIDEBAR_WIDTH))
@@ -411,7 +468,7 @@ impl ConfigPage {
             // The app draws a visual's page; this one only shows until its panel opens.
             ConfigTab::Visual(id) => {
                 let settings = self.settings.borrow();
-                let instance = settings.data.current_row().instance(id);
+                let instance = settings.data.visuals.row(self.edited_mode).instance(id);
                 (
                     instance.map_or("Visual", |instance| instance.kind.label()),
                     "",
@@ -421,7 +478,7 @@ impl ConfigPage {
         let cards: Element<'_, ConfigMessage> = match self.tab {
             ConfigTab::General => column![
                 self.render_global_card(),
-                self.render_visuals_card(),
+                self.render_visuals_card(bar_outputs.is_some()),
                 render_shortcuts_card(),
             ]
             .spacing(theme::SECTION_GAP)
@@ -440,21 +497,77 @@ impl ConfigPage {
             .vertical(page_body(content), ConfigMessage::Scrolled)
     }
 
+    /// A compact two-segment switch for the row being edited.
+    fn row_switch(&self) -> Element<'_, ConfigMessage> {
+        let segment = |label: &'static str, mode: RowMode| -> Element<'_, ConfigMessage> {
+            let selected = self.edited_mode == mode;
+            button(
+                text(label)
+                    .size(theme::BODY_TEXT_SIZE)
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Length::Fill)
+            .padding([5, 8])
+            .style(move |theme: &iced::Theme, status| theme::sidebar_item(theme, selected, status))
+            .on_press(ConfigMessage::EditRow(mode))
+            .into()
+        };
+        container(
+            row![
+                segment("Bar", RowMode::Bar),
+                segment("Window", RowMode::Window)
+            ]
+            .spacing(2),
+        )
+        .padding([0, 0])
+        .into()
+    }
+
+    /// "+ Add a visual", and under it, once opened, the six kinds to pick from.
+    fn add_visual_entry(&self) -> Element<'_, ConfigMessage> {
+        let add = button(
+            text("+ Add a visual")
+                .size(theme::BODY_TEXT_SIZE)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .padding([7, 8])
+        .style(|theme: &iced::Theme, status| theme::sidebar_item(theme, false, status))
+        .on_press(ConfigMessage::ToggleAddList);
+        let mut list = column![add].spacing(2);
+        if self.add_list_open {
+            for &kind in VisualKind::ALL {
+                list = list.push(
+                    button(text(kind.label()).size(theme::BODY_TEXT_SIZE))
+                        .width(Length::Fill)
+                        .padding([5, 8])
+                        .style(|theme: &iced::Theme, status| {
+                            theme::sidebar_item(theme, false, status)
+                        })
+                        .on_press(ConfigMessage::AddVisual(kind)),
+                );
+            }
+        }
+        container(list).padding([6, 0]).into()
+    }
+
     /// The top of a visual's page: its name, what opens it, and whether it shows.
-    pub(in crate::ui) fn visual_header(
-        &self,
-        id: InstanceId,
-        enabled: bool,
-    ) -> Element<'_, ConfigMessage> {
+    pub(in crate::ui) fn visual_header(&self, id: InstanceId) -> Element<'_, ConfigMessage> {
+        let settings = self.settings.borrow();
+        let row = settings.data.visuals.row(self.edited_mode);
+        // From the settings, so an instance of the row not on screen has its switch too.
+        let enabled = row.instance(id).is_some_and(|instance| instance.enabled);
         let switch = toggle("Enabled", enabled, move |enabled| {
             ConfigMessage::VisualToggled { id, enabled }
         });
-        let name = instance_names(self.settings.borrow().data.current_row()).remove(&id);
-        page_header(
-            name.unwrap_or_default(),
-            "Right click this visual to open this page.",
-            Some(switch.into()),
-        )
+        let name = instance_names(row).remove(&id);
+        let hint = if self.edited_mode == settings.data.row_mode() {
+            "Right click this visual to open this page."
+        } else {
+            "In the row of the other mode, which is not on screen."
+        };
+        page_header(name.unwrap_or_default(), hint, Some(switch.into()))
     }
 
     fn render_capture_card(&self) -> container::Container<'_, ConfigMessage> {
@@ -787,9 +900,9 @@ impl ConfigPage {
         card("Bar Mode", content)
     }
 
-    fn render_visuals_card(&self) -> container::Container<'_, ConfigMessage> {
+    fn render_visuals_card(&self, has_bar: bool) -> container::Container<'_, ConfigMessage> {
         let settings = self.settings.borrow();
-        let row = settings.data.current_row();
+        let row = settings.data.visuals.row(self.edited_mode);
         let mut names = instance_names(row);
         let grid = toggle_grid(row.instances.iter().map(|instance| {
             let message = ConfigMessage::VisualToggled {
@@ -799,7 +912,12 @@ impl ConfigPage {
             let name = names.remove(&instance.id).unwrap_or_default();
             (name, instance.enabled, message)
         }));
-        card("Visuals", grid)
+        let title = match (has_bar, self.edited_mode) {
+            (false, _) => "Visuals",
+            (true, RowMode::Bar) => "Visuals {2014} Bar",
+            (true, RowMode::Window) => "Visuals {2014} Window",
+        };
+        card(title, grid)
     }
 
     fn device_choices(&self, view: &CaptureView) -> Vec<DeviceOption> {

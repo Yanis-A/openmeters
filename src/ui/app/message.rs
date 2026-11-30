@@ -214,6 +214,16 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
     match msg {
         Message::Config(ConfigMessage::Quit) => return app.quit(),
         Message::Config(ConfigMessage::TabSelected(tab)) => return app.show_tab(tab),
+        Message::Config(ConfigMessage::EditRow(mode)) => {
+            let previous = app.config_page.edited_mode();
+            app.config_page.update(ConfigMessage::EditRow(mode));
+            app.follow_edited_row(previous);
+        }
+        Message::Config(ConfigMessage::AddVisual(kind)) => {
+            app.config_page.update(ConfigMessage::AddVisual(kind));
+            let mode = app.config_page.edited_mode();
+            return app.edit_row(mode, RowEdit::Add(kind, None));
+        }
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(id)) => {
             #[cfg(windows)]
@@ -248,19 +258,19 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             }
         }
         Message::Visuals(VisualsMessage::PaneDropped(id, to)) => {
-            return app.edit_row(RowEdit::Drop(id, to));
+            return app.edit_row(app.mode_in_use(), RowEdit::Drop(id, to));
         }
         Message::Visuals(VisualsMessage::PaneResized(widths)) => {
-            return app.edit_row(RowEdit::Resize(widths));
+            return app.edit_row(app.mode_in_use(), RowEdit::Resize(widths));
         }
         Message::Visuals(VisualsMessage::DuplicateRequested(id)) => {
-            return app.edit_row(RowEdit::Duplicate(id));
+            return app.edit_row(app.mode_in_use(), RowEdit::Duplicate(id));
         }
         Message::Visuals(VisualsMessage::OpenSettings(id)) => {
             return app.show_tab(ConfigTab::Visual(id));
         }
         Message::Visuals(VisualsMessage::RemoveRequested(id)) => {
-            return app.edit_row(RowEdit::Remove(id));
+            return app.edit_row(app.mode_in_use(), RowEdit::Remove(id));
         }
         Message::Visuals(VisualsMessage::AddRequested(kind, at)) => {
             return app.add_visual(kind, at);
@@ -387,11 +397,10 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
             super::context_menu::view(state, move |choice| Message::MenuPicked(id, Some(choice)))
         }
         AppWindow::Config => {
-            let manager = app.visual_manager.borrow();
             let bar_outputs = app.bar_supported().then_some(&app.bar_outputs);
             let sidebar = app
                 .config_page
-                .sidebar(bar_outputs.is_some())
+                .sidebar(bar_outputs.is_some(), app.refusal_notice())
                 .map(Message::Config);
             let visual_page = match (app.config_page.tab(), &app.settings_window) {
                 (ConfigTab::Visual(id), Some((_, panel))) if panel.id() == id => Some((id, panel)),
@@ -399,11 +408,7 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
             };
             let content = match visual_page {
                 Some((id, panel)) => {
-                    let enabled = manager.slots().any(|s| s.id == id && s.enabled);
-                    let header = app
-                        .config_page
-                        .visual_header(id, enabled)
-                        .map(Message::Config);
+                    let header = app.config_page.visual_header(id).map(Message::Config);
                     let body = panel
                         .view()
                         .map(move |message| Message::Settings(window_id, message));
@@ -795,7 +800,7 @@ mod tests {
 #[cfg(test)]
 mod instance_tests {
     use super::*;
-    use crate::domain::visuals::{InstanceId, VisualKind};
+    use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
     use crate::infra::capture::{CaptureControl, test_audio_reader};
     use crate::persistence::settings::{SettingsHandle, VisualConfig, VisualInstance, VisualRow};
     use crate::ui::app::UiConfig;
@@ -1132,6 +1137,162 @@ mod instance_tests {
         };
         assert_ne!(new, old);
         assert_eq!(content.kind(), VisualKind::Waveform);
+    }
+
+    fn rows_to_edit() -> serde_json::Value {
+        serde_json::json!({
+            "bar": {"enabled": false},
+            "visuals": {
+                "window": {"instances": [
+                    {"id": 1, "kind": "stereometer"},
+                    {"id": 2, "kind": "spectrum"},
+                ]},
+                "bar": {"instances": [
+                    {"id": 3, "kind": "waveform"},
+                    {"id": 4, "kind": "spectrum"},
+                ]},
+            },
+        })
+    }
+
+    #[test]
+    fn the_switch_edits_the_other_row_without_switching_mode() {
+        let (_dir, mut app) = app(&rows_to_edit());
+        let order = |app: &UiApp| app.visual_manager.borrow().order();
+        let window_before = app.settings_handle.borrow().data.visuals.window.clone();
+        assert_eq!(order(&app), [InstanceId(1), InstanceId(2)]);
+        assert_eq!(app.config_page.edited_mode(), RowMode::Window);
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::EditRow(RowMode::Bar)),
+        );
+        assert_eq!(app.config_page.edited_mode(), RowMode::Bar);
+        let off = ConfigMessage::VisualToggled {
+            id: InstanceId(3),
+            enabled: false,
+        };
+        let _ = update(&mut app, Message::Config(off));
+        let settings = app.settings_handle.borrow();
+        assert_eq!(settings.data.row_mode(), RowMode::Window);
+        let bar = &settings.data.visuals.bar;
+        assert!(!bar.instance(InstanceId(3)).unwrap().enabled);
+        assert!(bar.instance(InstanceId(4)).unwrap().enabled);
+        assert_eq!(settings.data.visuals.window, window_before);
+        drop(settings);
+        assert_eq!(order(&app), [InstanceId(1), InstanceId(2)]);
+        // Back on the mode in use when it changes.
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::BarModeToggled(true)),
+        );
+        assert_eq!(app.config_page.edited_mode(), RowMode::Bar);
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::BarModeToggled(false)),
+        );
+        assert_eq!(app.config_page.edited_mode(), RowMode::Window);
+    }
+
+    #[test]
+    fn add_from_the_settings_appends_to_the_edited_row() {
+        let (_dir, mut app) = app(&rows_to_edit());
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::EditRow(RowMode::Bar)),
+        );
+        let _ = update(&mut app, Message::Config(ConfigMessage::ToggleAddList));
+        let add = ConfigMessage::AddVisual(VisualKind::Loudness);
+        let _ = update(&mut app, Message::Config(add));
+        let settings = app.settings_handle.borrow();
+        let kinds = |row: &VisualRow| row.instances.iter().map(|i| i.kind).collect::<Vec<_>>();
+        use VisualKind::*;
+        assert_eq!(
+            kinds(&settings.data.visuals.bar),
+            [Waveform, Spectrum, Loudness]
+        );
+        assert_eq!(
+            kinds(&settings.data.visuals.window),
+            [Stereometer, Spectrum]
+        );
+        // Ids stay unique across the rows.
+        let added = settings.data.visuals.bar.instances[2].id;
+        assert!(![1, 2, 3, 4].contains(&added.0));
+        drop(settings);
+        // Nothing opens for the new instance, nothing changes on screen.
+        assert_eq!(app.config_page.tab(), ConfigTab::General);
+        assert_eq!(
+            app.visual_manager.borrow().order(),
+            [InstanceId(1), InstanceId(2)]
+        );
+        assert!(app.refusal_toast().is_none());
+    }
+
+    #[test]
+    fn a_refused_add_in_the_other_row_says_why() {
+        let instances: Vec<_> = (3..11)
+            .map(|id| serde_json::json!({"id": id, "kind": "spectrum"}))
+            .collect();
+        let mut settings = rows_to_edit();
+        settings["visuals"]["bar"]["instances"] = instances.into();
+        let (_dir, mut app) = app(&settings);
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::EditRow(RowMode::Bar)),
+        );
+        let add = ConfigMessage::AddVisual(VisualKind::Waveform);
+        let _ = update(&mut app, Message::Config(add));
+        assert_eq!(app.refusal_toast(), Some("at most 8 visuals at once"));
+        assert_eq!(
+            app.settings_handle
+                .borrow()
+                .data
+                .visuals
+                .bar
+                .instances
+                .len(),
+            8
+        );
+    }
+
+    #[test]
+    fn a_visual_page_of_the_other_row_opens_without_a_live_entry() {
+        let (_dir, mut app) = app(&rows_to_edit());
+        // The switch lives in the settings window, so it is open.
+        let general = ConfigMessage::TabSelected(ConfigTab::General);
+        let _ = update(&mut app, Message::Config(general));
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::EditRow(RowMode::Bar)),
+        );
+        let page = ConfigMessage::TabSelected(ConfigTab::Visual(InstanceId(3)));
+        let _ = update(&mut app, Message::Config(page));
+        assert!(!app.visual_manager.borrow().order().contains(&InstanceId(3)));
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(InstanceId(3)));
+        let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
+        assert_eq!(panel, Some(InstanceId(3)));
+        // The page's switch edits the bar row.
+        let off = ConfigMessage::VisualToggled {
+            id: InstanceId(3),
+            enabled: false,
+        };
+        let _ = update(&mut app, Message::Config(off));
+        let settings = app.settings_handle.borrow();
+        assert!(
+            !settings
+                .data
+                .visuals
+                .bar
+                .instance(InstanceId(3))
+                .unwrap()
+                .enabled
+        );
+        drop(settings);
+        // Switching to the window row, which has no waveform, leaves the page for General.
+        let _ = update(
+            &mut app,
+            Message::Config(ConfigMessage::EditRow(RowMode::Window)),
+        );
+        assert_eq!(app.config_page.tab(), ConfigTab::General);
     }
 
     fn row_ids(app: &UiApp) -> Vec<u32> {

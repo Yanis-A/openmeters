@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{Message, UiApp};
+use crate::domain::visuals::RowMode;
 use crate::persistence::settings::{Snapshot, UiSettings};
 use crate::ui::config::ConfigTab;
 use crate::ui::settings::ActiveSettings;
@@ -56,14 +57,50 @@ impl UiApp {
         ])
     }
 
+    /// Keeps the settings window on the row edited. When the row edited changed from
+    /// `previous`, a visual page whose instance is not in the new row moves to the first
+    /// instance of its type there, or to General; the row's own edits never move it.
+    pub(super) fn follow_edited_row(&mut self, previous: RowMode) {
+        let ConfigTab::Visual(id) = self.config_page.tab() else {
+            return;
+        };
+        let edited = self.config_page.edited_mode();
+        let settings = self.settings_handle.borrow();
+        let visuals = &settings.data.visuals;
+        if visuals.row(edited).instance(id).is_some() {
+            return;
+        }
+        let kind = visuals.row(previous).instance(id).map(|i| i.kind);
+        let moved = kind.and_then(|kind| visuals.row(edited).first_of(kind));
+        let tab = moved.map_or(ConfigTab::General, |instance| {
+            ConfigTab::Visual(instance.id)
+        });
+        drop(settings);
+        self.config_page.set_tab(tab);
+        if let Some(config) = self.config_window {
+            self.sync_visual_page(config);
+        }
+    }
+
     fn sync_settings_panel(&mut self, old: &Snapshot, new: &Snapshot) -> Task<Message> {
-        let row = new.settings.current_row();
-        // A page whose instance left the row shown (the mode changed) moves to the first
+        // The edited row goes back to the mode in use when that changes.
+        let previous = self.config_page.edited_mode();
+        if old.settings.row_mode() != new.settings.row_mode() {
+            self.config_page.set_edited_mode(new.settings.row_mode());
+        }
+        let edited = self.config_page.edited_mode();
+        let row = new.settings.visuals.row(edited);
+        // A page whose instance left the row edited (the mode changed) moves to the first
         // instance of its type there.
         if let ConfigTab::Visual(id) = self.config_page.tab()
             && row.instance(id).is_none()
         {
-            let kind = old.settings.current_row().instance(id).map(|i| i.kind);
+            let kind = old
+                .settings
+                .visuals
+                .row(previous)
+                .instance(id)
+                .map(|i| i.kind);
             let moved = kind.and_then(|kind| row.first_of(kind));
             let tab = moved.map_or(ConfigTab::General, |instance| {
                 ConfigTab::Visual(instance.id)
@@ -79,7 +116,12 @@ impl UiApp {
             return Task::none();
         };
         let (id, kind) = (panel.id(), panel.kind());
-        let config = row.instance(id).map(|instance| instance.config);
+        let config = new
+            .settings
+            .visuals
+            .row(panel.mode())
+            .instance(id)
+            .map(|instance| instance.config);
         // Outside palette changes win over unfinished panel edits
         if old.theme.palettes.get(&kind) == new.theme.palettes.get(&kind) {
             if Some(panel.config()) == config {
@@ -87,7 +129,7 @@ impl UiApp {
             }
             panel.commit_edits(&self.visual_manager, &self.settings_handle);
         }
-        if let Some(reopened) = ActiveSettings::open(id, &self.settings_handle) {
+        if let Some(reopened) = ActiveSettings::open(id, panel.mode(), &self.settings_handle) {
             *panel = reopened;
         }
         Task::none()

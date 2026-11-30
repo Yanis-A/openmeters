@@ -19,7 +19,7 @@ mod monitors;
 mod sync;
 mod windowing;
 
-use crate::domain::visuals::{InstanceId, VisualKind};
+use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::settings::{
@@ -59,7 +59,7 @@ use windowing::{APP_ID, BarResizeState, MainWindow, open_main_window, open_tool_
 
 const TOAST_DISPLAY_DURATION: Duration = Duration::from_secs(2);
 
-/// An edit of the row in use, made through [`UiApp::edit_row`].
+/// An edit of a row, made through [`UiApp::edit_row`].
 #[derive(Debug, Clone)]
 enum RowEdit {
     /// The block at its final position among the docked blocks.
@@ -381,15 +381,15 @@ impl UiApp {
         self.refusal_toast.take_if(|(_, deadline)| now >= *deadline);
     }
 
-    /// The one path every edit of the row in use takes: a drop, a resize, a duplicate, a
-    /// removal or an addition. It writes the settings once, and the change reaches the
-    /// visuals and the windows like any settings change. A refused edit changes nothing
-    /// and says why. Only a copy opens its page; a new visual starts from known settings.
-    fn edit_row(&mut self, edit: RowEdit) -> Task<Message> {
+    /// The one path every edit of a row takes: a drop, a resize, a duplicate, a removal or
+    /// an addition. It writes the settings once; when `mode` is the mode in use the change
+    /// reaches the visuals and the windows like any settings change, and the other row's
+    /// leaves the screen alone. A refused edit changes nothing and says why. Only a copy
+    /// opens its page; a new visual starts from known settings.
+    fn edit_row(&mut self, mode: RowMode, edit: RowEdit) -> Task<Message> {
         let page = &self.visuals_page;
         let mut outcome = Ok(None);
         self.settings_handle.edit(|s| {
-            let mode = s.row_mode();
             outcome = match edit {
                 RowEdit::Drop(id, to) => {
                     let row = s.visuals.row_mut(mode);
@@ -448,7 +448,8 @@ impl UiApp {
             let row = settings.data.current_row();
             self.visuals_page.row_position(row, None, to)
         });
-        self.edit_row(RowEdit::Add(kind, at))
+        let mode = self.mode_in_use();
+        self.edit_row(mode, RowEdit::Add(kind, at))
     }
 
     /// Layout mode on or off; leaving it closes the kind list and lets go of a kind chip.
@@ -458,6 +459,16 @@ impl UiApp {
             self.add_list_open = false;
             self.adding = None;
         }
+    }
+
+    /// The reason of a refused edit still on show, for the settings window's sidebar.
+    fn refusal_notice(&self) -> Option<&str> {
+        let (text, until) = self.refusal_toast.as_ref()?;
+        (Instant::now() < *until).then_some(text.as_str())
+    }
+
+    fn mode_in_use(&self) -> RowMode {
+        self.settings_handle.borrow().data.row_mode()
     }
 
     #[cfg(test)]
@@ -478,6 +489,8 @@ impl UiApp {
         self.config_page.refresh_registry();
         let (id, task) = open_tool_base_window(self.use_layershell);
         self.config_window = Some(id);
+        let mode = self.mode_in_use();
+        self.config_page.set_edited_mode(mode);
         // Reopened on a visual's page: that page needs its panel again.
         self.sync_visual_page(id);
         task
