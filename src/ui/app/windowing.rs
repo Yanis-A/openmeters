@@ -35,6 +35,8 @@ pub(crate) const APP_NAME: &str = "Sightline Meters";
 pub(super) const WINDOW_MIN_SIZE: Size = Size::new(200.0, 150.0);
 // The settings window: a sidebar and a page.
 const TOOL_WINDOW_SIZE: Size = Size::new(800.0, 620.0);
+/// The scrolled body of the settings window's visual pages.
+pub(super) const VISUAL_PAGE_SCROLL: iced::widget::Id = iced::widget::Id::new("visual-page");
 // How close to an edge an Alt drag resizes instead of moving, in logical pixels.
 #[cfg(windows)]
 pub(super) const RESIZE_MARGIN: f32 = 8.0;
@@ -354,9 +356,20 @@ impl UiApp {
                 self.config_page.set_edited_mode(mode);
             }
         }
+        let panel = |app: &Self| app.settings_window.as_ref().map(|(_, panel)| panel.id());
+        let shown = panel(self);
         self.config_page.set_tab(tab);
         self.sync_visual_page(config);
-        Task::batch([open, window::gain_focus(config)])
+        // Another visual's page opens at its top, where what tells copies apart is set,
+        // not where the page before it was scrolled to.
+        let top = match panel(self) {
+            Some(id) if Some(id) != shown => {
+                let start = iced::widget::operation::RelativeOffset::START;
+                iced::widget::operation::snap_to(VISUAL_PAGE_SCROLL, start)
+            }
+            _ => Task::none(),
+        };
+        Task::batch([open, window::gain_focus(config), top])
     }
 
     /// Shows `tab` in place of a visual page whose instance left the row edited.

@@ -451,8 +451,12 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                         .view()
                         .map(move |message| Message::Settings(window_id, message));
                     let content = column![header, body].spacing(theme::SECTION_GAP);
-                    app.settings_scroll
-                        .vertical(page_body(content), Message::SettingsScrolled)
+                    let id = super::windowing::VISUAL_PAGE_SCROLL;
+                    app.settings_scroll.vertical_with_id(
+                        id,
+                        page_body(content),
+                        Message::SettingsScrolled,
+                    )
                 }
                 None => app.config_page.page(bar_outputs).map(Message::Config),
             };
@@ -2450,5 +2454,39 @@ mod instance_tests {
             .unwrap();
         let last_kind = *VisualKind::ALL.last().unwrap();
         assert_eq!(choices[add - 1], MenuChoice::AddVisual(last_kind));
+    }
+
+    /// How many widget operations, such as a scroll, `task` holds.
+    fn widget_operations(task: Task<Message>) -> usize {
+        use iced::futures::{StreamExt, executor::block_on};
+        let actions: Vec<_> = iced_runtime::task::into_stream(task)
+            .map_or_default(|stream| block_on(stream.collect()));
+        let is_widget = |action: &&iced_runtime::Action<Message>| {
+            matches!(action, iced_runtime::Action::Widget(_))
+        };
+        actions.iter().filter(is_widget).count()
+    }
+
+    #[test]
+    fn another_visual_page_opens_at_its_top() {
+        let (_dir, mut app) = app(&four_blocks());
+        // The settings window opens first, on one visual's page.
+        let _ = app.show_tab(ConfigTab::Visual(InstanceId(1)));
+        assert!(app.config_window.is_some());
+        // A copy's page, however far the page before it was scrolled.
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let duplicate = VisualsMessage::DuplicateRequested(InstanceId(2));
+        let task = update(&mut app, Message::Visuals(duplicate));
+        let copy = InstanceId(row_ids(&app)[2]);
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(copy));
+        assert_eq!(widget_operations(task), 1, "scrolled to its top");
+        // Another page, from the sidebar.
+        let task = app.show_tab(ConfigTab::Visual(InstanceId(3)));
+        assert_eq!(widget_operations(task), 1);
+        // The page already shown stays where it is.
+        let task = app.show_tab(ConfigTab::Visual(InstanceId(3)));
+        assert_eq!(widget_operations(task), 0);
+        let task = app.show_tab(ConfigTab::General);
+        assert_eq!(widget_operations(task), 0);
     }
 }

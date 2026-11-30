@@ -5,7 +5,7 @@ use crate::util::color::with_alpha;
 use iced::Length::{Fill, Fixed, Shrink};
 use iced::gradient;
 use iced::widget::{
-    Column, Row, Space, container, scrollable, scrollable::Scrollbar, sensor, stack,
+    Column, Id, Row, Space, container, scrollable, scrollable::Scrollbar, sensor, stack,
 };
 use iced::{Element, Size};
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -50,7 +50,17 @@ impl ScrollGlow {
         content: impl Into<Element<'a, M>>,
         on_scroll: impl Fn(ScrollEvent) -> M + Copy + 'a,
     ) -> Element<'a, M> {
-        self.view(true, content, on_scroll)
+        self.view(true, None, content, on_scroll)
+    }
+
+    /// A vertical one that `id` names, so a task can scroll it.
+    pub fn vertical_with_id<'a, M: 'a>(
+        &self,
+        id: Id,
+        content: impl Into<Element<'a, M>>,
+        on_scroll: impl Fn(ScrollEvent) -> M + Copy + 'a,
+    ) -> Element<'a, M> {
+        self.view(true, Some(id), content, on_scroll)
     }
 
     pub fn horizontal<'a, M: 'a>(
@@ -58,12 +68,13 @@ impl ScrollGlow {
         content: impl Into<Element<'a, M>>,
         on_scroll: impl Fn(ScrollEvent) -> M + Copy + 'a,
     ) -> Element<'a, M> {
-        self.view(false, content, on_scroll)
+        self.view(false, None, content, on_scroll)
     }
 
     fn view<'a, M: 'a>(
         &self,
         vertical: bool,
+        id: Option<Id>,
         content: impl Into<Element<'a, M>>,
         on_scroll: impl Fn(ScrollEvent) -> M + Copy + 'a,
     ) -> Element<'a, M> {
@@ -77,7 +88,11 @@ impl ScrollGlow {
         };
         let content = sensor(content)
             .on_resize(move |size| on_scroll(ScrollEvent::ContentResized(extent(size))));
-        let body = scrollable(content)
+        let mut body = scrollable(content);
+        if let Some(id) = id {
+            body = body.id(id);
+        }
+        let body = body
             .direction(direction)
             .width(Fill)
             .height(height)
