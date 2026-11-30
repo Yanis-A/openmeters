@@ -63,9 +63,14 @@ struct ResizeState {
 
 impl ResizeState {
     /// Follows the pointer at `x`, snapping unless `free`; whether the widths changed.
+    /// Until the pointer has moved past the drag threshold nothing moves, so a click with a
+    /// little jitter neither snaps the divider nor publishes.
     fn follow(&mut self, x: f32, free: bool) -> bool {
         self.x = x;
         self.dragged |= (x - self.origin_x).abs() > DRAG_THRESHOLD;
+        if !self.dragged {
+            return false;
+        }
         let d = self.divider;
         let (Some(&left), Some(&right)) = (self.start.get(d), self.start.get(d + 1)) else {
             return false;
@@ -2042,6 +2047,58 @@ mod tests {
             grid.release();
         }
         assert_eq!(grid.drops(), []);
+    }
+
+    #[test]
+    fn a_click_with_jitter_moves_no_divider() {
+        // Blocks of 145 and 155 share 300: the divider is 5 px from the half.
+        let jittery = || {
+            GridDriver::new(
+                &PANES[..3],
+                &[145.0, 155.0, 300.0],
+                100.0,
+                Some(editing()),
+                |_| Test::Hovered,
+            )
+        };
+        let divider = Point::new(145.0, 60.0);
+        let nudge = Point::new(146.0, 60.0);
+
+        // A single click with 1 px of jitter publishes nothing.
+        let mut grid = jittery();
+        grid.press(divider);
+        grid.move_to(nudge);
+        assert_eq!(grid.resize_widths(), Some(&[145.0, 155.0, 300.0][..]));
+        // Shift before the threshold moves nothing either.
+        grid.shift(true);
+        grid.shift(false);
+        assert_eq!(grid.resize_widths(), Some(&[145.0, 155.0, 300.0][..]));
+        grid.release();
+        assert_eq!(grid.drops(), []);
+
+        // A double click with 1 px of jitter between the presses publishes once.
+        let mut grid = jittery();
+        grid.press(divider);
+        grid.move_to(nudge);
+        grid.release();
+        grid.wait(Duration::from_millis(150));
+        grid.press(nudge);
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[150.0, 150.0, 300.0])]);
+
+        // Past the threshold the drag follows, snaps and re-snaps with Shift as before.
+        let mut grid = jittery();
+        grid.press(divider);
+        grid.move_to(Point::new(140.0, 60.0));
+        assert_eq!(grid.resize_widths(), Some(&[140.0, 160.0, 300.0][..]));
+        grid.move_to(Point::new(152.0, 60.0));
+        assert_eq!(grid.resize_widths(), Some(&[150.0, 150.0, 300.0][..]));
+        grid.shift(true);
+        assert_eq!(grid.resize_widths(), Some(&[152.0, 148.0, 300.0][..]));
+        grid.shift(false);
+        assert_eq!(grid.resize_widths(), Some(&[150.0, 150.0, 300.0][..]));
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[150.0, 150.0, 300.0])]);
     }
 
     #[test]
