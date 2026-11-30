@@ -156,6 +156,56 @@ impl VisualRow {
         self.instances.iter().filter(|instance| instance.enabled)
     }
 
+    /// Whether one more shown instance fits in this row.
+    fn check_room(&self) -> Result<(), RowRefusal> {
+        if self.shown().count() >= MAX_SHOWN_INSTANCES {
+            Err(RowRefusal::TooManyShown)
+        } else if self.instances.len() >= MAX_ROW_INSTANCES {
+            Err(RowRefusal::RowFull)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Where in `instances` a block lands to be the `position`-th shown instance: just before
+    /// the shown instance now there, or just after the last shown one when `position` is past
+    /// the end.
+    fn slot_among_shown(&self, position: usize) -> usize {
+        let mut shown = self
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.enabled);
+        match shown.nth(position) {
+            Some((index, _)) => index,
+            None => self
+                .instances
+                .iter()
+                .rposition(|instance| instance.enabled)
+                .map_or(self.instances.len(), |last| last + 1),
+        }
+    }
+
+    /// Moves the shown instance `id` so it ends up `to`th among the shown ones (counted as if
+    /// it were taken out first; past the end means last). Hidden instances keep their order.
+    /// An unknown or hidden `id` changes nothing.
+    pub fn move_shown(&mut self, id: InstanceId, to: usize) {
+        let Some(from) = self
+            .instances
+            .iter()
+            .position(|instance| instance.id == id && instance.enabled)
+        else {
+            return;
+        };
+        let block = self.instances.remove(from);
+        let slot = if self.shown().next().is_some() {
+            self.slot_among_shown(to)
+        } else {
+            from
+        };
+        self.instances.insert(slot, block);
+    }
+
     fn from_value_lossy(value: Value, scope: &str) -> Option<Self> {
         let empty = Self {
             instances: Vec::new(),
@@ -190,6 +240,18 @@ impl VisualRow {
             }
         })
     }
+}
+
+/// Why a row edit was refused; the row is left as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowRefusal {
+    /// The row already shows [`MAX_SHOWN_INSTANCES`] instances.
+    TooManyShown,
+    /// The row already holds [`MAX_ROW_INSTANCES`] instances.
+    RowFull,
+    /// It would leave the row with nothing, or nothing shown.
+    LastInstance,
+    UnknownInstance,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -320,6 +382,78 @@ impl VisualSettings {
         let id = InstanceId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         id
+    }
+
+    /// The settings a new instance of `kind` starts from: the first shown one in the row,
+    /// else the first hidden one, else the last removed one, else the defaults.
+    pub fn base_config(&self, mode: RowMode, kind: VisualKind) -> VisualConfig {
+        self.row(mode)
+            .first_of(kind)
+            .map(|instance| instance.config)
+            .or_else(|| self.last_settings.get(&kind).copied())
+            .unwrap_or_else(|| VisualConfig::default_for(kind))
+    }
+
+    /// Copies `id` right after itself, shown and docked, with the same settings and width.
+    pub fn duplicate(&mut self, mode: RowMode, id: InstanceId) -> Result<InstanceId, RowRefusal> {
+        let row = self.row(mode);
+        let index = row
+            .instances
+            .iter()
+            .position(|instance| instance.id == id)
+            .ok_or(RowRefusal::UnknownInstance)?;
+        row.check_room()?;
+        let new = self.new_id();
+        let row = self.row_mut(mode);
+        let copy = VisualInstance {
+            id: new,
+            enabled: true,
+            popout: docked_popout(),
+            ..row.instances[index].clone()
+        };
+        row.instances.insert(index + 1, copy);
+        Ok(new)
+    }
+
+    /// Takes `id` out of the row and remembers its settings for the next one of its kind.
+    /// The row keeps at least one instance, and at least one shown instance.
+    pub fn remove(&mut self, mode: RowMode, id: InstanceId) -> Result<(), RowRefusal> {
+        let row = self.row_mut(mode);
+        let index = row
+            .instances
+            .iter()
+            .position(|instance| instance.id == id)
+            .ok_or(RowRefusal::UnknownInstance)?;
+        let leaves_none_shown = row.instances[index].enabled && row.shown().count() == 1;
+        if row.instances.len() == 1 || leaves_none_shown {
+            return Err(RowRefusal::LastInstance);
+        }
+        let removed = row.instances.remove(index);
+        self.last_settings.insert(removed.kind, removed.config);
+        Ok(())
+    }
+
+    /// Adds a shown, docked instance of `kind`, started from [`Self::base_config`].
+    /// `at` is its position among the shown instances; `None` or past the end puts it last.
+    pub fn add(
+        &mut self,
+        mode: RowMode,
+        kind: VisualKind,
+        at: Option<usize>,
+    ) -> Result<InstanceId, RowRefusal> {
+        self.row(mode).check_room()?;
+        let config = self.base_config(mode, kind);
+        let id = self.new_id();
+        let row = self.row_mut(mode);
+        let index = row.slot_among_shown(at.unwrap_or(usize::MAX));
+        row.instances.insert(
+            index,
+            VisualInstance {
+                config,
+                ..VisualInstance::new(id, kind)
+            },
+        );
+        Ok(id)
     }
 
     /// Back to the default layout: each type once, in default order and widths, docked.
@@ -1141,5 +1275,292 @@ mod tests {
         assert_eq!(row.shown().count(), MAX_SHOWN_INSTANCES);
         let ids: Vec<_> = row.shown().map(|i| i.id.0).collect();
         assert_eq!(ids, (1..=8).collect::<Vec<_>>());
+    }
+
+    mod row_ops {
+        use super::*;
+
+        const MODE: RowMode = RowMode::Window;
+
+        /// A settings value whose window row holds `kinds` in order, each shown.
+        fn with_row(kinds: &[VisualKind]) -> VisualSettings {
+            let mut visuals = VisualSettings::default();
+            let instances = kinds
+                .iter()
+                .map(|&kind| VisualInstance::new(visuals.new_id(), kind))
+                .collect();
+            visuals.window = VisualRow { instances };
+            visuals
+        }
+
+        fn waveform_config(speed: f32) -> VisualConfig {
+            VisualConfig::Waveform(WaveformSettings {
+                scroll_speed: ScrollSpeed::must(speed),
+                ..Default::default()
+            })
+        }
+
+        fn id_at(visuals: &VisualSettings, index: usize) -> InstanceId {
+            visuals.window.instances[index].id
+        }
+
+        fn hide(visuals: &mut VisualSettings, index: usize) {
+            visuals.window.instances[index].enabled = false;
+        }
+
+        #[test]
+        fn duplicate_puts_a_shown_copy_right_after_the_original() {
+            let mut visuals = with_row(&[VisualKind::Waveform, VisualKind::Spectrum]);
+            let original = id_at(&visuals, 0);
+            {
+                let instance = visuals.window.instance_mut(original).unwrap();
+                instance.config = waveform_config(72.0);
+                instance.width = Some(WidthBasis::must(300.0));
+                instance.popout.popped_out = true;
+            }
+            let copy = visuals.duplicate(MODE, original).unwrap();
+
+            let row = &visuals.window;
+            assert_eq!(row.instances.len(), 3);
+            assert_eq!(row.instances[1].id, copy);
+            assert!(ids(row).iter().collect::<HashSet<_>>().len() == 3);
+            let (a, b) = (&row.instances[0], &row.instances[1]);
+            assert_eq!(b.kind, a.kind);
+            assert_eq!(b.config, a.config);
+            assert_eq!(b.width, a.width);
+            assert!(b.enabled);
+            assert!(!b.popout.popped_out);
+            assert_eq!(row.instances[2].kind, VisualKind::Spectrum);
+        }
+
+        #[test]
+        fn duplicate_refuses_past_eight_shown() {
+            let mut visuals = with_row(&[VisualKind::Spectrum; MAX_SHOWN_INSTANCES]);
+            let before = visuals.clone();
+            let id = id_at(&visuals, 3);
+            assert_eq!(visuals.duplicate(MODE, id), Err(RowRefusal::TooManyShown));
+            assert_eq!(visuals, before);
+        }
+
+        #[test]
+        fn duplicate_refuses_a_full_row() {
+            let mut visuals = with_row(&[VisualKind::Spectrum; MAX_ROW_INSTANCES]);
+            for index in 4..MAX_ROW_INSTANCES {
+                hide(&mut visuals, index);
+            }
+            let before = visuals.clone();
+            let id = id_at(&visuals, 0);
+            assert_eq!(visuals.duplicate(MODE, id), Err(RowRefusal::RowFull));
+            assert_eq!(visuals, before);
+        }
+
+        #[test]
+        fn duplicate_of_an_unknown_instance_is_refused() {
+            let mut visuals = with_row(&[VisualKind::Spectrum]);
+            assert_eq!(
+                visuals.duplicate(MODE, InstanceId(9999)),
+                Err(RowRefusal::UnknownInstance)
+            );
+        }
+
+        #[test]
+        fn remove_remembers_the_config_and_keeps_one_instance() {
+            let mut visuals = with_row(&[VisualKind::Waveform, VisualKind::Spectrum]);
+            let waveform = id_at(&visuals, 0);
+            visuals.window.instance_mut(waveform).unwrap().config = waveform_config(72.0);
+
+            assert_eq!(visuals.remove(MODE, waveform), Ok(()));
+            assert_eq!(visuals.window.instances.len(), 1);
+            assert_eq!(
+                visuals.last_settings.get(&VisualKind::Waveform),
+                Some(&waveform_config(72.0))
+            );
+
+            let last = id_at(&visuals, 0);
+            let before = visuals.clone();
+            assert_eq!(visuals.remove(MODE, last), Err(RowRefusal::LastInstance));
+            assert_eq!(visuals, before);
+        }
+
+        #[test]
+        fn remove_refuses_to_leave_no_shown_instance() {
+            let mut visuals = with_row(&[VisualKind::Waveform, VisualKind::Spectrum]);
+            hide(&mut visuals, 1);
+            let before = visuals.clone();
+            let shown = id_at(&visuals, 0);
+            assert_eq!(visuals.remove(MODE, shown), Err(RowRefusal::LastInstance));
+            assert_eq!(visuals, before);
+
+            // A hidden instance can go while one is still shown.
+            let hidden = id_at(&visuals, 1);
+            assert_eq!(visuals.remove(MODE, hidden), Ok(()));
+            assert_eq!(visuals.window.instances.len(), 1);
+        }
+
+        #[test]
+        fn remove_of_an_unknown_instance_is_refused() {
+            let mut visuals = with_row(&[VisualKind::Spectrum, VisualKind::Waveform]);
+            assert_eq!(
+                visuals.remove(MODE, InstanceId(9999)),
+                Err(RowRefusal::UnknownInstance)
+            );
+        }
+
+        #[test]
+        fn add_starts_from_the_best_known_config() {
+            // Default: nothing shown, hidden or remembered.
+            let mut visuals = with_row(&[VisualKind::Spectrum]);
+            let id = visuals.add(MODE, VisualKind::Waveform, None).unwrap();
+            let added = visuals.window.instance(id).unwrap();
+            assert_eq!(
+                added.config,
+                VisualConfig::default_for(VisualKind::Waveform)
+            );
+            assert!(added.enabled && added.width.is_none() && !added.popout.popped_out);
+
+            // Remembered beats default.
+            let mut visuals = with_row(&[VisualKind::Spectrum]);
+            visuals
+                .last_settings
+                .insert(VisualKind::Waveform, waveform_config(30.0));
+            let id = visuals.add(MODE, VisualKind::Waveform, None).unwrap();
+            assert_eq!(
+                visuals.window.instance(id).unwrap().config,
+                waveform_config(30.0)
+            );
+
+            // Hidden beats remembered.
+            let mut visuals = with_row(&[VisualKind::Waveform, VisualKind::Spectrum]);
+            visuals.window.instances[0].config = waveform_config(50.0);
+            hide(&mut visuals, 0);
+            visuals
+                .last_settings
+                .insert(VisualKind::Waveform, waveform_config(30.0));
+            let id = visuals.add(MODE, VisualKind::Waveform, None).unwrap();
+            assert_eq!(
+                visuals.window.instance(id).unwrap().config,
+                waveform_config(50.0)
+            );
+
+            // Shown beats hidden.
+            let mut visuals = with_row(&[
+                VisualKind::Waveform,
+                VisualKind::Waveform,
+                VisualKind::Spectrum,
+            ]);
+            visuals.window.instances[0].config = waveform_config(50.0);
+            visuals.window.instances[1].config = waveform_config(60.0);
+            hide(&mut visuals, 0);
+            let id = visuals.add(MODE, VisualKind::Waveform, None).unwrap();
+            assert_eq!(
+                visuals.window.instance(id).unwrap().config,
+                waveform_config(60.0)
+            );
+        }
+
+        #[test]
+        fn add_inserts_among_shown_instances() {
+            let kinds = [
+                VisualKind::Spectrum,
+                VisualKind::Loudness,
+                VisualKind::Stereometer,
+                VisualKind::Spectrogram,
+            ];
+            let build = || {
+                let mut visuals = with_row(&kinds);
+                hide(&mut visuals, 1);
+                visuals
+            };
+            let order = |visuals: &VisualSettings| -> Vec<VisualKind> {
+                visuals.window.instances.iter().map(|i| i.kind).collect()
+            };
+
+            // Before the 2nd shown instance (Stereometer), after the hidden Loudness.
+            let mut visuals = build();
+            visuals.add(MODE, VisualKind::Waveform, Some(1)).unwrap();
+            assert_eq!(
+                order(&visuals),
+                [
+                    VisualKind::Spectrum,
+                    VisualKind::Loudness,
+                    VisualKind::Waveform,
+                    VisualKind::Stereometer,
+                    VisualKind::Spectrogram
+                ]
+            );
+
+            // Position 0 goes first.
+            let mut visuals = build();
+            visuals.add(MODE, VisualKind::Waveform, Some(0)).unwrap();
+            assert_eq!(visuals.window.instances[0].kind, VisualKind::Waveform);
+
+            // None and past-the-end go after the last shown instance.
+            for at in [None, Some(3), Some(99)] {
+                let mut visuals = build();
+                visuals.add(MODE, VisualKind::Waveform, at).unwrap();
+                assert_eq!(visuals.window.instances[4].kind, VisualKind::Waveform);
+            }
+        }
+
+        #[test]
+        fn add_checks_too_many_shown_before_row_full_and_leaves_the_row_alone() {
+            let mut visuals = with_row(&[VisualKind::Spectrum; MAX_SHOWN_INSTANCES]);
+            let before = visuals.clone();
+            assert_eq!(
+                visuals.add(MODE, VisualKind::Waveform, None),
+                Err(RowRefusal::TooManyShown)
+            );
+            assert_eq!(visuals, before);
+
+            let mut visuals = with_row(&[VisualKind::Spectrum; MAX_ROW_INSTANCES]);
+            for index in 2..MAX_ROW_INSTANCES {
+                hide(&mut visuals, index);
+            }
+            let before = visuals.clone();
+            assert_eq!(
+                visuals.add(MODE, VisualKind::Waveform, None),
+                Err(RowRefusal::RowFull)
+            );
+            assert_eq!(visuals, before);
+        }
+
+        fn order_of(visuals: &VisualSettings) -> Vec<u32> {
+            ids(&visuals.window)
+        }
+
+        #[test]
+        fn move_shown_keeps_hidden_instances_in_place() {
+            // Row: A B(hidden) C D, shown order A C D.
+            let mut visuals = with_row(&[VisualKind::Spectrum; 4]);
+            hide(&mut visuals, 1);
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| id_at(&visuals, i).0);
+
+            // A to the end: B keeps its slot next to the shown neighbour it followed.
+            visuals.window.move_shown(InstanceId(a), 2);
+            assert_eq!(order_of(&visuals), [b, c, d, a]);
+
+            // Back to the front: ahead of the first shown instance, after the hidden B.
+            visuals.window.move_shown(InstanceId(a), 0);
+            assert_eq!(order_of(&visuals), [b, a, c, d]);
+
+            // Middle: D to position 1 goes before C.
+            visuals.window.move_shown(InstanceId(d), 1);
+            assert_eq!(order_of(&visuals), [b, a, d, c]);
+
+            // Past the end clamps to the last position.
+            visuals.window.move_shown(InstanceId(a), 99);
+            assert_eq!(order_of(&visuals), [b, d, c, a]);
+        }
+
+        #[test]
+        fn move_shown_ignores_unknown_and_hidden_instances() {
+            let mut visuals = with_row(&[VisualKind::Spectrum; 3]);
+            hide(&mut visuals, 1);
+            let before = visuals.clone();
+            let hidden = id_at(&visuals, 1);
+            visuals.window.move_shown(hidden, 0);
+            visuals.window.move_shown(InstanceId(9999), 0);
+            assert_eq!(visuals, before);
+        }
     }
 }
