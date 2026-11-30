@@ -340,9 +340,31 @@ impl UiApp {
         let Some(config) = self.config_window else {
             return open;
         };
+        // A page of the row on screen, asked for while the window edits the other row:
+        // the window goes back to the row on screen.
+        if let ConfigTab::Visual(id) = tab {
+            let mode = self.mode_in_use();
+            let edited = self.config_page.edited_mode();
+            let settings = self.settings_handle.borrow();
+            let visuals = &settings.data.visuals;
+            let on_screen = visuals.row(edited).instance(id).is_none()
+                && visuals.row(mode).instance(id).is_some();
+            drop(settings);
+            if on_screen {
+                self.config_page.set_edited_mode(mode);
+            }
+        }
         self.config_page.set_tab(tab);
         self.sync_visual_page(config);
         Task::batch([open, window::gain_focus(config)])
+    }
+
+    /// Shows `tab` in place of a visual page whose instance left the row edited.
+    pub(super) fn move_visual_page(&mut self, tab: ConfigTab) {
+        self.config_page.set_tab(tab);
+        if let Some(config) = self.config_window {
+            self.sync_visual_page(config);
+        }
     }
 
     /// Keeps the panel of the visual page shown, and only that one.

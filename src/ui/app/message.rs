@@ -1315,6 +1315,64 @@ mod instance_tests {
         assert_eq!(app.config_page.tab(), ConfigTab::General);
     }
 
+    #[test]
+    fn a_page_of_the_row_on_screen_opens_while_the_other_row_is_edited() {
+        let (_dir, mut app) = app(&rows_to_edit());
+        let edit_bar = Message::Config(ConfigMessage::EditRow(RowMode::Bar));
+        let general = ConfigMessage::TabSelected(ConfigTab::General);
+        let _ = update(&mut app, Message::Config(general));
+        let page = |app: &UiApp| {
+            let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
+            (app.config_page.tab(), panel, app.config_page.edited_mode())
+        };
+
+        // A copy made on screen opens on its page, in the row on screen.
+        let _ = update(&mut app, edit_bar.clone());
+        let duplicate = VisualsMessage::DuplicateRequested(InstanceId(1));
+        let _ = update(&mut app, Message::Visuals(duplicate));
+        let copy = InstanceId(row_ids(&app)[1]);
+        assert!(![1, 2, 3, 4].contains(&copy.0));
+        let opened = (ConfigTab::Visual(copy), Some(copy), RowMode::Window);
+        assert_eq!(page(&app), opened);
+
+        // The strip's Settings button too.
+        let _ = update(&mut app, edit_bar.clone());
+        let open = VisualsMessage::OpenSettings(InstanceId(2));
+        let _ = update(&mut app, Message::Visuals(open));
+        let opened = (
+            ConfigTab::Visual(InstanceId(2)),
+            Some(InstanceId(2)),
+            RowMode::Window,
+        );
+        assert_eq!(page(&app), opened);
+
+        // And the menu's "settings…" entry.
+        #[cfg(windows)]
+        {
+            use crate::ui::app::context_menu::MenuChoice;
+            let _ = update(&mut app, edit_bar.clone());
+            open_menu(&mut app, 1);
+            pick(&mut app, 1, MenuChoice::VisualSettings);
+            let opened = (
+                ConfigTab::Visual(InstanceId(1)),
+                Some(InstanceId(1)),
+                RowMode::Window,
+            );
+            assert_eq!(page(&app), opened);
+        }
+
+        // A page of the row edited stays in that row.
+        let _ = update(&mut app, edit_bar);
+        let other = ConfigMessage::TabSelected(ConfigTab::Visual(InstanceId(4)));
+        let _ = update(&mut app, Message::Config(other));
+        let opened = (
+            ConfigTab::Visual(InstanceId(4)),
+            Some(InstanceId(4)),
+            RowMode::Bar,
+        );
+        assert_eq!(page(&app), opened);
+    }
+
     fn row_ids(app: &UiApp) -> Vec<u32> {
         let settings = app.settings_handle.borrow();
         let row = settings.data.current_row();

@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 use super::{Message, UiApp};
-use crate::domain::visuals::RowMode;
-use crate::persistence::settings::{Snapshot, UiSettings};
+use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
+use crate::persistence::settings::{Snapshot, UiSettings, VisualRow};
 use crate::ui::config::ConfigTab;
 use crate::ui::settings::ActiveSettings;
 use iced::Task;
@@ -65,20 +65,14 @@ impl UiApp {
             return;
         };
         let edited = self.config_page.edited_mode();
-        let settings = self.settings_handle.borrow();
-        let visuals = &settings.data.visuals;
-        if visuals.row(edited).instance(id).is_some() {
-            return;
-        }
-        let kind = visuals.row(previous).instance(id).map(|i| i.kind);
-        let moved = kind.and_then(|kind| visuals.row(edited).first_of(kind));
-        let tab = moved.map_or(ConfigTab::General, |instance| {
-            ConfigTab::Visual(instance.id)
-        });
-        drop(settings);
-        self.config_page.set_tab(tab);
-        if let Some(config) = self.config_window {
-            self.sync_visual_page(config);
+        let moved = {
+            let settings = self.settings_handle.borrow();
+            let visuals = &settings.data.visuals;
+            let kind = visuals.row(previous).instance(id).map(|i| i.kind);
+            page_in_row(id, kind, visuals.row(edited))
+        };
+        if let Some(tab) = moved {
+            self.move_visual_page(tab);
         }
     }
 
@@ -92,24 +86,13 @@ impl UiApp {
         let row = new.settings.visuals.row(edited);
         // A page whose instance left the row edited (the mode changed) moves to the first
         // instance of its type there.
-        if let ConfigTab::Visual(id) = self.config_page.tab()
-            && row.instance(id).is_none()
-        {
-            let kind = old
-                .settings
-                .visuals
-                .row(previous)
-                .instance(id)
-                .map(|i| i.kind);
-            let moved = kind.and_then(|kind| row.first_of(kind));
-            let tab = moved.map_or(ConfigTab::General, |instance| {
-                ConfigTab::Visual(instance.id)
-            });
-            self.config_page.set_tab(tab);
-            if let Some(config) = self.config_window {
-                self.sync_visual_page(config);
+        if let ConfigTab::Visual(id) = self.config_page.tab() {
+            let previous = old.settings.visuals.row(previous);
+            let kind = previous.instance(id).map(|i| i.kind);
+            if let Some(tab) = page_in_row(id, kind, row) {
+                self.move_visual_page(tab);
+                return Task::none();
             }
-            return Task::none();
         }
         // A visual switched off keeps its page, where it can be switched back on.
         let Some((_, panel)) = &mut self.settings_window else {
@@ -134,4 +117,16 @@ impl UiApp {
         }
         Task::none()
     }
+}
+
+/// Where the page of instance `id`, of type `kind`, goes when the window edits `row`:
+/// nowhere while `row` has it, else to the first instance of its type there, or General.
+fn page_in_row(id: InstanceId, kind: Option<VisualKind>, row: &VisualRow) -> Option<ConfigTab> {
+    if row.instance(id).is_some() {
+        return None;
+    }
+    let moved = kind.and_then(|kind| row.first_of(kind));
+    Some(moved.map_or(ConfigTab::General, |instance| {
+        ConfigTab::Visual(instance.id)
+    }))
 }
