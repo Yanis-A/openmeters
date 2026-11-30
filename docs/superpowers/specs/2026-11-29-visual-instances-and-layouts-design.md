@@ -132,6 +132,62 @@ category may hold a few sober layouts for music in the background.
   own page. An "Add a visual" button under the list.
 - Pop-outs, drag to reorder and resize work per instance.
 
+#### Layout mode (decided with the user, 2026-11-30)
+
+Moving and resizing blocks is where apps feel buggy; the user wants it
+comfortable and never accidental.
+
+- **Locked by default.** Outside layout mode the row cannot be moved or
+  resized at all (today's always-active dividers go), so a click on a
+  visual is only ever the visual's own (spectrogram crosshair, loudness
+  double click…).
+- **Layout mode** is toggled with **Ctrl+L** *(my call: Alt is taken by
+  Alt + drag for borderless windows)* or "Edit layout" in the right-click
+  menu; **Done**, Escape or Ctrl+L again leave it. It works the same in the
+  bar and the window.
+- In layout mode each block shows a title strip: a grip, its name
+  ("Spectrum 2"), and Duplicate, Settings and Remove buttons. In a very low
+  bar the strip shrinks to a row of icons laid over the block, so it fits
+  down to the 24 px minimum bar height.
+- **Moving**: press the grip and drag; a translucent copy follows the
+  pointer and a bright insertion bar shows exactly where the block will
+  land. Nothing moves until the drop, and settings are written once, at the
+  drop. Escape, or the pointer leaving the window, cancels and puts
+  everything back.
+- **Adding**: an "+ Add" button opens the visual types; drag one to its
+  place (same insertion bar), or click to add it at the end. Duplicate puts
+  the copy right of the original and opens its settings at what tells
+  copies apart.
+- **Resizing**: dividers are drawn with a handle; while dragging, the
+  shares show as percentages and the divider snaps to clean splits (half,
+  third, quarter, equal widths), with **Shift** held to drag freely
+  *(my call)*. A double click on a divider makes its two neighbours equal.
+  Escape cancels the drag.
+- **Ctrl+Z** undoes the last layout change made in layout mode *(my call:
+  a short undo history of the row, in memory)*.
+
+#### How blocks share the width (decided with the user, 2026-11-30)
+
+The convention of pro metering apps: the row always fills 100 % of its
+width, and each visual decides how it uses its space.
+
+- Stretchy visuals (spectrogram, spectrum, waveform, oscilloscope) use all
+  the width they get.
+- Visuals with a shape of their own have a **largest useful width**: the
+  stereometer about 1.5 × its height, so the diamond and its correlation
+  meter stay together; loudness a fixed width that depends on how many
+  bars it shows *(exact values: builder's call, from the drawing code)*.
+- Width a visual cannot use goes to its stretchy neighbours. When no
+  neighbour can take it (a stereometer alone), the block still fills the
+  row but its visual is drawn at its useful width, centred, with the
+  background extending around it.
+- Resizing stops at a visual's largest useful width, like a column with a
+  maximum width.
+- The same rules apply to the bar and the window; widths are shares, not
+  pixels, so each row adapts to its space.
+- "Empty" spacer blocks were considered and set aside: the rules above
+  cover centring a lone visual without them.
+
 ### 3. Layout presets
 
 - A layout: name, category, `fits` (bar, window or both), and a list of
