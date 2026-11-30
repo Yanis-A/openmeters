@@ -9,6 +9,7 @@ use iced::advanced::text::{self as core_text, Renderer as _};
 use iced::advanced::widget::{self, tree::Tree};
 use iced::advanced::{Layout, Renderer as _, Shell, Widget, layout, mouse};
 use iced::{Color, Element, Event, Length, Point, Rectangle, Size, keyboard};
+use std::time::{Duration, Instant};
 
 use crate::domain::visuals::InstanceId;
 use crate::util::color::with_alpha;
@@ -32,13 +33,52 @@ const INSERTION_BAR_WIDTH: f32 = 4.0;
 const DRAG_THRESHOLD: f32 = 4.0;
 const NAME_TEXT_SIZE: f32 = 11.0;
 const GHOST_TEXT_SIZE: f32 = 13.0;
+/// A divider within this many px of a clean split lands on it, unless Shift is held.
+const SNAP_DISTANCE: f32 = 8.0;
+/// Two presses on one divider this close together make a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// The fractions of two neighbours' combined width a divider snaps to.
+const SNAP_FRACTIONS: [f32; 5] = [1.0 / 2.0, 1.0 / 3.0, 2.0 / 3.0, 1.0 / 4.0, 3.0 / 4.0];
+/// The pill drawn on each divider in layout mode.
+const HANDLE_WIDTH: f32 = 3.0;
+const HANDLE_HEIGHT: f32 = 24.0;
+const HANDLE_INSET: f32 = 4.0;
+/// The two neighbours' shares, shown while a divider is dragged.
+const SHARE_TEXT_SIZE: f32 = 11.0;
+const SHARE_HEIGHT: f32 = 18.0;
+const SHARE_INSET: f32 = 4.0;
 
 struct ResizeState {
     divider: usize,
     origin_x: f32,
     start: Vec<f32>,
-    min: Vec<f32>,
+    // The widths the left neighbour may take, from both neighbours' minimums and maximums.
+    range: (f32, f32),
     current: Vec<f32>,
+    // The pointer's last x, so a change of Shift re-snaps where it stands.
+    x: f32,
+    // Moved past the drag threshold: this press is no half of a double click.
+    dragged: bool,
+}
+
+impl ResizeState {
+    /// Follows the pointer at `x`, snapping unless `free`; whether the widths changed.
+    fn follow(&mut self, x: f32, free: bool) -> bool {
+        self.x = x;
+        self.dragged |= (x - self.origin_x).abs() > DRAG_THRESHOLD;
+        let d = self.divider;
+        let (Some(&left), Some(&right)) = (self.start.get(d), self.start.get(d + 1)) else {
+            return false;
+        };
+        let proposed = left + (x - self.origin_x);
+        let next_left = snap_split(left, right, proposed, &self.start, free, self.range);
+        let next = with_split(&self.start, d, next_left);
+        if widths_equal(&next, &self.current) {
+            return false;
+        }
+        self.current = next;
+        true
+    }
 }
 
 /// A block picked up by its grip. Nothing moves until it is dropped.
@@ -72,6 +112,11 @@ struct Interaction {
     cursor_over: Option<Pane>,
     // Panes can change under a still cursor, so the next move reports the hover again.
     panes: Vec<Pane>,
+    // Shift held drags a divider freely.
+    modifiers: keyboard::Modifiers,
+    // The divider last pressed without a drag, and when: the first half of a double click.
+    last_click: Option<(usize, Instant)>,
+    hovered_divider: Option<usize>,
 }
 
 impl Interaction {
@@ -287,6 +332,98 @@ fn insertion_x(bounds: &[Rectangle], from: usize, to: usize) -> Option<f32> {
     }
 }
 
+/// The widths the left of two neighbours sharing `pair` px may take, each given as
+/// `(min, max)` with no maximum meaning unbounded. When the limits cannot all hold, the
+/// middle of the empty range, kept within the pair.
+fn split_range(left: (f32, Option<f32>), right: (f32, Option<f32>), pair: f32) -> (f32, f32) {
+    let (min_left, max_left) = (left.0, left.1.unwrap_or(f32::INFINITY));
+    let (min_right, max_right) = (right.0, right.1.unwrap_or(f32::INFINITY));
+    let low = min_left.max(pair - max_right);
+    let high = max_left.min(pair - min_right);
+    if low <= high {
+        return (low, high);
+    }
+    let middle = ((low + high) / 2.0).clamp(0.0, pair.max(0.0));
+    (middle, middle)
+}
+
+/// Where the divider between blocks `left` and `right` px wide goes when the pointer
+/// asks for `proposed_left`: onto the nearest clean split within [`SNAP_DISTANCE`] (a
+/// half, third or quarter of the pair, or the width every block in `all` would have if
+/// equal), unless `free`. Only splits inside `range` count, and the result stays in it.
+fn snap_split(
+    left: f32,
+    right: f32,
+    proposed_left: f32,
+    all: &[f32],
+    free: bool,
+    range: (f32, f32),
+) -> f32 {
+    let clamp = |width: f32| width.max(range.0).min(range.1);
+    if free {
+        return clamp(proposed_left);
+    }
+    let pair = left + right;
+    let equal = (!all.is_empty()).then(|| all.iter().sum::<f32>() / all.len() as f32);
+    let targets = SNAP_FRACTIONS.iter().map(|f| f * pair).chain(equal);
+    targets
+        .filter(|&target| target >= range.0 - EPS && target <= range.1 + EPS)
+        .map(|target| (target, (target - proposed_left).abs()))
+        .filter(|&(_, distance)| distance <= SNAP_DISTANCE)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or_else(|| clamp(proposed_left), |(target, _)| clamp(target))
+}
+
+/// `widths` with the divider after block `divider` moved so that block is `left` wide;
+/// its right neighbour takes the rest of their pair.
+fn with_split(widths: &[f32], divider: usize, left: f32) -> Vec<f32> {
+    let mut next = widths.to_vec();
+    if let [a, b, ..] = &mut next[divider.min(widths.len())..] {
+        let pair = *a + *b;
+        *a = left;
+        *b = pair - left;
+    }
+    next
+}
+
+/// Whether a press on `divider` at `now` completes a double click begun by `last`.
+fn is_double_click(last: Option<(usize, Instant)>, divider: usize, now: Instant) -> bool {
+    last.is_some_and(|(last, at)| {
+        last == divider && now.saturating_duration_since(at) <= DOUBLE_CLICK
+    })
+}
+
+/// Two neighbours' widths as whole percentages of a row `total` px wide.
+fn share_label(left: f32, right: f32, total: f32) -> String {
+    let percent = |width: f32| {
+        if total > EPS {
+            (width / total * 100.0).round().max(0.0) as u32
+        } else {
+            0
+        }
+    };
+    format!("{} % · {} %", percent(left), percent(right))
+}
+
+/// Where the share label `text` sits for a divider at `x`: centred on it at the top of
+/// `grid`, and inside it.
+fn share_label_rect(grid: Rectangle, x: f32, text: &str) -> Rectangle {
+    let width = (text.chars().count() as f32 * SHARE_TEXT_SIZE * 0.6 + 12.0).min(grid.width);
+    let height = SHARE_HEIGHT.min(grid.height);
+    let left = (x - width / 2.0).clamp(grid.x, grid.x + grid.width - width);
+    let top = grid.y + SHARE_INSET.min((grid.height - height) / 2.0).max(0.0);
+    Rectangle::new(Point::new(left, top), Size::new(width, height))
+}
+
+/// The pill on a divider at `x`, centred on it; it shrinks in a low grid.
+fn handle_rect(grid: Rectangle, x: f32) -> Rectangle {
+    let height = HANDLE_HEIGHT.min(grid.height - 2.0 * HANDLE_INSET).max(0.0);
+    Rectangle::new(
+        Point::new(x - HANDLE_WIDTH / 2.0, grid.center_y() - height / 2.0),
+        Size::new(HANDLE_WIDTH, height),
+    )
+}
+
 pub struct PaneGrid<'a, Message> {
     entries: Vec<(Pane, Content<'a, Message>)>,
     editing: Option<Editing<Message>>,
@@ -372,6 +509,33 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             (content.min_width, content.basis_width, max)
         })
     }
+
+    /// The widths the block left of `divider` may take in a row of `widths`, `height`
+    /// tall: neither neighbour below its minimum nor past its largest useful width.
+    fn divider_range(&self, widths: &[f32], height: f32, divider: usize) -> (f32, f32) {
+        let mins = fit_mins(self.min_widths(), widths.iter().sum());
+        let limits = |i: usize| {
+            let min = mins.get(i).copied().unwrap_or(0.0);
+            let max = (self.entries.get(i))
+                .and_then(|(_, content)| content.max_width)
+                .map(|cap| finite_nonnegative(cap.resolve(height)).max(min));
+            (min, max)
+        };
+        let pair = widths.get(divider).copied().unwrap_or(0.0)
+            + widths.get(divider + 1).copied().unwrap_or(0.0);
+        split_range(limits(divider), limits(divider + 1), pair)
+    }
+
+    fn resize_message(&self, widths: &[f32]) -> Option<Message> {
+        let editing = self.editing.as_ref()?;
+        let widths = self
+            .entries
+            .iter()
+            .map(|(pane, _)| *pane)
+            .zip(widths.iter().copied())
+            .collect();
+        Some((editing.on_resize)(widths))
+    }
 }
 
 impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid<'_, Message> {
@@ -392,10 +556,12 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             interaction.cursor_over = None;
             // A gesture over blocks that changed under it would act on the wrong ones.
             interaction.gesture = Gesture::Idle;
+            interaction.last_click = None;
         }
         // Leaving layout mode ends any gesture; nothing is published.
         if self.editing.is_none() {
             interaction.gesture = Gesture::Idle;
+            interaction.last_click = None;
         }
         tree.diff_children_custom(
             &self.entries,
@@ -479,12 +645,13 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
 
     crate::macros::widget_method!(update Message; this; tree, event, layout, cursor, renderer, clipboard, shell, viewport => {
         let interaction = tree.state.downcast_mut::<Interaction>();
+        Self::track_modifiers(interaction, event, shell);
         if this.cancel_on_escape(interaction, event, shell) {
             return;
         }
         if let Event::Mouse(event) = event
             && (this.update_resize(interaction, event, shell)
-                || this.update_interaction(interaction, event, layout, cursor, shell))
+                || this.update_interaction(interaction, event, layout, cursor, Instant::now(), shell))
         {
             return;
         }
@@ -670,6 +837,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         match std::mem::take(&mut interaction.gesture) {
             Gesture::Idle => return false,
             Gesture::Resizing(resizing) => {
+                interaction.last_click = None;
                 if !widths_equal(&resizing.current, &resizing.start) {
                     shell.invalidate_layout();
                 }
@@ -679,6 +847,25 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         shell.request_redraw();
         shell.capture_event();
         true
+    }
+
+    /// Keeps track of Shift; a divider being dragged re-snaps where it stands when it
+    /// changes. The event stays everyone's.
+    fn track_modifiers(
+        interaction: &mut Interaction,
+        event: &Event,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event else {
+            return;
+        };
+        interaction.modifiers = *modifiers;
+        if let Gesture::Resizing(resizing) = &mut interaction.gesture
+            && resizing.follow(resizing.x, modifiers.shift())
+        {
+            shell.invalidate_layout();
+            shell.request_redraw();
+        }
     }
 
     /// A right press the visual left alone opens its block's menu. The whole slot
@@ -726,6 +913,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         event: &mouse::Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
+        now: Instant,
         shell: &mut Shell<'_, Message>,
     ) -> bool {
         match &mut interaction.gesture {
@@ -783,7 +971,17 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
 
         let (left, right) = match event {
             mouse::Event::CursorLeft => {
+                interaction.hovered_divider = None;
                 self.hover(interaction, None, shell);
+                return false;
+            }
+            mouse::Event::CursorMoved { position } => {
+                // A divider's handle brightens under the pointer.
+                let divider = self.divider_at(layout, *position);
+                if interaction.hovered_divider != divider {
+                    interaction.hovered_divider = divider;
+                    shell.request_redraw();
+                }
                 return false;
             }
             mouse::Event::ButtonPressed(mouse::Button::Left) => (true, false),
@@ -829,13 +1027,31 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                 .children()
                 .map(|c| c.bounds().width.max(0.0))
                 .collect();
-            interaction.gesture = Gesture::Resizing(ResizeState {
-                divider,
-                origin_x: position.x,
-                min: fit_mins(self.min_widths(), start.iter().sum()),
-                current: start.clone(),
-                start,
-            });
+            let range = self.divider_range(&start, layout.bounds().height, divider);
+            if is_double_click(interaction.last_click, divider, now) {
+                // The two neighbours become equal, at once; this press starts no resize.
+                interaction.last_click = None;
+                let pair: f32 = start.iter().skip(divider).take(2).sum();
+                let left = (pair / 2.0).max(range.0).min(range.1);
+                let equal = with_split(&start, divider, left);
+                if !widths_equal(&equal, &start)
+                    && let Some(message) = self.resize_message(&equal)
+                {
+                    shell.publish(message);
+                    shell.invalidate_layout();
+                }
+            } else {
+                interaction.last_click = Some((divider, now));
+                interaction.gesture = Gesture::Resizing(ResizeState {
+                    divider,
+                    origin_x: position.x,
+                    range,
+                    current: start.clone(),
+                    start,
+                    x: position.x,
+                    dragged: false,
+                });
+            }
             shell.capture_event();
             shell.request_redraw();
             return true;
@@ -860,30 +1076,21 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
 
         match event {
             mouse::Event::CursorMoved { position } => {
-                let next = resize_widths(
-                    &resizing.start,
-                    &resizing.min,
-                    resizing.divider,
-                    position.x - resizing.origin_x,
-                );
-                if !widths_equal(&next, &resizing.current) {
-                    resizing.current = next;
+                if resizing.follow(position.x, interaction.modifiers.shift()) {
                     shell.invalidate_layout();
                     shell.request_redraw();
                 }
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                if !widths_equal(&resizing.current, &resizing.start) {
-                    let widths = self
-                        .entries
-                        .iter()
-                        .map(|(pane, _)| *pane)
-                        .zip(resizing.current.iter().copied())
-                        .collect();
-                    if let Some(editing) = &self.editing {
-                        shell.publish((editing.on_resize)(widths));
-                    }
+                // Settings are written once, here, and only for a real change.
+                if !widths_equal(&resizing.current, &resizing.start)
+                    && let Some(message) = self.resize_message(&resizing.current)
+                {
+                    shell.publish(message);
                     shell.invalidate_layout();
+                }
+                if resizing.dragged {
+                    interaction.last_click = None;
                 }
                 interaction.gesture = Gesture::Idle;
                 shell.request_redraw();
@@ -892,6 +1099,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                 if !widths_equal(&resizing.current, &resizing.start) {
                     shell.invalidate_layout();
                 }
+                interaction.last_click = None;
                 interaction.gesture = Gesture::Idle;
                 self.hover(interaction, None, shell);
                 shell.request_redraw();
@@ -961,12 +1169,52 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             }
         }
 
-        if let Some(r) = interaction.resizing()
+        let resizing = interaction.resizing();
+        if let Some(r) = resizing
             && let Some(child) = bounds.get(r.divider)
         {
             let x = child.x + child.width - 1.0;
             let divider = Rectangle::new(Point::new(x, grid.y), Size::new(2.0, grid.height));
             fill_rect(renderer, divider, with_alpha(accent, 0.75));
+        }
+        // A handle on every divider; the one under the pointer or held is lit.
+        let hot = match interaction.gesture {
+            Gesture::Resizing(ref r) => Some(r.divider),
+            Gesture::Idle => interaction.hovered_divider,
+            Gesture::Pressing { .. } | Gesture::Dragging(_) => None,
+        };
+        for (i, slot) in bounds
+            .iter()
+            .take(bounds.len().saturating_sub(1))
+            .enumerate()
+        {
+            let handle = handle_rect(grid, slot.x + slot.width);
+            if handle.height <= 0.0 {
+                continue;
+            }
+            let color = if hot == Some(i) {
+                with_alpha(accent, 0.95)
+            } else {
+                with_alpha(text, 0.4)
+            };
+            let radius = iced::border::rounded(HANDLE_WIDTH / 2.0);
+            fill_bordered_rect(renderer, handle, color, radius, false);
+        }
+        if let Some(r) = resizing
+            && let (Some(&left), Some(&right)) =
+                (r.current.get(r.divider), r.current.get(r.divider + 1))
+            && let Some(child) = bounds.get(r.divider)
+        {
+            // Above the strips' labels.
+            renderer.with_layer(grid, |renderer| {
+                let share = share_label(left, right, r.current.iter().sum());
+                let rect = share_label_rect(grid, child.x + child.width, &share);
+                let border = iced::border::color(with_alpha(accent, 0.85))
+                    .width(1.0)
+                    .rounded(3.0);
+                fill_bordered_rect(renderer, rect, with_alpha(background, 0.92), border, true);
+                fill_label(renderer, &share, SHARE_TEXT_SIZE, rect, true, text);
+            });
         }
 
         let Some((from, drag)) = drag else {
@@ -1006,6 +1254,8 @@ pub(crate) struct GridDriver<Message: 'static> {
     interaction: Interaction,
     messages: Vec<Message>,
     cursor: Point,
+    // The clock the driver hands the grid; tests move it on.
+    now: Instant,
 }
 
 #[cfg(test)]
@@ -1052,6 +1302,7 @@ impl<Message: 'static> GridDriver<Message> {
             },
             messages: Vec::new(),
             cursor: Point::ORIGIN,
+            now: Instant::now(),
         }
     }
 
@@ -1077,6 +1328,7 @@ impl<Message: 'static> GridDriver<Message> {
                 &event,
                 layout,
                 cursor,
+                self.now,
                 &mut shell,
             )
     }
@@ -1130,6 +1382,47 @@ impl<Message: 'static> GridDriver<Message> {
 
     pub(crate) fn dragging(&self) -> bool {
         matches!(self.interaction.gesture, Gesture::Dragging(_))
+    }
+
+    /// Gives each block a minimum and a largest useful width.
+    pub(crate) fn with_limits(mut self, limits: &[(f32, Option<WidthCap>)]) -> Self {
+        for ((_, content), &(min, max)) in self.grid.entries.iter_mut().zip(limits) {
+            content.min_width = min;
+            content.max_width = max;
+        }
+        self
+    }
+
+    /// On divider `i`, below the strips.
+    pub(crate) fn divider(&self, i: usize) -> Point {
+        let layout = Layout::new(&self.node);
+        let slot = layout.children().nth(i).expect("a block").bounds();
+        Point::new(slot.x + slot.width, slot.y + slot.height * 0.6)
+    }
+
+    pub(crate) fn wait(&mut self, time: Duration) {
+        self.now += time;
+    }
+
+    /// Shift pressed or let go.
+    pub(crate) fn shift(&mut self, held: bool) {
+        let modifiers = if held {
+            keyboard::Modifiers::SHIFT
+        } else {
+            keyboard::Modifiers::empty()
+        };
+        let event = Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers));
+        let mut shell = Shell::new(&mut self.messages);
+        PaneGrid::track_modifiers(&mut self.interaction, &event, &mut shell);
+    }
+
+    pub(crate) fn resizing(&self) -> bool {
+        self.interaction.resizing().is_some()
+    }
+
+    /// The widths the row shows while a divider is dragged.
+    pub(crate) fn resize_widths(&self) -> Option<&[f32]> {
+        Some(&self.interaction.resizing()?.current)
     }
 
     /// Everything published so far.
@@ -1277,38 +1570,6 @@ fn widths_equal(a: &[f32], b: &[f32]) -> bool {
     std::iter::zip(a, b).all(|(a, b)| (a - b).abs() <= EPS)
 }
 
-fn resize_widths(start: &[f32], min: &[f32], divider: usize, delta: f32) -> Vec<f32> {
-    if delta.abs() <= EPS {
-        return start.to_vec();
-    }
-    let mut widths = start.to_vec();
-    if delta > 0.0 {
-        transfer_width(&mut widths, min, divider, divider + 1..start.len(), delta);
-    } else {
-        transfer_width(&mut widths, min, divider + 1, (0..=divider).rev(), -delta);
-    }
-    fit_sum(widths, start.iter().sum())
-}
-
-fn transfer_width(
-    widths: &mut [f32],
-    min: &[f32],
-    grow: usize,
-    shrink: impl Iterator<Item = usize> + Clone,
-    requested: f32,
-) {
-    let mut amount = requested.min(shrink.clone().map(|i| (widths[i] - min[i]).max(0.0)).sum());
-    widths[grow] += amount;
-    for i in shrink {
-        let taken = (widths[i] - min[i]).max(0.0).min(amount);
-        widths[i] -= taken;
-        amount -= taken;
-        if amount <= EPS {
-            break;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,6 +1687,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Test {
         Dropped(Pane, usize),
+        Resized(ResizeWidths),
         Hovered,
         Other,
     }
@@ -1433,7 +1695,7 @@ mod tests {
     fn editing() -> Editing<Test> {
         Editing {
             on_drop: Test::Dropped,
-            on_resize: |_| Test::Other,
+            on_resize: Test::Resized,
             on_duplicate: |_| Test::Other,
             on_settings: |_| Test::Other,
             on_remove: |_| Test::Other,
@@ -1578,11 +1840,250 @@ mod tests {
         assert!(strip.name.is_some());
     }
 
+    const OPEN: (f32, f32) = (0.0, f32::INFINITY);
+
+    fn resized(widths: &[f32]) -> Test {
+        Test::Resized(PANES.iter().copied().zip(widths.iter().copied()).collect())
+    }
+
+    fn three_blocks() -> GridDriver<Test> {
+        GridDriver::new(
+            &PANES[..3],
+            &[100.0, 200.0, 300.0],
+            100.0,
+            Some(editing()),
+            |_| Test::Hovered,
+        )
+    }
+
     #[test]
-    fn resize_widths_takes_from_nearest_pane_first() {
+    fn splits_snap_to_halves_thirds_and_quarters() {
+        let all = [300.0, 300.0];
+        let range = (0.0, 600.0);
+        assert_eq!(snap_split(300.0, 300.0, 297.0, &all, false, range), 300.0);
+        assert_eq!(snap_split(300.0, 300.0, 203.0, &all, false, range), 200.0);
+        assert_eq!(snap_split(300.0, 300.0, 152.0, &all, false, range), 150.0);
+        assert_eq!(snap_split(300.0, 300.0, 445.0, &all, false, range), 450.0);
+        // Too far from every target: the pointer wins.
+        assert_eq!(snap_split(300.0, 300.0, 260.0, &all, false, range), 260.0);
+        // Equal widths of every block shown: 400 of 1200 here.
+        let all = [100.0, 400.0, 700.0];
+        assert_eq!(snap_split(400.0, 700.0, 395.0, &all, false, OPEN), 400.0);
+
+        // Through the grid: blocks of 100 and 200 share 300, so 146 snaps to the half.
+        let mut grid = three_blocks();
+        assert!(grid.press(grid.divider(0)));
+        assert!(grid.resizing());
+        grid.move_to(Point::new(146.0, 60.0));
+        assert_eq!(grid.resize_widths(), Some(&[150.0, 150.0, 300.0][..]));
+        assert_eq!(grid.drops(), [], "nothing is published while moving");
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[150.0, 150.0, 300.0])]);
+    }
+
+    #[test]
+    fn shift_drags_freely() {
+        let all = [300.0, 300.0];
         assert_eq!(
-            resize_widths(&[200.0, 300.0, 500.0], &[100.0, 250.0, 100.0], 0, 200.0),
-            [400.0, 250.0, 350.0],
+            snap_split(300.0, 300.0, 297.0, &all, true, (0.0, 600.0)),
+            297.0
         );
+        // Free, yet still held by the blocks' limits.
+        assert_eq!(
+            snap_split(300.0, 300.0, 590.0, &all, true, (50.0, 550.0)),
+            550.0
+        );
+
+        let mut grid = three_blocks();
+        grid.shift(true);
+        grid.press(grid.divider(0));
+        grid.move_to(Point::new(146.0, 60.0));
+        assert_eq!(grid.resize_widths(), Some(&[146.0, 154.0, 300.0][..]));
+        // Letting go of Shift snaps again without moving the pointer.
+        grid.shift(false);
+        assert_eq!(grid.resize_widths(), Some(&[150.0, 150.0, 300.0][..]));
+        grid.shift(true);
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[146.0, 154.0, 300.0])]);
+    }
+
+    #[test]
+    fn snapping_respects_minimums_and_useful_widths() {
+        // A stereometer useful up to 150 next to a spectrogram, sharing 600.
+        let range = split_range((60.0, Some(150.0)), (120.0, None), 600.0);
+        assert_eq!(range, (60.0, 150.0));
+        let all = [150.0, 450.0];
+        assert_eq!(snap_split(150.0, 450.0, 300.0, &all, false, range), 150.0);
+        assert_eq!(snap_split(150.0, 450.0, 300.0, &all, true, range), 150.0);
+        // A target outside the range does not pull: 148 is 2 px from 150 = 1/4 of 600,
+        // but nothing past 145 is allowed.
+        let range = split_range((0.0, Some(145.0)), (0.0, None), 600.0);
+        assert_eq!(snap_split(140.0, 460.0, 148.0, &all, false, range), 145.0);
+        // The right block's minimum holds the left one back.
+        let range = split_range((0.0, None), (400.0, None), 600.0);
+        assert_eq!(snap_split(300.0, 300.0, 297.0, &all, false, range), 200.0);
+    }
+
+    #[test]
+    fn the_split_range_holds_both_blocks_between_min_and_max() {
+        assert_eq!(split_range((0.0, None), (0.0, None), 600.0), (0.0, 600.0));
+        assert_eq!(
+            split_range((100.0, None), (200.0, None), 600.0),
+            (100.0, 400.0)
+        );
+        // The right block's maximum sets the left one's least width.
+        assert_eq!(
+            split_range((100.0, None), (50.0, Some(150.0)), 600.0),
+            (450.0, 550.0)
+        );
+        // Two capped blocks that cannot fill the pair: the middle of the empty range.
+        assert_eq!(
+            split_range((0.0, Some(100.0)), (0.0, Some(200.0)), 600.0),
+            (250.0, 250.0)
+        );
+        // Minimums that overflow the pair: the middle, within the pair.
+        assert_eq!(
+            split_range((400.0, None), (400.0, None), 600.0),
+            (300.0, 300.0)
+        );
+        assert_eq!(
+            split_range((900.0, None), (0.0, Some(0.0)), 600.0),
+            (600.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn a_resize_stops_at_a_capped_blocks_useful_width() {
+        // A stereometer (1.5 × 100 px) left of a stretchy block.
+        let mut grid =
+            GridDriver::new(&PANES[..2], &[100.0, 500.0], 100.0, Some(editing()), |_| {
+                Test::Hovered
+            })
+            .with_limits(&[(60.0, Some(WidthCap::PerHeight(1.5))), (120.0, None)]);
+        assert!(grid.press(grid.divider(0)));
+        for x in [140.0, 200.0, 320.0, 450.0] {
+            grid.move_to(Point::new(x, 60.0));
+            assert_eq!(grid.drops(), []);
+        }
+        assert_eq!(grid.resize_widths(), Some(&[150.0, 450.0][..]));
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[150.0, 450.0])]);
+
+        // At its cap already, pushing further changes nothing and publishes nothing.
+        let mut grid =
+            GridDriver::new(&PANES[..2], &[150.0, 450.0], 100.0, Some(editing()), |_| {
+                Test::Hovered
+            })
+            .with_limits(&[(60.0, Some(WidthCap::PerHeight(1.5))), (120.0, None)]);
+        grid.press(grid.divider(0));
+        grid.move_to(Point::new(400.0, 60.0));
+        grid.release();
+        assert_eq!(grid.drops(), []);
+    }
+
+    #[test]
+    fn a_double_click_equalizes_the_two_neighbours() {
+        let t0 = Instant::now();
+        assert!(is_double_click(
+            Some((1, t0)),
+            1,
+            t0 + Duration::from_millis(399)
+        ));
+        assert!(!is_double_click(
+            Some((1, t0)),
+            1,
+            t0 + Duration::from_millis(401)
+        ));
+        assert!(!is_double_click(
+            Some((0, t0)),
+            1,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(!is_double_click(None, 1, t0));
+
+        let mut grid = three_blocks();
+        let divider = grid.divider(0);
+        assert!(grid.press(divider));
+        grid.release();
+        assert_eq!(grid.drops(), [], "a single click changes nothing");
+        grid.wait(Duration::from_millis(200));
+        assert!(grid.press(divider), "the second press is the grid's");
+        assert!(!grid.resizing(), "and starts no resize of its own");
+        grid.move_to(Point::new(divider.x + 30.0, 60.0));
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[150.0, 150.0, 300.0])]);
+
+        // Too slow: two single clicks.
+        let mut grid = three_blocks();
+        grid.press(divider);
+        grid.release();
+        grid.wait(Duration::from_millis(500));
+        grid.press(divider);
+        grid.release();
+        assert_eq!(grid.drops(), []);
+
+        // A drag between the presses makes no double click.
+        let mut grid = three_blocks();
+        grid.press(divider);
+        grid.move_to(Point::new(130.0, 60.0));
+        grid.release();
+        grid.wait(Duration::from_millis(100));
+        grid.press(divider);
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[130.0, 170.0, 300.0])]);
+
+        // Equal already: nothing to publish.
+        let mut grid =
+            GridDriver::new(&PANES[..2], &[300.0, 300.0], 100.0, Some(editing()), |_| {
+                Test::Hovered
+            });
+        for _ in 0..2 {
+            grid.press(grid.divider(0));
+            grid.release();
+        }
+        assert_eq!(grid.drops(), []);
+    }
+
+    #[test]
+    fn escape_cancels_a_resize() {
+        let mut grid = three_blocks();
+        grid.press(grid.divider(0));
+        grid.move_to(Point::new(170.0, 60.0));
+        assert_eq!(grid.resize_widths(), Some(&[170.0, 130.0, 300.0][..]));
+        assert!(grid.escape(), "Escape is the grid's while it resizes");
+        assert!(!grid.resizing());
+        assert_eq!(
+            grid.resize_widths(),
+            None,
+            "the row goes back to its widths"
+        );
+        grid.move_to(Point::new(200.0, 60.0));
+        grid.release();
+        assert_eq!(grid.drops(), []);
+        assert!(!grid.escape(), "with nothing running, Escape is the app's");
+        // A cancelled press is not half of a double click either.
+        grid.press(grid.divider(0));
+        grid.release();
+        assert_eq!(grid.drops(), []);
+    }
+
+    #[test]
+    fn the_share_label_shows_whole_percentages_of_the_row() {
+        assert_eq!(share_label(300.0, 300.0, 600.0), "50 % · 50 %");
+        assert_eq!(share_label(100.0, 200.0, 600.0), "17 % · 33 %");
+        assert_eq!(share_label(0.0, 0.0, 0.0), "0 % · 0 %");
+        // Near either edge of the grid, the label stays inside it.
+        let grid = Rectangle::new(Point::new(10.0, 0.0), Size::new(600.0, 100.0));
+        for x in [10.0, 300.0, 610.0] {
+            let rect = share_label_rect(grid, x, &share_label(1.0, 1.0, 2.0));
+            assert!(rect.x >= grid.x && rect.x + rect.width <= grid.x + grid.width + EPS);
+            assert!(rect.y >= grid.y && rect.y + rect.height <= grid.y + grid.height);
+        }
+        let low = Rectangle::new(Point::ORIGIN, Size::new(600.0, 12.0));
+        let rect = share_label_rect(low, 300.0, "50 % · 50 %");
+        assert!(rect.y >= 0.0 && rect.y + rect.height <= 12.0);
+        // The handle fits a low bar too.
+        assert!(handle_rect(low, 300.0).height <= 12.0);
+        assert_eq!(handle_rect(grid, 300.0).height, HANDLE_HEIGHT);
     }
 }
