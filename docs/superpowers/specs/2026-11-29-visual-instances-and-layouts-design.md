@@ -17,6 +17,19 @@ mid and side…), a layout must be able to show the **same type more than
 once**, each copy set differently. The user sees this as both an aesthetic
 and a technical need, and as the fork's way to stand apart.
 
+**Refined with the user, 2026-11-30.** Copies are for showing *several
+aspects of one thing*, not for decoration: the stereometer as a Lissajous
+diamond next to its band dot cloud, a mid spectrum next to a side
+spectrum, left and right on separate scopes, momentary, short-term and
+true-peak loudness together, a fast spectrum next to a peak-hold one. The
+natural gesture is "duplicate, then change what makes the copy
+different". Layouts are **working tools for a technical need** (focus on
+true peak, on the stereo image, on mid/side, on the spectrum, on
+transients…), many of them, each one sensible; one visual alone across the
+whole row is a layout too. Decorative repeats ("eight goniometers") are
+the user's own business, never part of the catalogue; a small *Listening*
+category may hold a few sober layouts for music in the background.
+
 ## Goals
 
 - Any number of visuals in the row, of any types, a type possibly
@@ -106,8 +119,12 @@ and a technical need, and as the fork's way to stand apart.
 ### 2. Instances in the interface
 
 - Right-click menu on a visual (acts on that instance): its settings,
-  **Duplicate** (a copy just right of it, same settings), **Remove**,
-  **Add a visual…** (a type list), plus today's entries.
+  **Duplicate** (a copy just right of it, same settings, whose settings page
+  opens at once on what tells copies apart: the stereometer's mode, the
+  spectrum's source, the speed…), **Remove**, **Add a visual…** (a type
+  list), plus today's entries.
+- Adding a visual can also be done by dragging a type from the list onto
+  the row, where it should go *(user's idea, 2026-11-30)*.
 - The settings edit the row of the mode in use; a Bar / Window switch
   above the visuals list edits the other one *(my call)*.
 - Settings sidebar: the instances in row order, named by type, numbered
@@ -145,11 +162,16 @@ and a technical need, and as the fork's way to stand apart.
 - **Reset layout** becomes "apply the default layout" (the six visuals
   once each, default order and widths) *(my call)*: copies go, but it can
   be undone with Restore previous like any layout.
-- Catalogue: about thirty layouts in categories such as *Full view*,
-  *Spectrum and spectrogram*, *Stereo check*, *Loudness*, *Focus* (one
-  visual alone), *Ambient* (for the eyes), each with bar and window
-  variants where they differ. Drawn up by the designer, shown to the user
-  as screenshots before release.
+- Catalogue: about thirty layouts sorted by technical need, in categories
+  such as *Levels and loudness* (true-peak focus, mastering LUFS, full
+  loudness), *Stereo* (imaging, mid/side, phase and correlation),
+  *Frequencies* (spectrum or spectrogram full width, left/right),
+  *Dynamics and transients* (waveform full width, stable scope),
+  *Overviews* (full, mix, mastering) and a small *Listening* category,
+  each with bar and window variants where they differ. Copies appear only
+  where they add information. Before drawing it up, the designer lists
+  every mode, source, speed and weighting each visual offers, so every
+  layout is technically right; the user sees screenshots before release.
 
 ## Delivery
 
