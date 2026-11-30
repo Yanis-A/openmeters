@@ -274,11 +274,16 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             app.adding = None;
             app.add_list_open = false;
         }
-        // The grid cancels its own gestures (it captures the key then), and a carried kind
-        // chip is let go first; otherwise Escape leaves layout mode.
+        // The grid cancels its own gestures (it captures the key then); a carried kind chip
+        // is let go first, then the kind list closes, and only then does Escape leave
+        // layout mode.
         Message::EscapePressed(id) if app.layout_mode && Some(id) == app.main_window.id() => {
             if app.adding.take().is_none() {
-                app.set_layout_mode(false);
+                if app.add_list_open {
+                    app.add_list_open = false;
+                } else {
+                    app.set_layout_mode(false);
+                }
             }
         }
         Message::Visuals(VisualsMessage::PaneDropped(id, to)) => {
@@ -2372,5 +2377,18 @@ mod instance_tests {
         };
         assert_ne!(back, InstanceId(3));
         assert!(is_stacked(&app, back.0));
+    }
+
+    #[test]
+    fn escape_closes_the_kind_list_before_leaving_layout_mode() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        let main = app.main_window.id().expect("a main window");
+        let _ = update(&mut app, Message::EscapePressed(main));
+        assert!(!app.add_list_open, "the first Escape closes the list");
+        assert!(app.layout_mode);
+        let _ = update(&mut app, Message::EscapePressed(main));
+        assert!(!app.layout_mode, "the second leaves layout mode");
     }
 }
