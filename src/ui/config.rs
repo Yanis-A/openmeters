@@ -414,12 +414,7 @@ impl ConfigPage {
         items.push(entry("Appearance".into(), ConfigTab::Appearance, None));
         let mode = self.edited_mode;
         // Said only where there are two rows to tell apart.
-        let title = match (has_bar, mode) {
-            (false, _) => "VISUALS",
-            (true, RowMode::Bar) => "VISUALS {2014} BAR",
-            (true, RowMode::Window) => "VISUALS {2014} WINDOW",
-        };
-        items.push(heading(title.into()));
+        items.push(heading(visuals_title("VISUALS", has_bar.then_some(mode))));
         if has_bar {
             items.push(self.row_switch());
         }
@@ -912,11 +907,7 @@ impl ConfigPage {
             let name = names.remove(&instance.id).unwrap_or_default();
             (name, instance.enabled, message)
         }));
-        let title = match (has_bar, self.edited_mode) {
-            (false, _) => "Visuals",
-            (true, RowMode::Bar) => "Visuals {2014} Bar",
-            (true, RowMode::Window) => "Visuals {2014} Window",
-        };
+        let title = visuals_title("Visuals", has_bar.then_some(self.edited_mode));
         card(title, grid)
     }
 
@@ -1103,4 +1094,43 @@ fn page_header<'a>(
         ..iced::Padding::ZERO
     })
     .into()
+}
+
+/// A visuals heading, told apart by row only where both rows exist.
+fn visuals_title(base: &str, row: Option<RowMode>) -> String {
+    let Some(row) = row else {
+        return base.to_owned();
+    };
+    let name = match row {
+        RowMode::Bar => "Bar",
+        RowMode::Window => "Window",
+    };
+    let name = if base.chars().all(char::is_uppercase) {
+        name.to_uppercase()
+    } else {
+        name.to_owned()
+    };
+    format!("{base} \u{2014} {name}")
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn the_visuals_headings_name_the_row_only_when_there_are_two() {
+        let title = visuals_title;
+        assert_eq!(title("VISUALS", None), "VISUALS");
+        assert_eq!(title("VISUALS", Some(RowMode::Bar)), "VISUALS \u{2014} BAR");
+        assert_eq!(
+            title("VISUALS", Some(RowMode::Window)),
+            "VISUALS \u{2014} WINDOW"
+        );
+        assert_eq!(title("Visuals", None), "Visuals");
+        assert_eq!(title("Visuals", Some(RowMode::Bar)), "Visuals \u{2014} Bar");
+        assert_eq!(
+            title("Visuals", Some(RowMode::Window)),
+            "Visuals \u{2014} Window"
+        );
+    }
 }
