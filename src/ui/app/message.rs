@@ -223,6 +223,9 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         #[cfg(windows)]
         Message::MenuPicked(id, Some(choice)) => {
+            if !choice.closes_menu() {
+                return app.on_menu_choice(id, choice);
+            }
             let close = app.close_menu();
             return Task::batch([close, app.on_menu_choice(id, choice)]);
         }
@@ -232,15 +235,17 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::WindowUnfocused(_)
             if std::env::var("OPENMETERS_SETTINGS_PAGE").is_ok_and(|page| page == "menu") => {}
         Message::WindowUnfocused(id) | Message::EscapePressed(id)
-            if app.menu.is_some_and(|(menu, _)| menu == id) =>
+            if app.menu.as_ref().is_some_and(|(menu, _)| *menu == id) =>
         {
             tracing::debug!("[ui] the right-click menu lost focus or got Escape");
             return app.close_menu();
         }
-        // The grid cancels its own gestures (it captures the key then); otherwise Escape
-        // leaves layout mode.
+        // The grid cancels its own gestures (it captures the key then), and a carried kind
+        // chip is let go first; otherwise Escape leaves layout mode.
         Message::EscapePressed(id) if app.layout_mode && Some(id) == app.main_window.id() => {
-            app.layout_mode = false;
+            if app.adding.take().is_none() {
+                app.set_layout_mode(false);
+            }
         }
         Message::Visuals(VisualsMessage::PaneDropped(id, to)) => {
             return app.edit_row(RowEdit::Drop(id, to));
@@ -257,6 +262,22 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::Visuals(VisualsMessage::RemoveRequested(id)) => {
             return app.edit_row(RowEdit::Remove(id));
         }
+        Message::Visuals(VisualsMessage::AddRequested(kind, at)) => {
+            return app.add_visual(kind, at);
+        }
+        Message::Visuals(VisualsMessage::ToggleAddList) if app.layout_mode => {
+            app.add_list_open = !app.add_list_open;
+        }
+        Message::Visuals(VisualsMessage::KindPressed(kind)) if app.layout_mode => {
+            app.adding = Some(kind);
+        }
+        // Pressed and let go on the same chip: a click, which adds it last.
+        Message::Visuals(VisualsMessage::KindReleased(kind)) if app.adding == Some(kind) => {
+            return app.add_visual(kind, None);
+        }
+        Message::Visuals(VisualsMessage::KindReleased(_) | VisualsMessage::KindDragCancelled) => {
+            app.adding = None;
+        }
         Message::Visuals(visuals_msg) => app.visuals_page.update(visuals_msg),
         Message::Shortcut(key, at, action) => {
             let previous = app.held_shortcut.replace((key, at));
@@ -271,7 +292,7 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             app.held_shortcut.take_if(|(held, _)| *held == key);
         }
         Message::ToggleConfig => return app.toggle_config_window(),
-        Message::ToggleLayoutMode => app.layout_mode = !app.layout_mode,
+        Message::ToggleLayoutMode => app.set_layout_mode(!app.layout_mode),
         Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -361,9 +382,10 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
     match app.window(window_id) {
         AppWindow::Main => app.main_window_view(window_id),
         #[cfg(windows)]
-        AppWindow::Menu(state) => super::context_menu::view(&state, move |choice| {
-            Message::MenuPicked(state.id, Some(choice))
-        }),
+        AppWindow::Menu(state) => {
+            let id = state.id;
+            super::context_menu::view(state, move |choice| Message::MenuPicked(id, Some(choice)))
+        }
         AppWindow::Config => {
             let manager = app.visual_manager.borrow();
             let bar_outputs = app.bar_supported().then_some(&app.bar_outputs);
@@ -775,7 +797,7 @@ mod instance_tests {
     use super::*;
     use crate::domain::visuals::{InstanceId, VisualKind};
     use crate::infra::capture::{CaptureControl, test_audio_reader};
-    use crate::persistence::settings::{SettingsHandle, VisualInstance, VisualRow};
+    use crate::persistence::settings::{SettingsHandle, VisualConfig, VisualInstance, VisualRow};
     use crate::ui::app::UiConfig;
     use crate::ui::config::instance_names;
     use crate::ui::visuals::VisualsPage;
@@ -897,8 +919,11 @@ mod instance_tests {
         #[cfg(windows)]
         {
             use crate::ui::app::context_menu::MenuChoice;
-            let state = app.menu.map(|(_, state)| (state.id, state.kind));
-            assert_eq!(state, Some((second, VisualKind::Stereometer)));
+            let state = app
+                .menu
+                .as_ref()
+                .map(|(_, state)| (state.id, state.name.as_str()));
+            assert_eq!(state, Some((second, "Stereometer 2")));
             let pick = Message::MenuPicked(second, Some(MenuChoice::VisualSettings));
             let _ = update(&mut app, pick);
             assert!(app.menu.is_none());
@@ -1220,19 +1245,346 @@ mod instance_tests {
 
     #[test]
     fn remove_from_the_strip_remembers_the_settings() {
-        let (_dir, mut app) = app(&four_blocks());
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "spectrum"},
+            {"id": 2, "kind": "waveform"},
+            {"id": 3, "kind": "oscilloscope", "config": {"stacked": true}},
+            {"id": 4, "kind": "spectrogram"},
+        ])));
+        let removed_config = {
+            let settings = app.settings_handle.borrow();
+            settings
+                .data
+                .current_row()
+                .instance(InstanceId(3))
+                .unwrap()
+                .config
+        };
+        assert_ne!(
+            removed_config,
+            VisualConfig::default_for(VisualKind::Oscilloscope)
+        );
         let remove = VisualsMessage::RemoveRequested(InstanceId(3));
         let _ = update(&mut app, Message::Visuals(remove));
         assert_eq!(row_ids(&app), [1, 2, 4]);
         assert!(!app.visual_manager.borrow().order().contains(&InstanceId(3)));
-        let settings = app.settings_handle.borrow();
-        let remembered = settings
-            .data
-            .visuals
-            .last_settings
-            .get(&VisualKind::Oscilloscope);
-        assert!(remembered.is_some());
+        {
+            let settings = app.settings_handle.borrow();
+            let remembered = settings
+                .data
+                .visuals
+                .last_settings
+                .get(&VisualKind::Oscilloscope);
+            assert_eq!(remembered, Some(&removed_config));
+        }
         assert!(app.refusal_toast().is_none());
+
+        // A later one of that kind starts from them.
+        let add = VisualsMessage::AddRequested(VisualKind::Oscilloscope, None);
+        let _ = update(&mut app, Message::Visuals(add));
+        let ids = row_ids(&app);
+        let settings = app.settings_handle.borrow();
+        let added = settings.data.current_row().instance(InstanceId(ids[3]));
+        assert_eq!(
+            added.map(|i| (i.kind, i.config)),
+            Some((VisualKind::Oscilloscope, removed_config))
+        );
+    }
+
+    #[cfg(windows)]
+    fn open_menu(app: &mut UiApp, id: u32) {
+        let _ = update(
+            app,
+            Message::Visuals(VisualsMessage::SettingsRequested(InstanceId(id))),
+        );
+    }
+
+    #[cfg(windows)]
+    fn pick(app: &mut UiApp, id: u32, choice: crate::ui::app::context_menu::MenuChoice) {
+        let _ = update(app, Message::MenuPicked(InstanceId(id), Some(choice)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_from_the_menu_opens_the_copy_settings() {
+        use crate::ui::app::context_menu::MenuChoice;
+        let (_dir, mut app) = app(&four_blocks());
+        let before = app.settings_handle.writes();
+        open_menu(&mut app, 2);
+        pick(&mut app, 2, MenuChoice::Duplicate);
+        assert!(app.menu.is_none(), "the menu closes");
+        let ids = row_ids(&app);
+        assert_eq!(ids.len(), 5);
+        let copy = InstanceId(ids[2]);
+        assert_eq!(app.settings_handle.writes() - before, 1);
+        assert!(app.visual_manager.borrow().order().contains(&copy));
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(copy));
+        let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
+        assert_eq!(panel, Some(copy));
+
+        // Remove too, in and out of layout mode.
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        open_menu(&mut app, 3);
+        pick(&mut app, 3, MenuChoice::Remove);
+        assert_eq!(row_ids(&app), [1, 2, copy.0, 4]);
+        assert!(app.layout_mode);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn add_from_the_menu_goes_right_of_its_instance() {
+        use crate::ui::app::context_menu::MenuChoice;
+        let (_dir, mut app) = app(&four_blocks());
+        open_menu(&mut app, 2);
+        let height = |app: &UiApp| {
+            let (_, state) = app.menu.as_ref().expect("the menu is open");
+            crate::ui::app::context_menu::size(state).height
+        };
+        let closed = height(&app);
+        // "Add a visual" unfolds the kinds in the menu itself, which stays open.
+        pick(&mut app, 2, MenuChoice::AddList);
+        assert!(height(&app) > closed);
+        let before = app.settings_handle.writes();
+        pick(&mut app, 2, MenuChoice::AddVisual(VisualKind::Loudness));
+        assert!(app.menu.is_none());
+        assert_eq!(app.settings_handle.writes() - before, 1);
+        let ids = row_ids(&app);
+        assert_eq!(ids.len(), 5);
+        assert_eq!([ids[0], ids[1], ids[3], ids[4]], [1, 2, 3, 4]);
+        let added = InstanceId(ids[2]);
+        {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            assert_eq!(row.instance(added).unwrap().kind, VisualKind::Loudness);
+        }
+        assert!(app.visual_manager.borrow().order().contains(&added));
+        // Only a copy opens its page.
+        assert!(app.config_window.is_none());
+    }
+
+    fn many(count: u32, shown: u32) -> serde_json::Value {
+        let kinds = ["spectrum", "waveform", "oscilloscope", "spectrogram"];
+        let instances: Vec<_> = (1..=count)
+            .map(|id| {
+                let kind = kinds[id as usize % 4];
+                serde_json::json!({"id": id, "kind": kind, "enabled": id <= shown})
+            })
+            .collect();
+        window_row(instances.into())
+    }
+
+    #[test]
+    fn refusals_show_a_toast_and_change_nothing() {
+        // Eight shown: no copy and no new one.
+        let (_dir, mut app) = app(&many(8, 8));
+        let before = app.settings_handle.writes();
+        let add = VisualsMessage::AddRequested(VisualKind::Loudness, Some(1));
+        let _ = update(&mut app, Message::Visuals(add));
+        assert_eq!(app.refusal_toast(), Some("at most 8 visuals at once"));
+        #[cfg(windows)]
+        {
+            use crate::ui::app::context_menu::MenuChoice;
+            app.refusal_toast = None;
+            open_menu(&mut app, 1);
+            pick(&mut app, 1, MenuChoice::Duplicate);
+            assert_eq!(app.refusal_toast(), Some("at most 8 visuals at once"));
+            assert!(app.config_window.is_none());
+        }
+        assert_eq!(row_ids(&app), (1..=8).collect::<Vec<_>>());
+        assert_eq!(app.settings_handle.writes(), before);
+
+        // Sixteen in the row, eight of them hidden: the row is full.
+        let (_dir2, mut app) = self::app(&many(16, 7));
+        let before = app.settings_handle.writes();
+        let add = VisualsMessage::AddRequested(VisualKind::Loudness, None);
+        let _ = update(&mut app, Message::Visuals(add));
+        assert_eq!(app.refusal_toast(), Some("this row is full (16)"));
+        assert_eq!(row_ids(&app), (1..=16).collect::<Vec<_>>());
+        assert_eq!(app.settings_handle.writes(), before);
+
+        // The only one left stays.
+        let (_dir3, mut app) = self::app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+        ])));
+        #[cfg(windows)]
+        {
+            use crate::ui::app::context_menu::MenuChoice;
+            open_menu(&mut app, 1);
+            pick(&mut app, 1, MenuChoice::Remove);
+        }
+        #[cfg(not(windows))]
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::RemoveRequested(InstanceId(1))),
+        );
+        assert_eq!(row_ids(&app), [1]);
+        assert_eq!(app.refusal_toast(), Some("keep at least one visual"));
+    }
+
+    #[test]
+    fn dropping_a_kind_chip_adds_it_where_dropped() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        let kind = VisualKind::Stereometer;
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindPressed(kind)),
+        );
+        assert_eq!(app.adding, Some(kind));
+        let ids = app.visuals_page.pane_ids();
+        // Carried over the row, then let go over the first block's right half.
+        let path = [(390.0, 50.0), (260.0, 50.0), (160.0, 50.0), (75.0, 50.0)];
+        let messages = VisualsPage::carry_kind_in_row(&ids, &[100.0; 4], kind, &path);
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                VisualsMessage::AddRequested(VisualKind::Stereometer, Some(1))
+            )),
+            "{messages:?}"
+        );
+        let before = app.settings_handle.writes();
+        for message in messages {
+            let _ = update(&mut app, Message::Visuals(message));
+        }
+        assert_eq!(app.settings_handle.writes() - before, 1);
+        let ids = row_ids(&app);
+        assert_eq!([ids[0], ids[2], ids[3], ids[4]], [1, 2, 3, 4]);
+        let added = InstanceId(ids[1]);
+        {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            assert_eq!(row.instance(added).unwrap().kind, kind);
+        }
+        assert_eq!(app.visuals_page.pane_ids()[1], added);
+        assert_eq!(app.adding, None);
+        assert!(app.config_window.is_none());
+        assert!(app.layout_mode);
+    }
+
+    #[test]
+    fn a_cancelled_kind_drag_adds_nothing() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        let before = app.settings_handle.writes();
+        let kind = VisualKind::Waveform;
+        let ids = app.visuals_page.pane_ids();
+
+        // Let go below the row.
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindPressed(kind)),
+        );
+        let path = [(150.0, 50.0), (150.0, 140.0)];
+        for message in VisualsPage::carry_kind_in_row(&ids, &[100.0; 4], kind, &path) {
+            let _ = update(&mut app, Message::Visuals(message));
+        }
+        assert_eq!(app.adding, None);
+
+        // Escape: the drag ends, layout mode stays.
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindPressed(kind)),
+        );
+        let main = app.main_window.id().expect("a main window");
+        let _ = update(&mut app, Message::EscapePressed(main));
+        assert_eq!(app.adding, None);
+        assert!(app.layout_mode);
+        // A release over the chip after that is no click.
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindReleased(kind)),
+        );
+
+        assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+        assert_eq!(app.settings_handle.writes(), before);
+        assert!(app.refusal_toast().is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_kind_adds_it_at_the_end() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let toggle = || Message::Visuals(VisualsMessage::ToggleAddList);
+        let _ = update(&mut app, toggle());
+        assert!(app.add_list_open);
+        let _ = update(&mut app, toggle());
+        assert!(!app.add_list_open);
+        let _ = update(&mut app, toggle());
+        let kind = VisualKind::Spectrogram;
+        let before = app.settings_handle.writes();
+        // Pressed and released on the chip; the row below, under the chip, lets it go.
+        for message in [
+            VisualsMessage::KindPressed(kind),
+            VisualsMessage::KindReleased(kind),
+            VisualsMessage::KindDragCancelled,
+        ] {
+            let _ = update(&mut app, Message::Visuals(message));
+        }
+        assert_eq!(app.settings_handle.writes() - before, 1);
+        let ids = row_ids(&app);
+        assert_eq!(ids[..4], [1, 2, 3, 4]);
+        let settings = app.settings_handle.borrow();
+        let last = settings.data.current_row().instance(InstanceId(ids[4]));
+        assert_eq!(last.map(|i| i.kind), Some(kind));
+        assert!(!app.add_list_open, "the list closes");
+        assert_eq!(app.adding, None);
+    }
+
+    #[test]
+    fn leaving_layout_mode_closes_the_kind_list() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        let kind = VisualKind::Loudness;
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindPressed(kind)),
+        );
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert!(!app.add_list_open);
+        assert_eq!(app.adding, None);
+    }
+
+    #[test]
+    fn repeated_kinds_are_numbered_in_menus_and_popout_titles() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "spectrum"},
+            {"id": 2, "kind": "spectrum", "popout": {}},
+            {"id": 3, "kind": "stereometer", "popout": {}},
+        ])));
+        let titles = |app: &UiApp| {
+            let mut titles: Vec<_> = (app.popout_windows.keys())
+                .map(|&window| app.title(window))
+                .collect();
+            titles.sort();
+            titles
+        };
+        let spectrum = VisualKind::Spectrum.label();
+        assert_eq!(
+            titles(&app),
+            [
+                format!("{spectrum} 2 - Sightline Meters"),
+                "Stereometer - Sightline Meters".to_owned(),
+            ]
+        );
+        #[cfg(windows)]
+        {
+            open_menu(&mut app, 2);
+            let (_, state) = app.menu.as_ref().expect("the menu is open");
+            assert_eq!(state.name, format!("{spectrum} 2"));
+        }
+        // The first spectrum goes: the copy's window takes the plain name.
+        let remove = VisualsMessage::RemoveRequested(InstanceId(1));
+        let _ = update(&mut app, Message::Visuals(remove));
+        assert_eq!(
+            titles(&app),
+            [
+                format!("{spectrum} - Sightline Meters"),
+                "Stereometer - Sightline Meters".to_owned(),
+            ]
+        );
     }
 
     #[test]

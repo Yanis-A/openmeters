@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
+#[cfg(windows)]
+use super::RowEdit;
 #[cfg(target_os = "linux")]
 use super::message;
 use super::message::Message;
@@ -11,7 +13,7 @@ use crate::persistence::settings::BarAlignment;
 use crate::persistence::settings::{
     BarHeight, MainWindowSettings, PopoutWindowSettings, UiSettings, clamp_bar_height,
 };
-use crate::ui::config::ConfigTab;
+use crate::ui::config::{ConfigTab, instance_names};
 use crate::ui::widgets::scroll_glow::ScrollGlow;
 use crate::visuals::registry::VisualContent;
 use iced::{Size, Task, exit, window};
@@ -303,7 +305,7 @@ pub(super) enum AppWindow<'a> {
     Main,
     /// The right-click menu (Windows).
     #[cfg(windows)]
-    Menu(super::context_menu::MenuState),
+    Menu(&'a super::context_menu::MenuState),
     /// The settings window, whose visual pages show the panel in `settings_window`.
     Config,
     Popout(InstanceId, &'a VisualContent),
@@ -313,7 +315,7 @@ pub(super) enum AppWindow<'a> {
 impl UiApp {
     pub(super) fn window(&self, id: window::Id) -> AppWindow<'_> {
         #[cfg(windows)]
-        if let Some((_, state)) = self.menu.filter(|(menu, _)| *menu == id) {
+        if let Some((_, state)) = self.menu.as_ref().filter(|(menu, _)| *menu == id) {
             return AppWindow::Menu(state);
         }
         if Some(id) == self.main_window.id() {
@@ -398,7 +400,7 @@ impl UiApp {
 
     pub(super) fn on_window_closed(&mut self, id: window::Id) -> Task<Message> {
         #[cfg(windows)]
-        if self.menu.is_some_and(|(menu, _)| menu == id) {
+        if self.menu.as_ref().is_some_and(|(menu, _)| *menu == id) {
             self.menu = None;
             return Task::none();
         }
@@ -470,7 +472,14 @@ impl UiApp {
     pub(super) fn title(&self, window_id: window::Id) -> String {
         match self.window(window_id) {
             AppWindow::Config => format!("Settings - {APP_NAME}"),
-            AppWindow::Popout(_, popout) => format!("{} - {APP_NAME}", popout.kind().label()),
+            // Named as in its row, so two of a kind tell their windows apart. The title
+            // is read again after every update, so it follows the row's numbering.
+            AppWindow::Popout(id, popout) => {
+                let settings = self.settings_handle.borrow();
+                let name = instance_names(settings.data.current_row()).remove(&id);
+                let name = name.unwrap_or_else(|| popout.kind().label().to_owned());
+                format!("{name} - {APP_NAME}")
+            }
             AppWindow::Main | AppWindow::Unknown => APP_NAME.into(),
             #[cfg(windows)]
             AppWindow::Menu(_) => APP_NAME.into(),
@@ -508,17 +517,20 @@ impl UiApp {
         let close = self.close_menu();
         let state = {
             let data = &self.settings_handle.borrow().data;
-            let Some(instance) = data.current_row().instance(id) else {
+            let row = data.current_row();
+            let Some(instance) = row.instance(id) else {
                 return close;
             };
+            let name = instance_names(row).remove(&id);
             MenuState {
                 id,
-                kind: instance.kind,
+                name: name.unwrap_or_else(|| instance.kind.label().to_owned()),
                 bar: data.bar.enabled,
                 on_top: data.always_on_top,
                 paused: self.rendering_paused,
                 popped_out: instance.popout.popped_out,
                 layout_mode: self.layout_mode,
+                add_open: false,
             }
         };
         let size = size(&state);
@@ -547,6 +559,24 @@ impl UiApp {
         Task::batch([close, placed.discard()])
     }
 
+    /// Unfolds or folds the menu's "Add a visual" list. The menu window takes the height
+    /// of its entries, kept on its monitor.
+    #[cfg(windows)]
+    fn toggle_menu_add_list(&mut self) -> Task<Message> {
+        let Some((id, state)) = self.menu.as_mut() else {
+            return Task::none();
+        };
+        state.add_open = !state.add_open;
+        let id = *id;
+        let resize = window::resize(id, super::context_menu::size(state));
+        let refit = window::run(id, |handle| {
+            if let Some(hwnd) = hwnd(handle) {
+                super::context_menu::keep_on_screen(hwnd);
+            }
+        });
+        resize.chain(refit.discard())
+    }
+
     /// Closes the right-click menu, if open.
     #[cfg(windows)]
     pub(super) fn close_menu(&mut self) -> Task<Message> {
@@ -569,6 +599,18 @@ impl UiApp {
         let settings = &self.settings_handle;
         match choice {
             VisualSettings => return self.show_tab(ConfigTab::Visual(id)),
+            Duplicate => return self.edit_row(RowEdit::Duplicate(id)),
+            Remove => return self.edit_row(RowEdit::Remove(id)),
+            AddList => return self.toggle_menu_add_list(),
+            // Just right of the visual the menu opened on.
+            AddVisual(kind) => {
+                let at = {
+                    let row = &settings.borrow().data;
+                    let row = row.current_row();
+                    row.shown().position(|instance| instance.id == id)
+                };
+                return self.edit_row(RowEdit::Add(kind, at.map(|at| at + 1)));
+            }
             Configuration => {
                 return match self.config_window {
                     Some(id) => window::gain_focus(id),
@@ -583,7 +625,7 @@ impl UiApp {
                     instance.popout.popped_out = !instance.popout.popped_out;
                 }
             }),
-            EditLayout => self.layout_mode = !self.layout_mode,
+            EditLayout => self.set_layout_mode(!self.layout_mode),
             ResetLayout => settings.edit(|s| s.visuals.reset_row(s.row_mode())),
             Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),

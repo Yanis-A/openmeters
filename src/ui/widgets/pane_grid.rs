@@ -318,17 +318,26 @@ fn strip_layout(slot: Rectangle, grid_height: f32) -> Strip {
 
 /// Where a block dragged from position `dragged` lands for a pointer at `cursor_x`: its
 /// final position, counted as if it were taken out of the row first. The pointer picks
-/// the nearest gap between blocks, so passing a block's middle moves past it.
-fn insertion_index(cursor_x: f32, bounds: &[Rectangle], dragged: usize) -> usize {
+/// the nearest gap between blocks, so passing a block's middle moves past it. A block
+/// carried in from outside the row (`None`) takes the gap itself.
+fn insertion_index(cursor_x: f32, bounds: &[Rectangle], dragged: Option<usize>) -> usize {
     let gap = bounds
         .iter()
         .filter(|slot| slot.center_x() < cursor_x)
         .count();
-    if gap > dragged { gap - 1 } else { gap }
+    match dragged {
+        Some(dragged) if gap > dragged => gap - 1,
+        _ => gap,
+    }
 }
 
-/// The x of the gap a block dragged from `from` lands in at final position `to`.
-fn insertion_x(bounds: &[Rectangle], from: usize, to: usize) -> Option<f32> {
+/// The x of the gap a block dragged from `from` (`None`: carried in) lands in at final
+/// position `to`; none when it would not move.
+fn insertion_x(bounds: &[Rectangle], from: Option<usize>, to: usize) -> Option<f32> {
+    let Some(from) = from else {
+        return (bounds.get(to).map(|slot| slot.x))
+            .or_else(|| bounds.last().map(|slot| slot.x + slot.width));
+    };
     let slot = bounds.get(to)?;
     match to.cmp(&from) {
         std::cmp::Ordering::Less => Some(slot.x),
@@ -435,7 +444,12 @@ pub struct PaneGrid<'a, Message> {
     on_hover: fn(Option<Pane>) -> Message,
     // A right press anywhere in a block's slot, in and out of layout mode.
     on_context: Option<fn(Pane) -> Message>,
+    // A new block carried in from outside while the button is held.
+    incoming: Option<OnRelease<'a, Message>>,
 }
+
+/// Where a block carried in was let go: its position in the row, or `None` off the row.
+type OnRelease<'a, Message> = Box<dyn Fn(Option<usize>) -> Message + 'a>;
 
 impl<'a, Message: 'a> PaneGrid<'a, Message> {
     pub fn new<T>(
@@ -449,11 +463,20 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             editing,
             on_hover,
             on_context: None,
+            incoming: None,
         }
     }
 
     pub fn on_context(mut self, on_context: fn(Pane) -> Message) -> Self {
         self.on_context = Some(on_context);
+        self
+    }
+
+    /// A new block is being carried in from outside the row, its button held: the row
+    /// shows the gap it would land in, and says on release where that was, if anywhere.
+    /// The pointer leaving the window lets it go off the row.
+    pub fn incoming(mut self, on_release: impl Fn(Option<usize>) -> Message + 'a) -> Self {
+        self.incoming = Some(Box::new(on_release));
         self
     }
 
@@ -655,7 +678,8 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             return;
         }
         if let Event::Mouse(event) = event
-            && (this.update_resize(interaction, event, shell)
+            && (this.update_incoming(event, layout, cursor, shell)
+                || this.update_resize(interaction, event, shell)
                 || this.update_interaction(interaction, event, layout, cursor, Instant::now(), shell))
         {
             return;
@@ -698,6 +722,9 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         let interaction = tree.state.downcast_ref::<Interaction>();
+        if self.incoming.is_some() && cursor.is_over(layout.bounds()) {
+            return mouse::Interaction::Grabbing;
+        }
         match interaction.gesture {
             Gesture::Dragging(_) => return mouse::Interaction::Grabbing,
             Gesture::Pressing { .. } => return mouse::Interaction::Pointer,
@@ -748,6 +775,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         let interaction = tree.state.downcast_ref::<Interaction>();
         // While a block is carried or a button held, the visuals see no pointer.
         let child_cursor = match interaction.gesture {
+            _ if this.incoming.is_some() => mouse::Cursor::Unavailable,
             Gesture::Idle | Gesture::Resizing(_) => this.child_cursor(layout, cursor),
             Gesture::Pressing { .. } | Gesture::Dragging(_) => mouse::Cursor::Unavailable,
         };
@@ -898,8 +926,46 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         }
         let from = self.entries.iter().position(|(p, _)| *p == drag.pane)?;
         let bounds: Vec<_> = layout.children().map(|child| child.bounds()).collect();
-        let to = insertion_index(drag.x, &bounds, from);
+        let to = insertion_index(drag.x, &bounds, Some(from));
         (to != from).then_some((drag.pane, to))
+    }
+
+    /// Where a block carried in would land for the pointer at `cursor`: over the row and
+    /// not over a layer above it.
+    fn incoming_target(&self, layout: Layout<'_>, cursor: mouse::Cursor) -> Option<usize> {
+        let position = cursor.position_over(layout.bounds())?;
+        let bounds: Vec<_> = layout.children().map(|child| child.bounds()).collect();
+        Some(insertion_index(position.x, &bounds, None))
+    }
+
+    /// A block carried in: the bar follows the pointer, the release says where it landed
+    /// and the pointer leaving the window lets it go off the row. Only the release is
+    /// kept from the rest of the row.
+    fn update_incoming(
+        &self,
+        event: &mouse::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let Some(on_release) = &self.incoming else {
+            return false;
+        };
+        match event {
+            mouse::Event::CursorMoved { .. } => shell.request_redraw(),
+            mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                shell.publish(on_release(self.incoming_target(layout, cursor)));
+                shell.request_redraw();
+                shell.capture_event();
+                return true;
+            }
+            mouse::Event::CursorLeft => {
+                shell.publish(on_release(None));
+                shell.request_redraw();
+            }
+            _ => {}
+        }
+        false
     }
 
     fn button_message(&self, pane: Pane, control: Control) -> Option<Message> {
@@ -1222,6 +1288,16 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             });
         }
 
+        // A block carried in shows only where it would land.
+        if let Some(to) =
+            (self.incoming.as_ref()).and_then(|_| self.incoming_target(layout, cursor))
+            && let Some(gap) = insertion_x(&bounds, None, to)
+        {
+            renderer.with_layer(grid, |renderer| {
+                fill_rect(renderer, insertion_bar(grid, gap), accent);
+            });
+        }
+
         let Some((from, drag)) = drag else {
             return;
         };
@@ -1237,18 +1313,22 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             let title = &self.entries[from].1.title;
             fill_label(renderer, title, GHOST_TEXT_SIZE, ghost, true, text);
 
-            let to = insertion_index(drag.x, &bounds, from);
-            if let Some(gap) = insertion_x(&bounds, from, to) {
-                let max_x = grid.x + grid.width - INSERTION_BAR_WIDTH;
-                let x = (gap - INSERTION_BAR_WIDTH / 2.0).clamp(grid.x, max_x.max(grid.x));
-                let bar = Rectangle::new(
-                    Point::new(x, grid.y),
-                    Size::new(INSERTION_BAR_WIDTH, grid.height),
-                );
-                fill_rect(renderer, bar, accent);
+            let to = insertion_index(drag.x, &bounds, Some(from));
+            if let Some(gap) = insertion_x(&bounds, Some(from), to) {
+                fill_rect(renderer, insertion_bar(grid, gap), accent);
             }
         });
     }
+}
+
+/// The insertion bar over the gap at `gap`, full height and kept inside the grid.
+fn insertion_bar(grid: Rectangle, gap: f32) -> Rectangle {
+    let max_x = grid.x + grid.width - INSERTION_BAR_WIDTH;
+    let x = (gap - INSERTION_BAR_WIDTH / 2.0).clamp(grid.x, max_x.max(grid.x));
+    Rectangle::new(
+        Point::new(x, grid.y),
+        Size::new(INSERTION_BAR_WIDTH, grid.height),
+    )
 }
 
 /// Drives a grid's gestures without a window or a renderer.
@@ -1299,6 +1379,7 @@ impl<Message: 'static> GridDriver<Message> {
                 editing,
                 on_hover,
                 on_context: None,
+                incoming: None,
             },
             node: layout::Node::with_children(Size::new(x, height), slots),
             interaction: Interaction {
@@ -1327,7 +1408,10 @@ impl<Message: 'static> GridDriver<Message> {
         let mut shell = Shell::new(&mut self.messages);
         let cursor = mouse::Cursor::Available(self.cursor);
         self.grid
-            .update_resize(&mut self.interaction, &event, &mut shell)
+            .update_incoming(&event, layout, cursor, &mut shell)
+            || self
+                .grid
+                .update_resize(&mut self.interaction, &event, &mut shell)
             || self.grid.update_interaction(
                 &mut self.interaction,
                 &event,
@@ -1387,6 +1471,19 @@ impl<Message: 'static> GridDriver<Message> {
 
     pub(crate) fn dragging(&self) -> bool {
         matches!(self.interaction.gesture, Gesture::Dragging(_))
+    }
+
+    /// A new block is carried in from outside the row, its button already held.
+    pub(crate) fn with_incoming(
+        mut self,
+        on_release: impl Fn(Option<usize>) -> Message + 'static,
+    ) -> Self {
+        self.grid.incoming = Some(Box::new(on_release));
+        self
+    }
+
+    pub(crate) fn carrying(&self) -> bool {
+        self.grid.incoming.is_some()
     }
 
     /// Gives each block a minimum and a largest useful width.
@@ -1676,17 +1773,67 @@ mod tests {
     fn insertion_index_follows_the_nearest_gap() {
         let bounds = row_of(&[100.0; 4]);
         // Over the right half of block 1 while dragging block 3: it lands third.
-        assert_eq!(insertion_index(175.0, &bounds, 3), 2);
-        assert_eq!(insertion_index(125.0, &bounds, 3), 1);
-        assert_eq!(insertion_index(-50.0, &bounds, 3), 0);
+        assert_eq!(insertion_index(175.0, &bounds, Some(3)), 2);
+        assert_eq!(insertion_index(125.0, &bounds, Some(3)), 1);
+        assert_eq!(insertion_index(-50.0, &bounds, Some(3)), 0);
         // Over itself, or either gap beside it, nothing moves.
-        assert_eq!(insertion_index(340.0, &bounds, 3), 3);
-        assert_eq!(insertion_index(260.0, &bounds, 3), 3);
+        assert_eq!(insertion_index(340.0, &bounds, Some(3)), 3);
+        assert_eq!(insertion_index(260.0, &bounds, Some(3)), 3);
         // Counted as if the dragged block were taken out first.
-        assert_eq!(insertion_index(390.0, &bounds, 0), 3);
-        assert_eq!(insertion_index(260.0, &bounds, 0), 2);
-        assert_eq!(insertion_index(160.0, &bounds, 0), 1);
-        assert_eq!(insertion_index(40.0, &bounds, 0), 0);
+        assert_eq!(insertion_index(390.0, &bounds, Some(0)), 3);
+        assert_eq!(insertion_index(260.0, &bounds, Some(0)), 2);
+        assert_eq!(insertion_index(160.0, &bounds, Some(0)), 1);
+        assert_eq!(insertion_index(40.0, &bounds, Some(0)), 0);
+        // A block carried in from outside takes every gap, the row's ends included.
+        assert_eq!(insertion_index(-50.0, &bounds, None), 0);
+        assert_eq!(insertion_index(40.0, &bounds, None), 0);
+        assert_eq!(insertion_index(160.0, &bounds, None), 2);
+        assert_eq!(insertion_index(390.0, &bounds, None), 4);
+        assert_eq!(insertion_x(&bounds, None, 0), Some(0.0));
+        assert_eq!(insertion_x(&bounds, None, 2), Some(200.0));
+        assert_eq!(insertion_x(&bounds, None, 4), Some(400.0));
+    }
+
+    fn carried_in(at: Option<usize>) -> Test {
+        Test::Dropped(InstanceId(0), at.unwrap_or(usize::MAX))
+    }
+
+    #[test]
+    fn a_kind_carried_in_lands_in_the_nearest_gap() {
+        let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+            Test::Hovered
+        })
+        .with_incoming(carried_in);
+        assert!(grid.carrying());
+        for x in [390.0, 260.0, 160.0] {
+            grid.move_to(Point::new(x, 50.0));
+        }
+        assert_eq!(grid.drops(), [], "nothing is added while it moves");
+        grid.release();
+        assert_eq!(grid.drops(), [carried_in(Some(2))]);
+    }
+
+    #[test]
+    fn a_kind_released_off_the_row_or_lost_adds_nothing() {
+        let cancels: [fn(&mut GridDriver<Test>); 2] = [
+            |grid| {
+                grid.move_to(Point::new(150.0, 140.0));
+                grid.release();
+            },
+            |grid| {
+                grid.mouse(mouse::Event::CursorLeft);
+            },
+        ];
+        for cancel in cancels {
+            let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+                Test::Hovered
+            })
+            .with_incoming(carried_in);
+            grid.move_to(Point::new(150.0, 50.0));
+            cancel(&mut grid);
+            let placed = grid.drops().iter().filter(|m| **m != Test::Hovered);
+            assert_eq!(placed.collect::<Vec<_>>(), [&carried_in(None)]);
+        }
     }
 
     #[derive(Debug, Clone, PartialEq)]

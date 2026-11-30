@@ -166,7 +166,7 @@ impl Disclosure {
 }
 
 // Drawn rather than a glyph, so it renders the same in any font.
-fn section_mark<'a, M: 'a>(expanded: bool) -> Element<'a, M> {
+pub(super) fn section_mark<'a, M: 'a>(expanded: bool) -> Element<'a, M> {
     const SIZE: f32 = 7.0;
     const STROKE: f32 = 1.0;
     let bar = |width, height| {

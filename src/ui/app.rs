@@ -19,19 +19,20 @@ mod monitors;
 mod sync;
 mod windowing;
 
-use crate::domain::visuals::InstanceId;
+use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::settings::{
-    BarAlignment, RowRefusal, SettingsHandle, WidthBasis, clamp_bar_height,
+    BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, WidthBasis,
+    clamp_bar_height,
 };
 use crate::ui::config::ConfigPage;
 use crate::ui::outputs::BarOutputs;
 use crate::ui::settings::ActiveSettings;
 use crate::ui::theme;
-use crate::ui::visuals::VisualsPage;
+use crate::ui::visuals::{VisualsPage, layout_chip};
 use crate::ui::widgets::{
-    action_button, fill,
+    fill,
     frame_clock::{FrameCoordinator, frame_clock, frame_watchdog},
     scroll_glow::ScrollGlow,
 };
@@ -66,14 +67,17 @@ enum RowEdit {
     Resize(crate::ui::widgets::pane_grid::ResizeWidths),
     Duplicate(InstanceId),
     Remove(InstanceId),
+    /// A new instance of the kind at its position among the row's shown instances;
+    /// `None` puts it last.
+    Add(VisualKind, Option<usize>),
 }
 
 /// What the user is told about a refused row edit; a vanished instance is only logged.
-fn refusal_text(refusal: RowRefusal) -> Option<&'static str> {
+fn refusal_text(refusal: RowRefusal) -> Option<String> {
     match refusal {
-        RowRefusal::TooManyShown => Some("at most 8 visuals at once"),
-        RowRefusal::RowFull => Some("this row is full (16)"),
-        RowRefusal::LastInstance => Some("keep at least one visual"),
+        RowRefusal::TooManyShown => Some(format!("at most {MAX_SHOWN_INSTANCES} visuals at once")),
+        RowRefusal::RowFull => Some(format!("this row is full ({MAX_ROW_INSTANCES})")),
+        RowRefusal::LastInstance => Some("keep at least one visual".into()),
         RowRefusal::UnknownInstance => None,
     }
 }
@@ -178,7 +182,11 @@ struct UiApp {
     popout_windows: HashMap<window::Id, (InstanceId, VisualContent)>,
     exit_warning_until: Option<Instant>,
     // Why the last row edit was refused, shown until the deadline.
-    refusal_toast: Option<(&'static str, Instant)>,
+    refusal_toast: Option<(String, Instant)>,
+    // The kinds a new visual can be, shown beside "+ Add" in layout mode.
+    add_list_open: bool,
+    // A kind chip pressed and carried, until it is let go or Escape ends it.
+    adding: Option<VisualKind>,
     held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
     // The right-click menu's window and what it shows (Windows).
     #[cfg(windows)]
@@ -236,6 +244,8 @@ impl UiApp {
             popout_windows: HashMap::default(),
             exit_warning_until: None,
             refusal_toast: None,
+            add_list_open: false,
+            adding: None,
             held_shortcut: None,
             #[cfg(windows)]
             menu: None,
@@ -283,7 +293,7 @@ impl UiApp {
         }
         let toasts = [
             self.exit_warning_until,
-            self.refusal_toast.map(|(_, until)| until),
+            self.refusal_toast.as_ref().map(|(_, until)| *until),
         ];
         for deadline in toasts.into_iter().flatten() {
             subs.push(Subscription::run_with(deadline, toast_timer).map(|()| Message::Refresh));
@@ -371,9 +381,10 @@ impl UiApp {
         self.refusal_toast.take_if(|(_, deadline)| now >= *deadline);
     }
 
-    /// The one path every edit of the row in use takes: a drop, a resize, a duplicate or
-    /// a removal. It writes the settings once, and the change reaches the visuals and the
-    /// windows like any settings change. A refused edit changes nothing and says why.
+    /// The one path every edit of the row in use takes: a drop, a resize, a duplicate, a
+    /// removal or an addition. It writes the settings once, and the change reaches the
+    /// visuals and the windows like any settings change. A refused edit changes nothing
+    /// and says why. Only a copy opens its page; a new visual starts from known settings.
     fn edit_row(&mut self, edit: RowEdit) -> Task<Message> {
         let page = &self.visuals_page;
         let mut outcome = Ok(None);
@@ -382,7 +393,7 @@ impl UiApp {
             outcome = match edit {
                 RowEdit::Drop(id, to) => {
                     let row = s.visuals.row_mut(mode);
-                    if let Some(to) = page.row_position(row, id, to) {
+                    if let Some(to) = page.row_position(row, Some(id), to) {
                         row.move_shown(id, to);
                     }
                     Ok(None)
@@ -402,6 +413,7 @@ impl UiApp {
                 }
                 RowEdit::Duplicate(id) => s.visuals.duplicate(mode, id).map(Some),
                 RowEdit::Remove(id) => s.visuals.remove(mode, id).map(|()| None),
+                RowEdit::Add(kind, at) => s.visuals.add(mode, kind, at).map(|_| None),
             };
         });
         match outcome {
@@ -426,9 +438,31 @@ impl UiApp {
         }
     }
 
+    /// A kind chip clicked (`None`: last) or dropped at `docked` among the docked blocks.
+    /// The kind list closes either way.
+    fn add_visual(&mut self, kind: VisualKind, docked: Option<usize>) -> Task<Message> {
+        self.adding = None;
+        self.add_list_open = false;
+        let at = docked.and_then(|to| {
+            let settings = self.settings_handle.borrow();
+            let row = settings.data.current_row();
+            self.visuals_page.row_position(row, None, to)
+        });
+        self.edit_row(RowEdit::Add(kind, at))
+    }
+
+    /// Layout mode on or off; leaving it closes the kind list and lets go of a kind chip.
+    fn set_layout_mode(&mut self, on: bool) {
+        self.layout_mode = on;
+        if !on {
+            self.add_list_open = false;
+            self.adding = None;
+        }
+    }
+
     #[cfg(test)]
-    fn refusal_toast(&self) -> Option<&'static str> {
-        self.refusal_toast.map(|(text, _)| text)
+    fn refusal_toast(&self) -> Option<&str> {
+        self.refusal_toast.as_ref().map(|(text, _)| text.as_str())
     }
 
     fn set_rendering_paused(&mut self, paused: bool) {
@@ -501,7 +535,7 @@ impl UiApp {
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
         let visuals_view = self
             .visuals_page
-            .view(self.layout_mode)
+            .view(self.layout_mode, self.adding)
             .map(Message::Visuals);
 
         let now = Instant::now();
@@ -511,9 +545,9 @@ impl UiApp {
                 .then_some("layout mode: drag to arrange | ctrl+L or Esc to finish"),
             self.rendering_paused.then_some("paused (p to resume)"),
             is_active(self.exit_warning_until).then_some("q again to exit"),
-            self.refusal_toast
-                .filter(|&(_, until)| is_active(Some(until)))
-                .map(|(text, _)| text),
+            (self.refusal_toast.as_ref())
+                .filter(|&&(_, until)| is_active(Some(until)))
+                .map(|(text, _)| text.as_str()),
         ];
 
         let overlay = toast_msgs.iter().any(Option::is_some).then(|| {
@@ -531,15 +565,32 @@ impl UiApp {
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Bottom)
         });
-        // Bottom right, clear of the blocks' title strips along the top.
-        let done = self.layout_mode.then(|| {
-            let chip = action_button("Done", Some(Message::ToggleLayoutMode)).padding([2, 8]);
-            fill(chip)
-                .padding(8)
-                .align_x(Horizontal::Right)
-                .align_y(Vertical::Bottom)
-        });
-        stack![visuals_view, overlay, done].into()
+        stack![visuals_view, overlay, self.layout_chips()].into()
+    }
+
+    /// Layout mode's chips: the kinds when listed, "+ Add" and "Done". Bottom right,
+    /// clear of the blocks' title strips along the top. A bar gets small chips on the
+    /// edge away from its resize handle, so they fit in its 24 px.
+    fn layout_chips(&self) -> Option<Element<'_, Message>> {
+        if !self.layout_mode {
+            return None;
+        }
+        let bar = self.main_window.is_bar();
+        let add = VisualsPage::add_chips(self.add_list_open, self.adding, bar);
+        let done = layout_chip("Done", Message::ToggleLayoutMode, bar);
+        let chips = row![add.map(Message::Visuals), done]
+            .spacing(6)
+            .align_y(Vertical::Center);
+        let (inset, edge) = match self.settings_handle.borrow().data.bar.alignment {
+            _ if !bar => ([8, 8], Vertical::Bottom),
+            BarAlignment::Top => ([2, 8], Vertical::Top),
+            BarAlignment::Bottom => ([2, 8], Vertical::Bottom),
+        };
+        let chips = fill(chips)
+            .padding(inset)
+            .align_x(Horizontal::Right)
+            .align_y(edge);
+        Some(chips.into())
     }
 
     fn wrap_bar_resize<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
