@@ -424,18 +424,21 @@ impl UiApp {
                 RowEdit::Duplicate(id) => s.visuals.duplicate(mode, id).map(Some),
                 RowEdit::Remove(id) => s.visuals.remove(mode, id).map(|()| None),
                 RowEdit::Add(kind, at) => s.visuals.add(mode, kind, at).map(|_| None),
-                RowEdit::Restore(stored) => {
+                RowEdit::Restore(mut stored) => {
                     let row = s.visuals.row_mut(mode);
-                    let returning: Vec<_> = (stored.instances.iter().map(|i| i.id))
-                        .filter(|&id| row.instance(id).is_none())
-                        .collect();
-                    *row = stored;
-                    // An instance brought back from a removal returns docked.
-                    for id in returning {
-                        if let Some(instance) = row.instance_mut(id) {
-                            instance.popout.popped_out = false;
+                    // Membership, order, widths, switches and pop-out state come from the
+                    // snapshot; the settings of an instance that stayed are as tuned since.
+                    for instance in &mut stored.instances {
+                        match row.instance(instance.id) {
+                            Some(current) if current.kind == instance.kind => {
+                                instance.config = current.config;
+                            }
+                            Some(_) => {}
+                            // Back from a removal: its own settings, docked.
+                            None => instance.popout.popped_out = false,
                         }
                     }
+                    *row = stored;
                     Ok(None)
                 }
             };

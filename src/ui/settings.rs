@@ -6,7 +6,7 @@ mod oscilloscope;
 mod spectrogram;
 mod spectrum;
 mod stereometer;
-mod waveform;
+pub(in crate::ui) mod waveform;
 
 use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::persistence::settings::{PaletteSettings, SettingsHandle, VisualConfig};

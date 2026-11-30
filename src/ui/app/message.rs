@@ -2072,4 +2072,97 @@ mod instance_tests {
         assert_eq!(app.settings_handle.writes(), before);
         assert_eq!(row_ids(&app), [1, 2, 3, 4]);
     }
+
+    fn speed_of(app: &UiApp, id: u32) -> f32 {
+        let settings = app.settings_handle.borrow();
+        match settings
+            .data
+            .current_row()
+            .instance(InstanceId(id))
+            .unwrap()
+            .config
+        {
+            VisualConfig::Waveform(config) => config.scroll_speed.get(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn is_stacked(app: &UiApp, id: u32) -> bool {
+        let settings = app.settings_handle.borrow();
+        match settings
+            .data
+            .current_row()
+            .instance(InstanceId(id))
+            .unwrap()
+            .config
+        {
+            VisualConfig::Oscilloscope(config) => config.stacked,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn an_undo_keeps_the_settings_tuned_since() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        // Move the waveform to the end, then tune it from its settings page and the
+        // oscilloscope straight in the settings.
+        let drop = VisualsMessage::PaneDropped(InstanceId(2), 3);
+        let _ = update(&mut app, Message::Visuals(drop));
+        assert_eq!(row_ids(&app), [1, 3, 4, 2]);
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::OpenSettings(InstanceId(2))),
+        );
+        let page = app
+            .settings_window
+            .as_ref()
+            .map(|(id, _)| *id)
+            .expect("the page is open");
+        let tune = crate::ui::settings::waveform::Message::ScrollSpeed(123.0);
+        let _ = update(
+            &mut app,
+            Message::Settings(page, SettingsMessage::Waveform(tune)),
+        );
+        app.settings_handle.edit(|s| {
+            let row = s.current_row_mut();
+            let instance = row.instance_mut(InstanceId(3)).unwrap();
+            let VisualConfig::Oscilloscope(config) = &mut instance.config else {
+                unreachable!()
+            };
+            config.stacked = true;
+        });
+        assert_eq!(speed_of(&app, 2), 123.0);
+
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2, 3, 4], "the order is back");
+        assert_eq!(speed_of(&app, 2), 123.0);
+        assert!(is_stacked(&app, 3));
+    }
+
+    #[test]
+    fn an_instance_back_from_a_removal_has_its_own_settings() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "spectrum"},
+            {"id": 2, "kind": "waveform"},
+            {"id": 3, "kind": "oscilloscope", "config": {"stacked": true}},
+        ])));
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let remove = VisualsMessage::RemoveRequested(InstanceId(3));
+        let _ = update(&mut app, Message::Visuals(remove));
+        // Another instance is tuned meanwhile; the one that left keeps what it had.
+        app.settings_handle.edit(|s| {
+            let row = s.current_row_mut();
+            let instance = row.instance_mut(InstanceId(2)).unwrap();
+            let VisualConfig::Waveform(config) = &mut instance.config else {
+                unreachable!()
+            };
+            assert!(config.scroll_speed.set(77.0));
+        });
+        let tuned = speed_of(&app, 2);
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2, 3]);
+        assert!(is_stacked(&app, 3));
+        assert_eq!(speed_of(&app, 2), tuned);
+    }
 }
