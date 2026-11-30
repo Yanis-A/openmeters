@@ -23,8 +23,8 @@ use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::settings::{
-    BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, WidthBasis,
-    clamp_bar_height,
+    BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
+    WidthBasis, clamp_bar_height,
 };
 use crate::ui::config::ConfigPage;
 use crate::ui::outputs::BarOutputs;
@@ -58,6 +58,8 @@ use windowing::layershell_available;
 use windowing::{APP_ID, BarResizeState, MainWindow, open_main_window, open_tool_base_window};
 
 const TOAST_DISPLAY_DURATION: Duration = Duration::from_secs(2);
+/// How many layout changes Ctrl+Z can take back.
+const LAYOUT_HISTORY_CAP: usize = 20;
 
 /// An edit of a row, made through [`UiApp::edit_row`].
 #[derive(Debug, Clone)]
@@ -70,6 +72,8 @@ enum RowEdit {
     /// A new instance of the kind at its position among the row's shown instances;
     /// `None` puts it last.
     Add(VisualKind, Option<usize>),
+    /// A row as it was before a layout change, put back whole by an undo.
+    Restore(VisualRow),
 }
 
 /// What the user is told about a refused row edit; a vanished instance is only logged.
@@ -187,6 +191,8 @@ struct UiApp {
     add_list_open: bool,
     // A kind chip pressed and carried, until it is let go or Escape ends it.
     adding: Option<VisualKind>,
+    // The row as it was before each layout change, newest last, for Ctrl+Z.
+    layout_history: Vec<(RowMode, VisualRow)>,
     held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
     // The right-click menu's window and what it shows (Windows).
     #[cfg(windows)]
@@ -246,6 +252,7 @@ impl UiApp {
             refusal_toast: None,
             add_list_open: false,
             adding: None,
+            layout_history: Vec::new(),
             held_shortcut: None,
             #[cfg(windows)]
             menu: None,
@@ -385,9 +392,12 @@ impl UiApp {
     /// an addition. It writes the settings once; when `mode` is the mode in use the change
     /// reaches the visuals and the windows like any settings change, and the other row's
     /// leaves the screen alone. A refused edit changes nothing and says why. Only a copy
-    /// opens its page; a new visual starts from known settings.
+    /// opens its page; a new visual starts from known settings. In layout mode a change
+    /// that took effect is remembered for [`UiApp::undo_layout`].
     fn edit_row(&mut self, mode: RowMode, edit: RowEdit) -> Task<Message> {
         let page = &self.visuals_page;
+        let before = self.settings_handle.borrow().data.visuals.row(mode).clone();
+        let undoing = matches!(edit, RowEdit::Restore(_));
         let mut outcome = Ok(None);
         self.settings_handle.edit(|s| {
             outcome = match edit {
@@ -414,8 +424,33 @@ impl UiApp {
                 RowEdit::Duplicate(id) => s.visuals.duplicate(mode, id).map(Some),
                 RowEdit::Remove(id) => s.visuals.remove(mode, id).map(|()| None),
                 RowEdit::Add(kind, at) => s.visuals.add(mode, kind, at).map(|_| None),
+                RowEdit::Restore(stored) => {
+                    let row = s.visuals.row_mut(mode);
+                    let returning: Vec<_> = (stored.instances.iter().map(|i| i.id))
+                        .filter(|&id| row.instance(id).is_none())
+                        .collect();
+                    *row = stored;
+                    // An instance brought back from a removal returns docked.
+                    for id in returning {
+                        if let Some(instance) = row.instance_mut(id) {
+                            instance.popout.popped_out = false;
+                        }
+                    }
+                    Ok(None)
+                }
             };
         });
+        // Only a change that took effect in layout mode can be undone, and an undo is not
+        // one itself.
+        if outcome.is_ok()
+            && self.layout_mode
+            && !undoing
+            && self.settings_handle.borrow().data.visuals.row(mode) != &before
+        {
+            self.layout_history.push((mode, before));
+            let excess = (self.layout_history.len()).saturating_sub(LAYOUT_HISTORY_CAP);
+            self.layout_history.drain(..excess);
+        }
         match outcome {
             // The copy opens on its own page, where what tells it apart is set.
             Ok(Some(copy)) => {
@@ -456,9 +491,24 @@ impl UiApp {
     fn set_layout_mode(&mut self, on: bool) {
         self.layout_mode = on;
         if !on {
+            self.layout_history.clear();
             self.add_list_open = false;
             self.adding = None;
         }
+    }
+
+    /// Ctrl+Z in layout mode: puts back the row as it was before the latest change to the
+    /// mode in use. Entries of the other mode wait; with nothing to undo nothing happens.
+    fn undo_layout(&mut self) -> Task<Message> {
+        if !self.layout_mode {
+            return Task::none();
+        }
+        let mode = self.mode_in_use();
+        let Some(at) = self.layout_history.iter().rposition(|(m, _)| *m == mode) else {
+            return Task::none();
+        };
+        let (_, row) = self.layout_history.remove(at);
+        self.edit_row(mode, RowEdit::Restore(row))
     }
 
     /// The reason of a refused edit still on show, for the settings window's sidebar.

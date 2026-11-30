@@ -281,14 +281,18 @@ impl SettingsManager {
         self.changed |= set_if_changed(&mut self.theme, theme);
     }
 
-    fn reload(&mut self) {
+    /// Whether the settings changed on disk (not the theme).
+    fn reload(&mut self) -> bool {
+        let mut settings_changed = false;
         if let Some(settings) = self.document.reload() {
-            self.changed |= set_if_changed(&mut self.data, settings);
+            settings_changed = set_if_changed(&mut self.data, settings);
+            self.changed |= settings_changed;
             self.follow_theme();
         }
         if let Some(theme) = self.theme_document.as_mut().and_then(Document::reload) {
             self.changed |= set_if_changed(&mut self.theme, theme);
         }
+        settings_changed
     }
 
     fn take_change(&mut self) -> Option<(Snapshot, Snapshot)> {
@@ -373,9 +377,10 @@ impl SettingsHandle {
         self.0.borrow_mut().import_theme(name, theme);
     }
 
-    /// Adopts edits made outside since the last reload or save.
-    pub fn reload(&self) {
-        self.0.borrow_mut().reload();
+    /// Adopts edits made outside since the last reload or save; whether the settings
+    /// (not the theme) changed by it.
+    pub fn reload(&self) -> bool {
+        self.0.borrow_mut().reload()
     }
 
     /// What the app last applied and what it should show now, after any change.

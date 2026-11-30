@@ -1005,6 +1005,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         &[
             ("Open or close these settings", "Ctrl+Shift+H"),
             ("Edit the layout", "Ctrl+L"),
+            ("Undo a layout change", "Ctrl+Z"),
             (RIGHT_CLICK, "Right click"),
             ("Pause or resume the meters", "P"),
             (

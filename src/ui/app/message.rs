@@ -47,6 +47,7 @@ pub(super) enum Message {
     ToggleConfig,
     TogglePause,
     ToggleLayoutMode,
+    UndoLayout,
     PopOutOrDock(window::Id),
     BarResizeStart,
     BarResizeMove(iced::Point),
@@ -174,6 +175,14 @@ pub(super) fn app_event(
         {
             Some(Message::ToggleLayoutMode)
         }
+        Key::Character(ch)
+            if ctrl
+                && !shift
+                && status != event::Status::Captured
+                && ch.eq_ignore_ascii_case("z") =>
+        {
+            Some(Message::UndoLayout)
+        }
         Key::Named(keyboard::key::Named::Space) if ctrl => Some(Message::PopOutOrDock(window_id)),
         // A grid cancelling its gesture keeps the Escape that did it.
         Key::Named(keyboard::key::Named::Escape) if status != event::Status::Captured => {
@@ -250,6 +259,13 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             tracing::debug!("[ui] the right-click menu lost focus or got Escape");
             return app.close_menu();
         }
+        // A kind chip carried out of the window is let go; the release that follows would
+        // otherwise add a visual to the next click on the grid.
+        #[cfg(windows)]
+        Message::WindowUnfocused(id) if Some(id) == app.main_window.id() => {
+            app.adding = None;
+            app.add_list_open = false;
+        }
         // The grid cancels its own gestures (it captures the key then), and a carried kind
         // chip is let go first; otherwise Escape leaves layout mode.
         Message::EscapePressed(id) if app.layout_mode && Some(id) == app.main_window.id() => {
@@ -303,6 +319,7 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         Message::ToggleConfig => return app.toggle_config_window(),
         Message::ToggleLayoutMode => app.set_layout_mode(!app.layout_mode),
+        Message::UndoLayout => return app.undo_layout(),
         Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -341,7 +358,10 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         Message::Refresh => app.refresh(),
         Message::SettingsFilesChanged => {
-            app.settings_handle.reload();
+            // Edits from outside replace the row, so what was undoable no longer is.
+            if app.settings_handle.reload() {
+                app.layout_history.clear();
+            }
             app.config_page.refresh_theme_choices();
         }
         Message::Watchdog(generation) => {
@@ -1778,5 +1798,278 @@ mod instance_tests {
         assert_eq!(row_ids(&app), [1, 2, 3, 4]);
         assert!(app.refusal_toast().is_none());
         assert_eq!(app.settings_handle.writes(), before);
+    }
+
+    fn ctrl_z(status: event::Status) -> Option<Message> {
+        let key = Key::Character("z".into());
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyZ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        app_event(event, status, window::Id::unique())
+    }
+
+    fn drop_first_last(app: &mut UiApp) {
+        let drop = VisualsMessage::PaneDropped(InstanceId(1), 3);
+        let _ = update(app, Message::Visuals(drop));
+    }
+
+    #[test]
+    fn ctrl_z_undoes_the_last_layout_change() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        drop_first_last(&mut app);
+        assert_eq!(row_ids(&app), [2, 3, 4, 1]);
+        let before = app.settings_handle.writes();
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+        assert_eq!(app.settings_handle.writes() - before, 1);
+        let order = app.visual_manager.borrow().order();
+        assert_eq!(order, [1, 2, 3, 4].map(InstanceId));
+        assert!(app.layout_history.is_empty(), "an undo is no new entry");
+
+        // Nothing left: nothing happens, and no toast.
+        let before = app.settings_handle.writes();
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(app.settings_handle.writes(), before);
+        assert!(app.refusal_toast().is_none());
+
+        // The shortcut reaches it, unless a text field has the key.
+        let Some(Message::Shortcut(_, _, action)) = ctrl_z(event::Status::Ignored) else {
+            panic!("Ctrl+Z is a shortcut");
+        };
+        assert!(matches!(*action, Message::UndoLayout));
+        assert!(ctrl_z(event::Status::Captured).is_none());
+    }
+
+    #[test]
+    fn ctrl_z_does_nothing_outside_layout_mode() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        drop_first_last(&mut app);
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let mut older = app.settings_handle.borrow().data.current_row().clone();
+        older.instances.reverse();
+        app.layout_history.push((RowMode::Window, older));
+        let before = app.settings_handle.writes();
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [2, 3, 4, 1]);
+        assert_eq!(app.settings_handle.writes(), before);
+    }
+
+    #[test]
+    fn the_history_clears_when_leaving_layout_mode_or_reloading() {
+        let (dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        drop_first_last(&mut app);
+        assert_eq!(app.layout_history.len(), 1);
+        // The app's own write read back is no outside change.
+        app.settings_handle.flush();
+        let _ = update(&mut app, Message::SettingsFilesChanged);
+        assert_eq!(app.layout_history.len(), 1);
+
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert!(app.layout_history.is_empty());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let before = app.settings_handle.writes();
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(app.settings_handle.writes(), before);
+
+        // An outside edit of the file clears it too.
+        let drop = VisualsMessage::PaneDropped(InstanceId(2), 3);
+        let _ = update(&mut app, Message::Visuals(drop));
+        assert_eq!(app.layout_history.len(), 1);
+        app.settings_handle.flush();
+        let path = dir.path().join("settings.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["visuals"]["window"]["instances"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        std::fs::write(&path, value.to_string()).unwrap();
+        let before = row_ids(&app);
+        let _ = update(&mut app, Message::SettingsFilesChanged);
+        assert_ne!(row_ids(&app), before);
+        assert!(app.layout_history.is_empty());
+    }
+
+    #[test]
+    fn a_refused_edit_or_a_no_op_records_nothing() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+            {"id": 2, "kind": "spectrum"},
+        ])));
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        // One of the two can go, the last one left is refused.
+        let remove = |id| Message::Visuals(VisualsMessage::RemoveRequested(InstanceId(id)));
+        let _ = update(&mut app, remove(1));
+        assert_eq!(app.layout_history.len(), 1);
+        let _ = update(&mut app, remove(2));
+        assert_eq!(app.refusal_toast(), Some("keep at least one visual"));
+        assert_eq!(app.layout_history.len(), 1);
+        // A vanished instance and a drop that moves nothing change nothing either.
+        let _ = update(&mut app, remove(99));
+        let drop = VisualsMessage::PaneDropped(InstanceId(2), 0);
+        let _ = update(&mut app, Message::Visuals(drop));
+        assert_eq!(app.layout_history.len(), 1);
+
+        // Outside layout mode nothing is recorded at all.
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let add = VisualsMessage::AddRequested(VisualKind::Loudness, None);
+        let _ = update(&mut app, Message::Visuals(add));
+        assert_eq!(row_ids(&app).len(), 2);
+        assert!(app.layout_history.is_empty());
+    }
+
+    #[test]
+    fn ctrl_z_skips_the_other_modes_entries() {
+        let (_dir, mut app) = app(&serde_json::json!({
+            "bar": {"enabled": false},
+            "visuals": {
+                "window": {"instances": [
+                    {"id": 1, "kind": "spectrum"},
+                    {"id": 2, "kind": "waveform"},
+                    {"id": 3, "kind": "oscilloscope"},
+                ]},
+                "bar": {"instances": [
+                    {"id": 4, "kind": "spectrogram"},
+                    {"id": 5, "kind": "loudness"},
+                ]},
+            },
+        }));
+        let toggle = |app: &mut UiApp, on| {
+            let _ = update(app, Message::Config(ConfigMessage::BarModeToggled(on)));
+        };
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let drop = |app: &mut UiApp, id, to| {
+            let drop = VisualsMessage::PaneDropped(InstanceId(id), to);
+            let _ = update(app, Message::Visuals(drop));
+        };
+        drop(&mut app, 1, 2);
+        assert_eq!(row_ids(&app), [2, 3, 1]);
+        toggle(&mut app, true);
+        drop(&mut app, 4, 1);
+        assert_eq!(row_ids(&app), [5, 4]);
+        // The newest entry is the bar's; the window's waits underneath it.
+        toggle(&mut app, false);
+        let bar_row = |app: &UiApp| {
+            let settings = app.settings_handle.borrow();
+            settings.data.visuals.row(RowMode::Bar).clone()
+        };
+        let bar = bar_row(&app);
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2, 3]);
+        assert_eq!(bar_row(&app), bar);
+        let modes: Vec<_> = app.layout_history.iter().map(|(mode, _)| *mode).collect();
+        assert_eq!(modes, [RowMode::Bar]);
+
+        // And the bar's, in its turn.
+        toggle(&mut app, true);
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [4, 5]);
+        assert!(app.layout_history.is_empty());
+    }
+
+    #[test]
+    fn undoing_a_removal_docks_the_instance_and_undoing_a_copy_closes_its_popout() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "waveform"},
+            {"id": 2, "kind": "spectrum", "popout": {}},
+        ])));
+        let popouts = |app: &UiApp| {
+            let mut ids: Vec<_> = app.popout_windows.values().map(|&(id, _)| id.0).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(popouts(&app), [2]);
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let remove = VisualsMessage::RemoveRequested(InstanceId(2));
+        let _ = update(&mut app, Message::Visuals(remove));
+        assert_eq!(row_ids(&app), [1]);
+        assert!(popouts(&app).is_empty());
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2]);
+        {
+            let settings = app.settings_handle.borrow();
+            let back = settings.data.current_row().instance(InstanceId(2)).unwrap();
+            assert!(!back.popout.popped_out, "it comes back docked");
+        }
+        assert!(popouts(&app).is_empty());
+        assert_eq!(app.visuals_page.pane_ids(), [InstanceId(1), InstanceId(2)]);
+
+        // A copy that was popped out: its window closes with the undo.
+        let duplicate = VisualsMessage::DuplicateRequested(InstanceId(2));
+        let _ = update(&mut app, Message::Visuals(duplicate));
+        let copy = *row_ids(&app)
+            .iter()
+            .find(|id| ![1, 2].contains(id))
+            .unwrap();
+        app.settings_handle.edit(|s| {
+            let row = s.current_row_mut();
+            row.instance_mut(InstanceId(copy))
+                .unwrap()
+                .popout
+                .popped_out = true;
+        });
+        let _ = update(&mut app, Message::Refresh);
+        assert_eq!(popouts(&app), [copy]);
+        let _ = update(&mut app, Message::UndoLayout);
+        assert_eq!(row_ids(&app), [1, 2]);
+        assert!(popouts(&app).is_empty());
+    }
+
+    #[test]
+    fn the_history_keeps_the_last_twenty() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        // Twenty-five alternating drops, each a real change.
+        for round in 0..25 {
+            let to = if round % 2 == 0 { 3 } else { 0 };
+            let drop = VisualsMessage::PaneDropped(InstanceId(1), to);
+            let _ = update(&mut app, Message::Visuals(drop));
+        }
+        assert_eq!(app.layout_history.len(), 20);
+        let before = app.settings_handle.writes();
+        for _ in 0..30 {
+            let _ = update(&mut app, Message::UndoLayout);
+        }
+        assert_eq!(app.settings_handle.writes() - before, 20);
+        assert!(app.layout_history.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn losing_focus_lets_go_of_a_carried_kind_chip() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        let kind = VisualKind::Loudness;
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindPressed(kind)),
+        );
+        assert_eq!(app.adding, Some(kind));
+        // Another window's focus loss is not the main window's.
+        let _ = update(&mut app, Message::WindowUnfocused(window::Id::unique()));
+        assert_eq!(app.adding, Some(kind));
+        let main = app.main_window.id().expect("a main window");
+        let _ = update(&mut app, Message::WindowUnfocused(main));
+        assert_eq!(app.adding, None);
+        assert!(!app.add_list_open);
+        assert!(app.layout_mode);
+        // The release that comes later adds nothing.
+        let before = app.settings_handle.writes();
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindReleased(kind)),
+        );
+        assert_eq!(app.settings_handle.writes(), before);
+        assert_eq!(row_ids(&app), [1, 2, 3, 4]);
     }
 }
