@@ -701,7 +701,8 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
     crate::macros::widget_method!(update Message; this; tree, event, layout, cursor, renderer, clipboard, shell, viewport => {
         let interaction = tree.state.downcast_mut::<Interaction>();
         Self::track_modifiers(interaction, event, shell);
-        if this.cancel_on_escape(interaction, event, shell) {
+        this.cancel_on_unfocus(interaction, event, shell);
+        if this.handle_keys(interaction, event, shell) {
             return;
         }
         if let Event::Mouse(event) = event
@@ -879,21 +880,9 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         }
     }
 
-    /// Escape ends a running gesture, puts the row back as it was and keeps the key, so
-    /// it does not also leave layout mode. With nothing running, the key is the app's.
-    fn cancel_on_escape(
-        &self,
-        interaction: &mut Interaction,
-        event: &Event,
-        shell: &mut Shell<'_, Message>,
-    ) -> bool {
-        let Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            ..
-        }) = event
-        else {
-            return false;
-        };
+    /// Ends a running gesture without publishing it, the row back as it was; whether one
+    /// was running.
+    fn end_gesture(interaction: &mut Interaction, shell: &mut Shell<'_, Message>) -> bool {
         match std::mem::take(&mut interaction.gesture) {
             Gesture::Idle => return false,
             Gesture::Resizing(resizing) => {
@@ -905,8 +894,55 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             Gesture::Pressing { .. } | Gesture::Dragging(_) => {}
         }
         shell.request_redraw();
-        shell.capture_event();
         true
+    }
+
+    /// The keys the grid keeps while a gesture runs: Escape ends it, so it does not also
+    /// leave layout mode, and Ctrl+Z waits, so an undo cannot land under a resize that
+    /// would then write over it. With nothing running, the keys are the app's.
+    fn handle_keys(
+        &self,
+        interaction: &mut Interaction,
+        event: &Event,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
+            return false;
+        };
+        let kept = match key {
+            keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                Self::end_gesture(interaction, shell)
+            }
+            keyboard::Key::Character(ch)
+                if modifiers.control() && !modifiers.shift() && ch.eq_ignore_ascii_case("z") =>
+            {
+                !matches!(interaction.gesture, Gesture::Idle) || self.incoming.is_some()
+            }
+            _ => false,
+        };
+        if kept {
+            shell.capture_event();
+        }
+        kept
+    }
+
+    /// The window losing focus ends any gesture, publishing no edit: the release may never
+    /// come. A block carried in is let go off the row.
+    fn cancel_on_unfocus(
+        &self,
+        interaction: &mut Interaction,
+        event: &Event,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if !matches!(event, Event::Window(iced::window::Event::Unfocused)) {
+            return;
+        }
+        Self::end_gesture(interaction, shell);
+        interaction.hovered_divider = None;
+        if let Some(on_release) = &self.incoming {
+            shell.publish(on_release(None));
+            shell.request_redraw();
+        }
     }
 
     /// Keeps track of Shift; a divider being dragged re-snaps where it stands when it
@@ -1472,20 +1508,47 @@ impl<Message: 'static> GridDriver<Message> {
         }
     }
 
-    pub(crate) fn escape(&mut self) -> bool {
-        let key = keyboard::Key::Named(keyboard::key::Named::Escape);
+    /// A key pressed; whether the grid kept it.
+    fn key(
+        &mut self,
+        key: keyboard::Key,
+        code: keyboard::key::Code,
+        modifiers: keyboard::Modifiers,
+    ) -> bool {
         let event = Event::Keyboard(keyboard::Event::KeyPressed {
             key: key.clone(),
             modified_key: key,
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            physical_key: keyboard::key::Physical::Code(code),
             location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
+            modifiers,
             text: None,
             repeat: false,
         });
         let mut shell = Shell::new(&mut self.messages);
         self.grid
-            .cancel_on_escape(&mut self.interaction, &event, &mut shell)
+            .handle_keys(&mut self.interaction, &event, &mut shell)
+    }
+
+    pub(crate) fn escape(&mut self) -> bool {
+        let key = keyboard::Key::Named(keyboard::key::Named::Escape);
+        self.key(
+            key,
+            keyboard::key::Code::Escape,
+            keyboard::Modifiers::empty(),
+        )
+    }
+
+    pub(crate) fn ctrl_z(&mut self) -> bool {
+        let key = keyboard::Key::Character("z".into());
+        self.key(key, keyboard::key::Code::KeyZ, keyboard::Modifiers::CTRL)
+    }
+
+    /// The window loses focus.
+    pub(crate) fn unfocus(&mut self) {
+        let event = Event::Window(iced::window::Event::Unfocused);
+        let mut shell = Shell::new(&mut self.messages);
+        self.grid
+            .cancel_on_unfocus(&mut self.interaction, &event, &mut shell);
     }
 
     pub(crate) fn dragging(&self) -> bool {
@@ -2300,6 +2363,83 @@ mod tests {
         grid.press(grid.divider(0));
         grid.release();
         assert_eq!(grid.drops(), []);
+    }
+
+    #[test]
+    fn losing_focus_ends_any_gesture_and_publishes_no_edit() {
+        let editing = Editing {
+            on_duplicate: |pane| Test::Dropped(pane, 0),
+            ..editing()
+        };
+        let mut grid =
+            GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing), |_| Test::Hovered);
+        // A block carried by its grip.
+        grid.press(grip_of(0));
+        grid.move_to(Point::new(350.0, 50.0));
+        assert!(grid.dragging());
+        grid.unfocus();
+        assert!(!grid.dragging());
+        grid.release();
+        // A strip button held down.
+        let duplicate = strip_layout(row_of(&[100.0; 4])[2], 100.0)
+            .duplicate
+            .center();
+        assert!(grid.press(duplicate));
+        grid.unfocus();
+        grid.release();
+        assert_eq!(grid.drops(), []);
+
+        // A divider dragged.
+        let mut grid = three_blocks();
+        grid.press(grid.divider(0));
+        grid.move_to(Point::new(170.0, 60.0));
+        grid.unfocus();
+        assert!(!grid.resizing());
+        assert_eq!(
+            grid.resize_widths(),
+            None,
+            "the row goes back to its widths"
+        );
+        grid.move_to(Point::new(200.0, 60.0));
+        grid.release();
+        assert_eq!(grid.drops(), []);
+
+        // A kind carried in is let go off the row.
+        let mut grid =
+            GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing), |_| Test::Hovered)
+                .with_incoming(|at| Test::Dropped(InstanceId(0), at.unwrap_or(usize::MAX)));
+        grid.move_to(Point::new(150.0, 50.0));
+        grid.unfocus();
+        assert_eq!(grid.drops(), [Test::Dropped(InstanceId(0), usize::MAX)]);
+    }
+
+    #[test]
+    fn ctrl_z_waits_while_a_gesture_runs() {
+        let mut grid = three_blocks();
+        assert!(!grid.ctrl_z(), "with nothing running, Ctrl+Z is the app's");
+        grid.press(grid.divider(0));
+        grid.move_to(Point::new(170.0, 60.0));
+        assert!(
+            grid.ctrl_z(),
+            "the grid keeps it while a divider is dragged"
+        );
+        assert!(grid.resizing(), "and the resize goes on");
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[170.0, 130.0, 300.0])]);
+
+        let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+            Test::Hovered
+        });
+        grid.press(grip_of(0));
+        grid.move_to(Point::new(350.0, 50.0));
+        assert!(grid.ctrl_z());
+        assert!(grid.dragging());
+
+        let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+            Test::Hovered
+        })
+        .with_incoming(|_| Test::Other);
+        assert!(grid.ctrl_z(), "and while a kind is carried in");
     }
 
     #[test]
