@@ -32,6 +32,7 @@ pub(super) enum MenuChoice {
     Pause,
     PopOut,
     ResetLayout,
+    EditLayout,
     Shortcuts,
     Quit,
 }
@@ -45,6 +46,7 @@ pub(super) struct MenuState {
     pub on_top: bool,
     pub paused: bool,
     pub popped_out: bool,
+    pub layout_mode: bool,
 }
 
 const WIDTH: f32 = 290.0;
@@ -62,6 +64,11 @@ fn lines(state: &MenuState) -> Vec<Line> {
     use MenuChoice::*;
     let visual = state.kind.label();
     let pop = if state.popped_out { "Dock" } else { "Pop out" };
+    let edit = if state.layout_mode {
+        "Done editing layout"
+    } else {
+        "Edit layout"
+    };
     vec![
         Item(VisualSettings, format!("{visual} settings…"), None, ""),
         Item(Configuration, "Settings…".into(), None, "Ctrl+Shift+H"),
@@ -70,6 +77,7 @@ fn lines(state: &MenuState) -> Vec<Line> {
         Item(AlwaysOnTop, "Always on top".into(), Some(state.on_top), ""),
         Item(Pause, "Pause".into(), Some(state.paused), "P"),
         Item(PopOut, format!("{pop} {visual}"), None, "Ctrl+Space"),
+        Item(EditLayout, edit.into(), None, "Ctrl+L"),
         Item(ResetLayout, "Reset layout".into(), None, ""),
         Separator,
         Item(Shortcuts, "Shortcuts and gestures…".into(), None, ""),

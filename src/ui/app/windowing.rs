@@ -518,6 +518,7 @@ impl UiApp {
                 on_top: data.always_on_top,
                 paused: self.rendering_paused,
                 popped_out: instance.popout.popped_out,
+                layout_mode: self.layout_mode,
             }
         };
         let size = size(&state);
@@ -582,6 +583,7 @@ impl UiApp {
                     instance.popout.popped_out = !instance.popout.popped_out;
                 }
             }),
+            EditLayout => self.layout_mode = !self.layout_mode,
             ResetLayout => settings.edit(|s| s.visuals.reset_row(s.row_mode())),
             Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),

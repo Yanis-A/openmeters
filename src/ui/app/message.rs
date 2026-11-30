@@ -46,6 +46,7 @@ pub(super) enum Message {
     ShortcutReleased(keyboard::key::Physical),
     ToggleConfig,
     TogglePause,
+    ToggleLayoutMode,
     PopOutOrDock(window::Id),
     BarResizeStart,
     BarResizeMove(iced::Point),
@@ -54,7 +55,6 @@ pub(super) enum Message {
     // The right-click menu lost focus, or Escape was pressed in a window (Windows).
     #[cfg(windows)]
     WindowUnfocused(window::Id),
-    #[cfg(windows)]
     EscapePressed(window::Id),
     #[cfg(windows)]
     MenuPicked(
@@ -166,8 +166,15 @@ pub(super) fn app_event(
         Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("h") => {
             Some(Message::ToggleConfig)
         }
+        Key::Character(ch)
+            if ctrl
+                && !shift
+                && status != event::Status::Captured
+                && ch.eq_ignore_ascii_case("l") =>
+        {
+            Some(Message::ToggleLayoutMode)
+        }
         Key::Named(keyboard::key::Named::Space) if ctrl => Some(Message::PopOutOrDock(window_id)),
-        #[cfg(windows)]
         Key::Named(keyboard::key::Named::Escape) => Some(Message::EscapePressed(window_id)),
         Key::Character(ch) if no_modifiers && status != event::Status::Captured => {
             if ch.eq_ignore_ascii_case("p") {
@@ -227,6 +234,11 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             tracing::debug!("[ui] the right-click menu lost focus or got Escape");
             return app.close_menu();
         }
+        // The grid cancels its own gestures (it captures the key then); otherwise Escape
+        // leaves layout mode.
+        Message::EscapePressed(id) if app.layout_mode && Some(id) == app.main_window.id() => {
+            app.layout_mode = false;
+        }
         Message::Visuals(visuals_msg) => app.visuals_page.update(visuals_msg),
         Message::Shortcut(key, at, action) => {
             let previous = app.held_shortcut.replace((key, at));
@@ -241,6 +253,7 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             app.held_shortcut.take_if(|(held, _)| *held == key);
         }
         Message::ToggleConfig => return app.toggle_config_window(),
+        Message::ToggleLayoutMode => app.layout_mode = !app.layout_mode,
         Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -747,6 +760,7 @@ mod instance_tests {
     use crate::persistence::settings::{SettingsHandle, VisualInstance, VisualRow};
     use crate::ui::app::UiConfig;
     use crate::ui::config::instance_names;
+    use crate::ui::visuals::VisualsPage;
     use std::{cell::RefCell, rc::Rc};
 
     fn app(settings: &serde_json::Value) -> (tempfile::TempDir, UiApp) {
@@ -768,6 +782,68 @@ mod instance_tests {
             "bar": {"enabled": false},
             "visuals": {"window": {"instances": instances}},
         })
+    }
+
+    fn ctrl_l(status: event::Status) -> Option<Message> {
+        let key = Key::Character("l".into());
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyL),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        app_event(event, status, window::Id::unique())
+    }
+
+    #[test]
+    fn the_row_is_locked_outside_layout_mode() {
+        assert_eq!(VisualsPage::grid_is_editable(false), (false, false));
+        assert_eq!(VisualsPage::grid_is_editable(true), (true, true));
+    }
+
+    #[test]
+    fn ctrl_l_and_the_menu_toggle_layout_mode() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+        ])));
+        assert!(!app.layout_mode);
+        let press = ctrl_l(event::Status::Ignored).expect("Ctrl+L is a shortcut");
+        let _ = update(&mut app, press);
+        assert!(app.layout_mode);
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert!(!app.layout_mode);
+        #[cfg(windows)]
+        {
+            use crate::ui::app::context_menu::MenuChoice;
+            let _ = app.on_menu_choice(InstanceId(1), MenuChoice::EditLayout);
+            assert!(app.layout_mode);
+            let _ = app.on_menu_choice(InstanceId(1), MenuChoice::EditLayout);
+            assert!(!app.layout_mode);
+        }
+    }
+
+    #[test]
+    fn escape_leaves_layout_mode_when_no_gesture_runs() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+        ])));
+        let main = app.main_window.id().expect("a main window");
+        let _ = update(&mut app, Message::EscapePressed(main));
+        assert!(!app.layout_mode);
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        // Another window's Escape is not the row's.
+        let _ = update(&mut app, Message::EscapePressed(window::Id::unique()));
+        assert!(app.layout_mode);
+        let _ = update(&mut app, Message::EscapePressed(main));
+        assert!(!app.layout_mode);
+    }
+
+    #[test]
+    fn ctrl_l_is_ignored_while_a_text_field_has_focus() {
+        assert!(ctrl_l(event::Status::Captured).is_none());
     }
 
     #[test]

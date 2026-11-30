@@ -112,7 +112,8 @@ pub struct PaneGrid<'a, Message> {
     entries: Vec<(Pane, Content<'a, Message>)>,
     // Moves a pane to an index; repeats of one crossing in an event batch are then no-ops.
     on_drag: Option<fn(Pane, usize) -> Message>,
-    on_resize: fn(ResizeWidths) -> Message,
+    // Without it the row has no dividers.
+    on_resize: Option<fn(ResizeWidths) -> Message>,
     on_hover: fn(Option<Pane>) -> Message,
 }
 
@@ -121,7 +122,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         state: &'a [T],
         view: impl Fn(&'a T) -> (Pane, Content<'a, Message>),
         on_drag: Option<fn(Pane, usize) -> Message>,
-        on_resize: fn(ResizeWidths) -> Message,
+        on_resize: Option<fn(ResizeWidths) -> Message>,
         on_hover: fn(Option<Pane>) -> Message,
     ) -> Self {
         Self {
@@ -140,6 +141,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
     }
 
     fn divider_at(&self, layout: Layout<'_>, cursor: Point) -> Option<usize> {
+        self.on_resize?;
         if !layout.bounds().contains(cursor) {
             return None;
         }
@@ -535,7 +537,9 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                         .map(|(pane, _)| *pane)
                         .zip(resizing.current.iter().copied())
                         .collect();
-                    shell.publish((self.on_resize)(widths));
+                    if let Some(on_resize) = self.on_resize {
+                        shell.publish(on_resize(widths));
+                    }
                     shell.invalidate_layout();
                 }
                 interaction.gesture = Gesture::Idle;

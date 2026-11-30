@@ -29,7 +29,7 @@ use crate::ui::settings::ActiveSettings;
 use crate::ui::theme;
 use crate::ui::visuals::VisualsPage;
 use crate::ui::widgets::{
-    fill,
+    action_button, fill,
     frame_clock::{FrameCoordinator, frame_clock, frame_watchdog},
     scroll_glow::ScrollGlow,
 };
@@ -144,7 +144,8 @@ struct UiApp {
     config_window: Option<window::Id>,
     bar_resize_state: Option<BarResizeState>,
     rendering_paused: bool,
-    toast_until: Option<Instant>,
+    // The main row can be dragged and resized only while this is on.
+    layout_mode: bool,
     main_window: MainWindow,
     bar_outputs: BarOutputs,
     use_layershell: bool,
@@ -201,7 +202,7 @@ impl UiApp {
             config_window: None,
             bar_resize_state: None,
             rendering_paused: false,
-            toast_until: None,
+            layout_mode: false,
             main_window,
             bar_outputs: BarOutputs::default(),
             use_layershell,
@@ -254,8 +255,7 @@ impl UiApp {
         if self.config_window.is_some() {
             subs.push(notifications(self.capture_changes.clone()).map(|()| Message::Refresh));
         }
-        let toasts = [self.toast_until, self.exit_warning_until];
-        if let Some(deadline) = toasts.into_iter().flatten().min() {
+        if let Some(deadline) = self.exit_warning_until {
             subs.push(Subscription::run_with(deadline, toast_timer).map(|()| Message::Refresh));
         }
         Subscription::batch(subs)
@@ -337,7 +337,6 @@ impl UiApp {
         if self.config_window.is_some() {
             self.config_page.refresh_registry();
         }
-        self.toast_until.take_if(|deadline| now >= *deadline);
         self.exit_warning_until.take_if(|deadline| now >= *deadline);
     }
 
@@ -356,7 +355,6 @@ impl UiApp {
         self.config_window = Some(id);
         // Reopened on a visual's page: that page needs its panel again.
         self.sync_visual_page(id);
-        self.toast_until = Some(Instant::now() + TOAST_DISPLAY_DURATION);
         task
     }
 
@@ -410,14 +408,16 @@ impl UiApp {
     }
 
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
-        let config_open = self.config_window.is_some();
-        let visuals_view = self.visuals_page.view(config_open).map(Message::Visuals);
+        let visuals_view = self
+            .visuals_page
+            .view(self.layout_mode)
+            .map(Message::Visuals);
 
         let now = Instant::now();
         let is_active = |deadline: Option<Instant>| deadline.is_some_and(|expires| now < expires);
         let toast_msgs = [
-            (config_open && is_active(self.toast_until))
-                .then_some("drag visuals to rearrange | ctrl+shift+h to close config"),
+            self.layout_mode
+                .then_some("layout mode: drag to arrange | ctrl+L or Esc to finish"),
             self.rendering_paused.then_some("paused (p to resume)"),
             is_active(self.exit_warning_until).then_some("q again to exit"),
         ];
@@ -437,7 +437,14 @@ impl UiApp {
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Bottom)
         });
-        stack![visuals_view, overlay].into()
+        let done = self.layout_mode.then(|| {
+            let chip = action_button("Done", Some(Message::ToggleLayoutMode)).padding([2, 8]);
+            fill(chip)
+                .padding(8)
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Top)
+        });
+        stack![visuals_view, overlay, done].into()
     }
 
     fn wrap_bar_resize<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {

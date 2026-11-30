@@ -16,6 +16,17 @@ pub enum VisualsMessage {
     SettingsRequested(InstanceId),
 }
 
+type DragHandler = fn(Pane, usize) -> VisualsMessage;
+type ResizeHandler = fn(pane_grid::ResizeWidths) -> VisualsMessage;
+
+/// What the grid may do: outside layout mode it has no drag and no dividers.
+fn grid_handlers(layout_mode: bool) -> (Option<DragHandler>, Option<ResizeHandler>) {
+    (
+        layout_mode.then_some(VisualsMessage::PaneMoved as DragHandler),
+        layout_mode.then_some(VisualsMessage::PaneResized as ResizeHandler),
+    )
+}
+
 /// Where a kind stops gaining from extra width; the stretchy kinds never do.
 fn width_cap(kind: VisualKind) -> Option<WidthCap> {
     match kind {
@@ -107,13 +118,15 @@ impl VisualsPage {
             .filter(|&hovered| self.panes.iter().any(|visual| visual.id == hovered))
     }
 
-    pub fn view(&self, reorder_enabled: bool) -> Element<'_, VisualsMessage> {
+    /// The row; only in layout mode can its blocks be dragged or its dividers moved.
+    pub fn view(&self, layout_mode: bool) -> Element<'_, VisualsMessage> {
         if self.panes.is_empty() {
             return container(text("enable some visuals to see them here (Ctrl+Shift+H)"))
                 .center(Length::Fill)
                 .into();
         }
 
+        let (on_drag, on_resize) = grid_handlers(layout_mode);
         Element::new(pane_grid::PaneGrid::new(
             &self.panes,
             |visual| {
@@ -127,10 +140,17 @@ impl VisualsPage {
                 let pans = visual.kind() == VisualKind::Spectrogram;
                 (visual.id, content.pans_with_control(pans))
             },
-            reorder_enabled.then_some(VisualsMessage::PaneMoved),
-            VisualsMessage::PaneResized,
+            on_drag,
+            on_resize,
             VisualsMessage::PaneHovered,
         ))
+    }
+
+    /// Whether the row would get drag and resize handlers for `layout_mode`.
+    #[cfg(test)]
+    pub(in crate::ui) fn grid_is_editable(layout_mode: bool) -> (bool, bool) {
+        let (drag, resize) = grid_handlers(layout_mode);
+        (drag.is_some(), resize.is_some())
     }
 
     #[cfg(test)]
