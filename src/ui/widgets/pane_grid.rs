@@ -18,6 +18,8 @@ use crate::visuals::render::common::{fill_bordered_rect, fill_rect};
 pub type Pane = InstanceId;
 
 const DIVIDER_HIT_WIDTH: f32 = 8.0;
+/// A divider with less room than this to move is inert.
+const MIN_DIVIDER_TRAVEL: f32 = 0.5;
 const EPS: f32 = 0.001;
 /// The title strip laid over the top of each block in layout mode.
 const STRIP_HEIGHT: f32 = 20.0;
@@ -487,20 +489,36 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             .find_map(|((pane, _), child)| child.bounds().contains(cursor).then_some(*pane))
     }
 
+    /// The divider under `cursor`, if it can move.
     fn divider_at(&self, layout: Layout<'_>, cursor: Point) -> Option<usize> {
         self.editing.as_ref()?;
         if !layout.bounds().contains(cursor) {
             return None;
         }
         let half = DIVIDER_HIT_WIDTH / 2.0;
+        self.live_dividers(layout)
+            .find(|&(_, x)| (cursor.x - x).abs() <= half)
+            .map(|(i, _)| i)
+    }
+
+    /// The dividers that can move, with their x. One whose neighbours leave it no room
+    /// (a block at once at its minimum and its largest useful width) is inert: no
+    /// handle, no cursor, no gesture.
+    fn live_dividers<'b>(&'b self, layout: Layout<'b>) -> impl Iterator<Item = (usize, f32)> + 'b {
+        let widths: Vec<_> = layout
+            .children()
+            .map(|c| c.bounds().width.max(0.0))
+            .collect();
+        let height = layout.bounds().height;
         layout
             .children()
             .take(self.entries.len().saturating_sub(1))
             .enumerate()
-            .find_map(|(i, child)| {
-                let x = child.bounds().x + child.bounds().width;
-                ((cursor.x - x).abs() <= half).then_some(i)
+            .filter(move |&(i, _)| {
+                let (low, high) = self.divider_range(&widths, height, i);
+                high - low >= MIN_DIVIDER_TRAVEL
             })
+            .map(|(i, child)| (i, child.bounds().x + child.bounds().width))
     }
 
     /// The block whose strip is under `position`, with that strip; only in layout mode.
@@ -525,6 +543,15 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             Some(position) if self.strip_at(layout, position).is_some() => cursor.levitate(),
             _ => cursor,
         }
+    }
+
+    /// The handles drawn on the dividers that can move, by divider.
+    fn divider_handles(&self, layout: Layout<'_>) -> Vec<(usize, Rectangle)> {
+        let grid = layout.bounds();
+        self.live_dividers(layout)
+            .map(|(i, x)| (i, handle_rect(grid, x)))
+            .filter(|(_, handle)| handle.height > 0.0)
+            .collect()
     }
 
     fn min_widths(&self) -> impl Iterator<Item = f32> + '_ {
@@ -1248,21 +1275,13 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             let divider = Rectangle::new(Point::new(x, grid.y), Size::new(2.0, grid.height));
             fill_rect(renderer, divider, with_alpha(accent, 0.75));
         }
-        // A handle on every divider; the one under the pointer or held is lit.
+        // A handle on every divider that can move; the one under the pointer or held is lit.
         let hot = match interaction.gesture {
             Gesture::Resizing(ref r) => Some(r.divider),
             Gesture::Idle => interaction.hovered_divider,
             Gesture::Pressing { .. } | Gesture::Dragging(_) => None,
         };
-        for (i, slot) in bounds
-            .iter()
-            .take(bounds.len().saturating_sub(1))
-            .enumerate()
-        {
-            let handle = handle_rect(grid, slot.x + slot.width);
-            if handle.height <= 0.0 {
-                continue;
-            }
+        for (i, handle) in self.divider_handles(layout) {
             let color = if hot == Some(i) {
                 with_alpha(accent, 0.95)
             } else {
@@ -1500,6 +1519,18 @@ impl<Message: 'static> GridDriver<Message> {
         let layout = Layout::new(&self.node);
         let slot = layout.children().nth(i).expect("a block").bounds();
         Point::new(slot.x + slot.width, slot.y + slot.height * 0.6)
+    }
+
+    /// The dividers drawn with a handle.
+    pub(crate) fn handles(&self) -> Vec<usize> {
+        let layout = Layout::new(&self.node);
+        let handles = self.grid.divider_handles(layout);
+        handles.into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// The divider whose resize cursor shows at `at`.
+    pub(crate) fn divider_under(&self, at: Point) -> Option<usize> {
+        self.grid.divider_at(Layout::new(&self.node), at)
     }
 
     pub(crate) fn wait(&mut self, time: Duration) {
@@ -2269,6 +2300,50 @@ mod tests {
         grid.press(grid.divider(0));
         grid.release();
         assert_eq!(grid.drops(), []);
+    }
+
+    #[test]
+    fn a_divider_beside_a_frozen_block_is_inert() {
+        // A loudness meter is 140 px at its minimum and at its largest useful width.
+        let open = (0.0, None);
+        let loudness = (140.0, Some(WidthCap::Fixed(140.0)));
+        let mut grid = GridDriver::new(
+            &PANES,
+            &[200.0, 140.0, 200.0, 260.0],
+            100.0,
+            Some(editing()),
+            |_| Test::Hovered,
+        )
+        .with_limits(&[open, loudness, open, open]);
+        assert_eq!(grid.handles(), [2], "no handle on either side of it");
+        for divider in [0, 1] {
+            let at = grid.divider(divider);
+            assert_eq!(grid.divider_under(at), None, "no resize cursor");
+            assert!(!grid.press(at), "the press is the visual's");
+            assert!(!grid.resizing());
+            grid.move_to(Point::new(at.x + 40.0, at.y));
+            grid.release();
+            // Nor half of a double click.
+            grid.press(at);
+            grid.release();
+        }
+        assert_eq!(grid.drops(), [], "nothing moves, nothing is written");
+
+        // The divider between the two stretchy blocks still works.
+        let at = grid.divider(2);
+        assert_eq!(grid.divider_under(at), Some(2));
+        assert!(grid.press(at));
+        grid.move_to(Point::new(at.x + 20.0, at.y));
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[200.0, 140.0, 220.0, 240.0])]);
+
+        // A stereometer in a bar too low for its 100 px minimum is frozen too.
+        let grid = GridDriver::new(&PANES[..2], &[100.0, 500.0], 60.0, Some(editing()), |_| {
+            Test::Hovered
+        })
+        .with_limits(&[(100.0, Some(WidthCap::PerHeight(1.5))), open]);
+        assert!(grid.handles().is_empty());
+        assert_eq!(grid.divider_under(grid.divider(0)), None);
     }
 
     #[test]
