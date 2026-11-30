@@ -147,11 +147,13 @@ impl VisualsPage {
     }
 
     /// The row; only in layout mode do its blocks get a strip, a grip and dividers, and
-    /// does a kind chip being carried (`adding`) show where it would land.
+    /// does a kind chip being carried (`adding`) show where it would land. The strips start
+    /// `strip_top` px below the row's top edge.
     pub fn view(
         &self,
         layout_mode: bool,
         adding: Option<VisualKind>,
+        strip_top: f32,
     ) -> Element<'_, VisualsMessage> {
         let adding = adding.filter(|_| layout_mode);
         if self.panes.is_empty() {
@@ -183,7 +185,8 @@ impl VisualsPage {
             grid_handlers(layout_mode),
             VisualsMessage::PaneHovered,
         )
-        .on_context(VisualsMessage::SettingsRequested);
+        .on_context(VisualsMessage::SettingsRequested)
+        .strip_top(strip_top);
         match adding {
             Some(kind) => Element::new(grid.incoming(move |at| carried_kind(kind, at))),
             None => Element::new(grid),

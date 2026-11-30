@@ -2391,4 +2391,33 @@ mod instance_tests {
         let _ = update(&mut app, Message::EscapePressed(main));
         assert!(!app.layout_mode, "the second leaves layout mode");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_a_bar_the_layout_hint_shows_only_for_a_moment() {
+        use crate::ui::app::BAR_RESIZE_HANDLE_THICKNESS;
+        let later = TOAST_DISPLAY_DURATION + Duration::from_millis(1);
+        let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
+        assert!(app.main_window.is_bar());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let now = Instant::now();
+        assert!(app.layout_hint_shown(now));
+        assert!(
+            !app.layout_hint_shown(now + later),
+            "then the blocks are clear"
+        );
+        assert!(app.layout_mode, "layout mode stays on");
+        // Its strips start below the resize handle along the top of a bottom bar.
+        assert_eq!(app.strip_top(), BAR_RESIZE_HANDLE_THICKNESS);
+        let top =
+            ConfigMessage::BarAlignmentChanged(crate::persistence::settings::BarAlignment::Top);
+        let _ = update(&mut app, Message::Config(top));
+        assert_eq!(app.strip_top(), 0.0);
+
+        // In a window the hint stays, and the strips start at the top.
+        let (_dir2, mut app) = self::app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert!(app.layout_hint_shown(Instant::now() + later * 10));
+        assert_eq!(app.strip_top(), 0.0);
+    }
 }

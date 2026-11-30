@@ -128,7 +128,8 @@ pub(in crate::ui) fn fl_toolbar_color() -> Option<iced::Color> {
 /// The theme Follow FL Studio keeps in step with FL Studio's active theme.
 #[cfg(windows)]
 const FL_ACTIVE_THEME: &str = "FL Studio (active)";
-const BAR_RESIZE_HANDLE_THICKNESS: f32 = 6.0;
+/// The thickness of the bar's resize handle, along the bar's edge away from the screen edge.
+pub(in crate::ui) const BAR_RESIZE_HANDLE_THICKNESS: f32 = 6.0;
 
 fn notifications(notifier: Notifier) -> Subscription<()> {
     Subscription::run_with(notifier, Notifier::receiver)
@@ -218,6 +219,8 @@ struct UiApp {
     // At most one pop-out exists for each instance of the current row.
     popout_windows: HashMap<window::Id, (InstanceId, VisualContent)>,
     exit_warning_until: Option<Instant>,
+    // Layout mode's hint stays this long in a bar, whose blocks it would cover.
+    layout_hint_until: Option<Instant>,
     // Why the last row edit was refused, shown until the deadline.
     refusal_toast: Option<(String, Instant)>,
     // The kinds a new visual can be, shown beside "+ Add" in layout mode.
@@ -282,6 +285,7 @@ impl UiApp {
             settings_scroll: ScrollGlow::default(),
             popout_windows: HashMap::default(),
             exit_warning_until: None,
+            layout_hint_until: None,
             refusal_toast: None,
             add_list_open: false,
             adding: None,
@@ -333,6 +337,7 @@ impl UiApp {
         }
         let toasts = [
             self.exit_warning_until,
+            self.layout_hint_until,
             self.refusal_toast.as_ref().map(|(_, until)| *until),
         ];
         for deadline in toasts.into_iter().flatten() {
@@ -418,6 +423,7 @@ impl UiApp {
             self.config_page.refresh_registry();
         }
         self.exit_warning_until.take_if(|deadline| now >= *deadline);
+        self.layout_hint_until.take_if(|deadline| now >= *deadline);
         self.refusal_toast.take_if(|(_, deadline)| now >= *deadline);
     }
 
@@ -522,10 +528,29 @@ impl UiApp {
     /// Layout mode on or off; leaving it closes the kind list and lets go of a kind chip.
     fn set_layout_mode(&mut self, on: bool) {
         self.layout_mode = on;
+        self.layout_hint_until = on.then(|| Instant::now() + TOAST_DISPLAY_DURATION);
         if !on {
             self.layout_history.clear();
             self.add_list_open = false;
             self.adding = None;
+        }
+    }
+
+    /// Whether layout mode's hint shows: all along in a window; in a bar, over whose low
+    /// blocks it would lie, only for a moment after layout mode comes on.
+    fn layout_hint_shown(&self, now: Instant) -> bool {
+        let fresh = self.layout_hint_until.is_some_and(|until| now < until);
+        self.layout_mode && (fresh || !self.main_window.is_bar())
+    }
+
+    /// How far below the row's top edge the blocks' strips start: clear of the resize
+    /// handle along the top of a bar at the bottom of the screen.
+    fn strip_top(&self) -> f32 {
+        let bottom = self.settings_handle.borrow().data.bar.alignment == BarAlignment::Bottom;
+        if self.main_window.is_bar() && bottom {
+            BAR_RESIZE_HANDLE_THICKNESS
+        } else {
+            0.0
         }
     }
 
@@ -630,13 +655,13 @@ impl UiApp {
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
         let visuals_view = self
             .visuals_page
-            .view(self.layout_mode, self.adding)
+            .view(self.layout_mode, self.adding, self.strip_top())
             .map(Message::Visuals);
 
         let now = Instant::now();
         let is_active = |deadline: Option<Instant>| deadline.is_some_and(|expires| now < expires);
         let toast_msgs = [
-            self.layout_mode
+            self.layout_hint_shown(now)
                 .then_some("layout mode: drag to arrange | ctrl+L or Esc to finish"),
             self.rendering_paused.then_some("paused (p to resume)"),
             is_active(self.exit_warning_until).then_some("q again to exit"),

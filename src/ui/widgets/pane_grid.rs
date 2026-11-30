@@ -26,6 +26,8 @@ const STRIP_HEIGHT: f32 = 20.0;
 /// Below this grid height the strip shrinks to a row of icons in the block's top-left corner.
 const COMPACT_BELOW: f32 = 48.0;
 const COMPACT_ICON: f32 = 16.0;
+/// The least a compact control shrinks to, still easy to click.
+const COMPACT_MIN_ICON: f32 = 12.0;
 const COMPACT_INSET: f32 = 2.0;
 const COMPACT_GAP: f32 = 2.0;
 // Controls keep clear of the dividers' hit zones, so a press is never ambiguous.
@@ -268,21 +270,24 @@ impl Strip {
     }
 }
 
-/// The strip of the block in `slot`, in a grid `grid_height` tall: a band across the
-/// block's top with the grip and name on the left and the buttons on the right, or, in a
-/// grid lower than [`COMPACT_BELOW`], the same four controls as small squares over the
-/// block's top-left corner. Every control stays inside the block.
-fn strip_layout(slot: Rectangle, grid_height: f32) -> Strip {
+/// The strip of the block in `slot`, in a grid `grid_height` tall, `top` px below the
+/// block's top edge (clear of what lies over that edge): a band across the block with
+/// the grip and name on the left and the buttons on the right, or, in a grid lower than
+/// [`COMPACT_BELOW`], the same four controls as small squares near the block's top-left
+/// corner, shrunk to fit under `top` but never below [`COMPACT_MIN_ICON`]. Every control
+/// stays inside the block.
+fn strip_layout(slot: Rectangle, grid_height: f32, top: f32) -> Strip {
     let square =
         |x: f32, y: f32, size: f32| Rectangle::new(Point::new(x, y), Size::new(size, size));
+    let top = top.clamp(0.0, slot.height.max(0.0));
     let room = (slot.width - 2.0 * SIDE_INSET).max(0.0);
     let left = slot.x + SIDE_INSET;
     if grid_height < COMPACT_BELOW {
-        let size = (grid_height - 2.0 * COMPACT_INSET)
-            .min(COMPACT_ICON)
+        let size = (grid_height - top - 2.0 * COMPACT_INSET)
+            .clamp(COMPACT_MIN_ICON, COMPACT_ICON)
             .min((room - 3.0 * COMPACT_GAP) / 4.0)
             .max(0.0);
-        let y = slot.y + COMPACT_INSET;
+        let y = slot.y + top + COMPACT_INSET;
         let at = |i: f32| square(left + i * (size + COMPACT_GAP), y, size);
         let band = Rectangle::new(
             Point::new(left, y),
@@ -297,22 +302,23 @@ fn strip_layout(slot: Rectangle, grid_height: f32) -> Strip {
             name: None,
         };
     }
-    let height = STRIP_HEIGHT.min(slot.height);
+    let height = STRIP_HEIGHT.min(slot.height - top);
     let size = height.min(room / 4.0);
-    let y = slot.y + (height - size) / 2.0;
+    let band_y = slot.y + top;
+    let y = band_y + (height - size) / 2.0;
     let right = slot.x + slot.width - SIDE_INSET;
     let grip = square(left, y, size);
     let duplicate = square(right - 3.0 * size, y, size);
     let name_x = grip.x + grip.width + 2.0;
     let name_width = duplicate.x - 2.0 - name_x;
     Strip {
-        band: Rectangle::new(slot.position(), Size::new(slot.width, height)),
+        band: Rectangle::new(Point::new(slot.x, band_y), Size::new(slot.width, height)),
         grip,
         duplicate,
         settings: square(right - 2.0 * size, y, size),
         remove: square(right - size, y, size),
         name: Some(Rectangle::new(
-            Point::new(name_x, slot.y),
+            Point::new(name_x, band_y),
             Size::new(name_width.max(0.0), height),
         )),
     }
@@ -448,6 +454,8 @@ pub struct PaneGrid<'a, Message> {
     on_context: Option<fn(Pane) -> Message>,
     // A new block carried in from outside while the button is held.
     incoming: Option<OnRelease<'a, Message>>,
+    // How far below the blocks' top edge their strips start.
+    strip_top: f32,
 }
 
 /// Where a block carried in was let go: its position in the row, or `None` off the row.
@@ -466,11 +474,18 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             on_hover,
             on_context: None,
             incoming: None,
+            strip_top: 0.0,
         }
     }
 
     pub fn on_context(mut self, on_context: fn(Pane) -> Message) -> Self {
         self.on_context = Some(on_context);
+        self
+    }
+
+    /// Starts the blocks' strips `top` px below their top edge, clear of what lies over it.
+    pub fn strip_top(mut self, top: f32) -> Self {
+        self.strip_top = top;
         self
     }
 
@@ -526,7 +541,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         self.editing.as_ref()?;
         let height = layout.bounds().height;
         layout.children().enumerate().find_map(|(i, child)| {
-            let strip = strip_layout(child.bounds(), height);
+            let strip = strip_layout(child.bounds(), height, self.strip_top);
             strip.band.contains(position).then_some((i, strip))
         })
     }
@@ -1272,7 +1287,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         };
 
         for (i, ((pane, content), &slot)) in self.entries.iter().zip(&bounds).enumerate() {
-            let strip = strip_layout(slot, grid.height);
+            let strip = strip_layout(slot, grid.height, self.strip_top);
             let radius = if strip.compact() { 3.0 } else { 0.0 };
             let alpha = if strip.compact() { 0.75 } else { 0.6 };
             fill_bordered_rect(
@@ -1435,6 +1450,7 @@ impl<Message: 'static> GridDriver<Message> {
                 on_hover,
                 on_context: None,
                 incoming: None,
+                strip_top: 0.0,
             },
             node: layout::Node::with_children(Size::new(x, height), slots),
             interaction: Interaction {
@@ -1451,7 +1467,10 @@ impl<Message: 'static> GridDriver<Message> {
     pub(crate) fn grip(&self, slot: usize) -> Point {
         let layout = Layout::new(&self.node);
         let bounds = layout.children().nth(slot).expect("a block").bounds();
-        strip_layout(bounds, layout.bounds().height).grip.center()
+        let top = self.grid.strip_top;
+        strip_layout(bounds, layout.bounds().height, top)
+            .grip
+            .center()
     }
 
     /// Whether the grid took the event.
@@ -1952,7 +1971,7 @@ mod tests {
 
     fn grip_of(slot: usize) -> Point {
         let bounds = row_of(&[100.0; 4]);
-        strip_layout(bounds[slot], 100.0).grip.center()
+        strip_layout(bounds[slot], 100.0, 0.0).grip.center()
     }
 
     #[test]
@@ -2039,7 +2058,7 @@ mod tests {
         };
         let mut grid =
             GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing), |_| Test::Hovered);
-        let strip = strip_layout(row_of(&[100.0; 4])[2], 100.0);
+        let strip = strip_layout(row_of(&[100.0; 4])[2], 100.0, 0.0);
         assert!(grid.press(strip.duplicate.center()));
         grid.release();
         // Pressed on Remove, released elsewhere: nothing.
@@ -2058,7 +2077,7 @@ mod tests {
         assert!(height < COMPACT_BELOW);
         for width in [400.0, 120.0, 80.0] {
             let slot = Rectangle::new(Point::new(100.0, 0.0), Size::new(width, height));
-            let strip = strip_layout(slot, height);
+            let strip = strip_layout(slot, height, 0.0);
             let controls = strip.controls();
             for (control, rect) in controls {
                 assert!(
@@ -2081,9 +2100,40 @@ mod tests {
         }
         // A taller grid has the full strip along the block's top.
         let slot = Rectangle::new(Point::ORIGIN, Size::new(300.0, 120.0));
-        let strip = strip_layout(slot, 120.0);
+        let strip = strip_layout(slot, 120.0, 0.0);
         assert_eq!(strip.band.height, STRIP_HEIGHT);
         assert!(strip.name.is_some());
+    }
+
+    #[test]
+    fn in_a_bottom_bar_the_strip_sits_below_the_resize_handle() {
+        // The handle runs along the top edge of a bar at the bottom of the screen.
+        let handle = crate::ui::app::BAR_RESIZE_HANDLE_THICKNESS;
+        let height = 24.0;
+        for width in [400.0, 120.0, 80.0] {
+            let slot = Rectangle::new(Point::new(100.0, 0.0), Size::new(width, height));
+            let strip = strip_layout(slot, height, handle);
+            assert!(strip.compact());
+            for (control, rect) in strip.controls() {
+                assert!(
+                    rect.y >= slot.y + handle,
+                    "{control:?} {rect:?} under the handle"
+                );
+                let inside = rect.x >= slot.x
+                    && rect.x + rect.width <= slot.x + slot.width
+                    && rect.y + rect.height <= slot.y + slot.height;
+                assert!(inside, "{control:?} {rect:?} outside {slot:?}");
+                assert!(rect.width >= COMPACT_MIN_ICON, "{control:?} {rect:?}");
+                assert_eq!(strip.control_at(rect.center()), Some(control));
+            }
+            assert!(strip.band.y >= slot.y + handle);
+        }
+        // A taller bar has its full strip below the handle too.
+        let slot = Rectangle::new(Point::ORIGIN, Size::new(300.0, 60.0));
+        let strip = strip_layout(slot, 60.0, handle);
+        assert!(!strip.compact());
+        assert_eq!(strip.band.y, handle);
+        assert!(strip.grip.y >= handle && strip.name.is_some_and(|name| name.y >= handle));
     }
 
     const OPEN: (f32, f32) = (0.0, f32::INFINITY);
@@ -2381,7 +2431,7 @@ mod tests {
         assert!(!grid.dragging());
         grid.release();
         // A strip button held down.
-        let duplicate = strip_layout(row_of(&[100.0; 4])[2], 100.0)
+        let duplicate = strip_layout(row_of(&[100.0; 4])[2], 100.0, 0.0)
             .duplicate
             .center();
         assert!(grid.press(duplicate));
