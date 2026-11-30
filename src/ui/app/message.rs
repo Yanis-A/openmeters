@@ -62,6 +62,9 @@ pub(super) enum Message {
         crate::domain::visuals::InstanceId,
         Option<super::context_menu::MenuChoice>,
     ),
+    // The right-click menu's window is placed, opened upwards or not (Windows).
+    #[cfg(windows)]
+    MenuPlaced(window::Id, bool),
     // The main window's display refreshes at this interval (Windows).
     #[cfg(windows)]
     DisplayInterval(Option<std::time::Duration>),
@@ -256,6 +259,8 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             let close = app.close_menu();
             return Task::batch([close, app.on_menu_choice(id, choice)]);
         }
+        #[cfg(windows)]
+        Message::MenuPlaced(id, flipped) => app.on_menu_placed(id, flipped),
         #[cfg(windows)]
         // A menu previewed in a development build stays put to be looked at.
         #[cfg(all(windows, debug_assertions))]
@@ -2419,5 +2424,31 @@ mod instance_tests {
         let _ = update(&mut app, Message::ToggleLayoutMode);
         assert!(app.layout_hint_shown(Instant::now() + later * 10));
         assert_eq!(app.strip_top(), 0.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_menu_opened_upwards_unfolds_its_kinds_above_add_a_visual() {
+        use crate::ui::app::context_menu::{MenuChoice, entries};
+        let (_dir, mut app) = app(&four_blocks());
+        open_menu(&mut app, 2);
+        let menu = app
+            .menu
+            .as_ref()
+            .map(|(id, _)| *id)
+            .expect("the menu is open");
+        // Another window's placement is not the menu's.
+        let _ = update(&mut app, Message::MenuPlaced(window::Id::unique(), true));
+        assert!(!app.menu.as_ref().unwrap().1.flipped);
+        let _ = update(&mut app, Message::MenuPlaced(menu, true));
+        pick(&mut app, 2, MenuChoice::AddList);
+        let (_, state) = app.menu.as_ref().expect("the menu stays open");
+        let choices: Vec<_> = entries(state).into_iter().map(|(c, _)| c).collect();
+        let add = choices
+            .iter()
+            .position(|&c| c == MenuChoice::AddList)
+            .unwrap();
+        let last_kind = *VisualKind::ALL.last().unwrap();
+        assert_eq!(choices[add - 1], MenuChoice::AddVisual(last_kind));
     }
 }

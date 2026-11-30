@@ -62,6 +62,8 @@ pub(super) struct MenuState {
     pub layout_mode: bool,
     // "Add a visual" shows its kinds.
     pub add_open: bool,
+    // Opened upwards, ending at the pointer: the kinds unfold above "Add a visual".
+    pub flipped: bool,
 }
 
 const WIDTH: f32 = 290.0;
@@ -100,6 +102,18 @@ fn lines(state: &MenuState) -> Vec<Line> {
     let kinds = if state.add_open { VisualKind::ALL } else { &[] };
     let kinds =
         (kinds.iter()).map(|&kind| Item(AddVisual(kind), kind.label().into(), Mark::Nested, ""));
+    let add = Item(
+        AddList,
+        "Add a visual".into(),
+        Mark::Fold(state.add_open),
+        "",
+    );
+    // A menu opened upwards grows upwards, so "Add a visual" stays under the pointer.
+    let add_and_kinds: Vec<_> = if state.flipped {
+        kinds.chain([add]).collect()
+    } else {
+        std::iter::once(add).chain(kinds).collect()
+    };
     let mut lines = vec![
         Item(
             VisualSettings,
@@ -116,14 +130,8 @@ fn lines(state: &MenuState) -> Vec<Line> {
         Separator,
         Item(Duplicate, "Duplicate".into(), Mark::None, ""),
         Item(Remove, "Remove".into(), Mark::None, ""),
-        Item(
-            AddList,
-            "Add a visual".into(),
-            Mark::Fold(state.add_open),
-            "",
-        ),
     ];
-    lines.extend(kinds);
+    lines.extend(add_and_kinds);
     lines.extend([
         Separator,
         Item(BarMode, "Bar mode".into(), Mark::Check(state.bar), ""),
@@ -156,16 +164,29 @@ pub(super) fn entries(state: &MenuState) -> Vec<(MenuChoice, String)> {
         .collect()
 }
 
-/// The menu's size in logical pixels: its height follows its entries.
-pub(super) fn size(state: &MenuState) -> Size {
-    let height = lines(state)
-        .iter()
-        .map(|line| match line {
+impl Line {
+    fn height(&self) -> f32 {
+        match self {
             Line::Item(..) => ROW_HEIGHT,
             Line::Separator => SEPARATOR_HEIGHT,
-        })
-        .sum::<f32>();
+        }
+    }
+}
+
+/// The menu's size in logical pixels: its height follows its entries.
+pub(super) fn size(state: &MenuState) -> Size {
+    let height = lines(state).iter().map(Line::height).sum::<f32>();
     Size::new(WIDTH, height + 2.0 * PADDING)
+}
+
+/// How far below the menu's top `choice`'s entry starts, in logical pixels.
+#[cfg(test)]
+fn entry_top(state: &MenuState, choice: MenuChoice) -> Option<f32> {
+    let lines = lines(state);
+    let index = lines
+        .iter()
+        .position(|line| matches!(line, Line::Item(c, ..) if *c == choice))?;
+    Some(PADDING + lines[..index].iter().map(Line::height).sum::<f32>())
 }
 
 pub(super) fn view<'a, M: Clone + 'a>(
@@ -220,18 +241,19 @@ pub(super) fn view<'a, M: Clone + 'a>(
         .into()
 }
 
-/// Puts the menu window under the pointer, kept on its monitor, and in front.
+/// Puts the menu window under the pointer, kept on its monitor, and in front; whether
+/// it opened upwards, ending at the pointer.
 ///
 /// Only moved, never sized: crossing to a monitor of another scale makes Windows
 /// rescale the window, and the app keeps its logical size through that. So it
 /// hops onto the pointer's monitor first, then fits there with its real size.
-pub(super) fn place(hwnd: isize) {
+pub(super) fn place(hwnd: isize) -> bool {
     let window = HWND(hwnd as *mut _);
     // SAFETY: plain queries and moves of this thread's live window.
     unsafe {
         let mut at = POINT::default();
         if GetCursorPos(&mut at).is_err() {
-            return;
+            return false;
         }
         let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -239,13 +261,13 @@ pub(super) fn place(hwnd: isize) {
             ..Default::default()
         };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
+            return false;
         }
         let keep_size = SWP_NOSIZE | SWP_NOACTIVATE;
         let _ = SetWindowPos(window, Some(HWND_TOPMOST), at.x, at.y, 0, 0, keep_size);
         let mut rect = RECT::default();
         if GetWindowRect(window, &mut rect).is_err() {
-            return;
+            return false;
         }
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         // The whole monitor, not its work area: that one leaves out the bar's
@@ -263,19 +285,36 @@ pub(super) fn place(hwnd: isize) {
             SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         let _ = SetForegroundWindow(window);
+        flips(at.y, height, area.bottom)
     }
+}
+
+/// Whether a menu of `size` from the pointer at `at` would run past `end`, and so
+/// ends at the pointer instead.
+fn flips(at: i32, size: i32, end: i32) -> bool {
+    at + size > end
 }
 
 /// Where a menu of `size` starts along one axis: from the pointer at `at`,
 /// or ending there when it would run past `end`, and on screen either way.
 fn opening(at: i32, size: i32, start: i32, end: i32) -> i32 {
-    let from = if at + size > end { at - size } else { at };
+    let from = if flips(at, size, end) { at - size } else { at };
     from.min(end - size).max(start)
 }
 
+/// The menu window's top and height, in physical pixels.
+pub(super) fn window_span(hwnd: isize) -> Option<(i32, i32)> {
+    let window = HWND(hwnd as *mut _);
+    let mut rect = RECT::default();
+    // SAFETY: a plain query of this thread's live window.
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    Some((rect.top, rect.bottom - rect.top))
+}
+
 /// Keeps the menu window on its monitor once it grew or shrank in place (a list
-/// unfolded): it keeps its top unless it would then run past the bottom.
-pub(super) fn keep_on_screen(hwnd: isize) {
+/// unfolded), from its top and height `before`: one opened upwards (`flipped`) keeps
+/// its bottom, any other its top, unless it would then run off the monitor.
+pub(super) fn keep_on_screen(hwnd: isize, before: (i32, i32), flipped: bool) {
     let window = HWND(hwnd as *mut _);
     // SAFETY: plain queries and moves of this thread's live window.
     unsafe {
@@ -292,7 +331,9 @@ pub(super) fn keep_on_screen(hwnd: isize) {
             return;
         }
         let area = info.rcMonitor;
-        let y = refit(rect.top, rect.bottom - rect.top, area.top, area.bottom);
+        let (top, height) = before;
+        let size = rect.bottom - rect.top;
+        let y = regrown_top(top, height, size, flipped, area.top, area.bottom);
         if y != rect.top {
             let keep = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
             let _ = SetWindowPos(window, None, rect.left, y, 0, 0, keep);
@@ -304,6 +345,14 @@ pub(super) fn keep_on_screen(hwnd: isize) {
 /// risen just enough to end at `end`, but never above `start`.
 fn refit(top: i32, size: i32, start: i32, end: i32) -> i32 {
     top.min(end - size).max(start)
+}
+
+/// Where a menu that stood at `top`, `old` tall, starts once it is `size` tall: one
+/// opened upwards (`flipped`) keeps its bottom, so the entry under the pointer stays
+/// there as its list unfolds above it; any other keeps its top. Then [`refit`].
+fn regrown_top(top: i32, old: i32, size: i32, flipped: bool, start: i32, end: i32) -> i32 {
+    let top = if flipped { top + old - size } else { top };
+    refit(top, size, start, end)
 }
 
 /// Centers `hwnd` on the work area of the monitor under the pointer. Moved
@@ -353,7 +402,60 @@ mod tests {
             popped_out: false,
             layout_mode: false,
             add_open,
+            flipped: false,
         }
+    }
+
+    #[test]
+    fn a_menu_opened_upwards_keeps_add_a_visual_under_the_pointer() {
+        let flipped = |add_open| MenuState {
+            flipped: true,
+            ..state(add_open)
+        };
+        let (folded, unfolded) = (flipped(false), flipped(true));
+        let height = |state: &MenuState| size(state).height as i32;
+        let entry = |state: &MenuState, top: i32| {
+            top as f32 + entry_top(state, MenuChoice::AddList).expect("the entry")
+        };
+        // Opened from a bar along the bottom of a 1080 px monitor: upwards.
+        let (pointer, end) = (1060, 1080);
+        assert!(flips(pointer, height(&folded), end));
+        let top = opening(pointer, height(&folded), 0, end);
+        let grown = regrown_top(top, height(&folded), height(&unfolded), true, 0, end);
+        assert!(grown < top, "it grows upwards");
+        assert_eq!(entry(&unfolded, grown), entry(&folded, top));
+        // And folding back puts it where it was.
+        let shrunk = regrown_top(grown, height(&unfolded), height(&folded), true, 0, end);
+        assert_eq!(shrunk, top);
+        // The kinds come above the entry, in the same order.
+        let choices: Vec<_> = entries(&unfolded).into_iter().map(|(c, _)| c).collect();
+        let add = choices
+            .iter()
+            .position(|&c| c == MenuChoice::AddList)
+            .unwrap();
+        let kinds = VisualKind::ALL
+            .iter()
+            .map(|&kind| MenuChoice::AddVisual(kind));
+        assert!(
+            choices[add - VisualKind::ALL.len()..add]
+                .iter()
+                .copied()
+                .eq(kinds)
+        );
+
+        // A menu opened downwards keeps its top and lists the kinds below the entry.
+        let (folded, unfolded) = (state(false), state(true));
+        assert!(!flips(20, height(&folded), end));
+        let top = opening(20, height(&folded), 0, end);
+        let grown = regrown_top(top, height(&folded), height(&unfolded), false, 0, end);
+        assert_eq!(grown, top);
+        assert_eq!(entry(&unfolded, grown), entry(&folded, top));
+        let choices: Vec<_> = entries(&unfolded).into_iter().map(|(c, _)| c).collect();
+        let add = choices
+            .iter()
+            .position(|&c| c == MenuChoice::AddList)
+            .unwrap();
+        assert_eq!(choices[add + 1], MenuChoice::AddVisual(VisualKind::ALL[0]));
     }
 
     #[test]

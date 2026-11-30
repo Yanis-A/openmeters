@@ -553,6 +553,7 @@ impl UiApp {
                 popped_out: instance.popout.popped_out,
                 layout_mode: self.layout_mode,
                 add_open: false,
+                flipped: false,
             }
         };
         let size = size(&state);
@@ -572,31 +573,40 @@ impl UiApp {
         tracing::debug!("[ui] opening the right-click menu");
         self.menu = Some((id, state));
         let placed = open.then(move |id| {
-            window::run(id, move |handle| {
-                if let Some(hwnd) = hwnd(handle) {
-                    place(hwnd);
-                }
-            })
+            window::run(id, move |handle| hwnd(handle).is_some_and(place))
+                .map(move |flipped| Message::MenuPlaced(id, flipped))
         });
-        Task::batch([close, placed.discard()])
+        Task::batch([close, placed])
+    }
+
+    /// The menu window `id` is on screen, opened upwards (`flipped`) or not.
+    #[cfg(windows)]
+    pub(super) fn on_menu_placed(&mut self, id: window::Id, flipped: bool) {
+        if let Some((_, state)) = self.menu.as_mut().filter(|(menu, _)| *menu == id) {
+            state.flipped = flipped;
+        }
     }
 
     /// Unfolds or folds the menu's "Add a visual" list. The menu window takes the height
-    /// of its entries, kept on its monitor.
+    /// of its entries, kept on its monitor; opened upwards, it grows upwards.
     #[cfg(windows)]
     fn toggle_menu_add_list(&mut self) -> Task<Message> {
+        use super::context_menu::{keep_on_screen, size, window_span};
         let Some((id, state)) = self.menu.as_mut() else {
             return Task::none();
         };
         state.add_open = !state.add_open;
-        let id = *id;
-        let resize = window::resize(id, super::context_menu::size(state));
-        let refit = window::run(id, |handle| {
-            if let Some(hwnd) = hwnd(handle) {
-                super::context_menu::keep_on_screen(hwnd);
-            }
-        });
-        resize.chain(refit.discard())
+        let (id, size, flipped) = (*id, size(state), state.flipped);
+        // Where it stands before it changes size: a menu opened upwards keeps its bottom.
+        let before = window::run(id, |handle| hwnd(handle).and_then(window_span));
+        before.then(move |before| {
+            let refit = window::run(id, move |handle| {
+                if let (Some(hwnd), Some(before)) = (hwnd(handle), before) {
+                    keep_on_screen(hwnd, before, flipped);
+                }
+            });
+            window::resize(id, size).chain(refit.discard())
+        })
     }
 
     /// Closes the right-click menu, if open.
