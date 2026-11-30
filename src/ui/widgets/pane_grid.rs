@@ -170,12 +170,13 @@ enum Control {
 }
 
 impl Control {
-    // Glyphs every Windows UI font has (WGL4); shaping falls back elsewhere.
+    // Glyphs Segoe UI has (a gear is only in the symbol and emoji fonts); shaping falls
+    // back elsewhere.
     fn glyph(self) -> &'static str {
         match self {
             Self::Grip => "\u{2261}",
             Self::Duplicate => "+",
-            Self::Settings => "\u{2026}",
+            Self::Settings => "*",
             Self::Remove => "\u{00d7}",
         }
     }

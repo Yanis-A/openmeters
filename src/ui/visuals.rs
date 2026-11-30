@@ -15,7 +15,10 @@ pub enum VisualsMessage {
     PaneDropped(Pane, usize),
     PaneResized(pane_grid::ResizeWidths),
     PaneHovered(Option<Pane>),
+    // The block's menu (right click).
     SettingsRequested(InstanceId),
+    // The instance's settings page (the strip's Settings button).
+    OpenSettings(InstanceId),
     DuplicateRequested(InstanceId),
     RemoveRequested(InstanceId),
 }
@@ -26,7 +29,7 @@ fn grid_handlers(layout_mode: bool) -> Option<Editing<VisualsMessage>> {
         on_drop: VisualsMessage::PaneDropped,
         on_resize: VisualsMessage::PaneResized,
         on_duplicate: VisualsMessage::DuplicateRequested,
-        on_settings: VisualsMessage::SettingsRequested,
+        on_settings: VisualsMessage::OpenSettings,
         on_remove: VisualsMessage::RemoveRequested,
     })
 }
@@ -177,6 +180,16 @@ impl VisualsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strip_settings_button_opens_the_page_not_the_menu() {
+        let editing = grid_handlers(true).expect("layout mode has handlers");
+        let message = (editing.on_settings)(InstanceId(3));
+        assert!(matches!(
+            message,
+            VisualsMessage::OpenSettings(InstanceId(3))
+        ));
+    }
 
     #[test]
     fn useful_widths_match_the_spec() {

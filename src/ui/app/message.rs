@@ -251,6 +251,9 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::Visuals(VisualsMessage::DuplicateRequested(id)) => {
             return app.edit_row(RowEdit::Duplicate(id));
         }
+        Message::Visuals(VisualsMessage::OpenSettings(id)) => {
+            return app.show_tab(ConfigTab::Visual(id));
+        }
         Message::Visuals(VisualsMessage::RemoveRequested(id)) => {
             return app.edit_row(RowEdit::Remove(id));
         }
@@ -1197,6 +1200,22 @@ mod instance_tests {
         assert_eq!(app.config_page.tab(), ConfigTab::Visual(copy));
         let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
         assert_eq!(panel, Some(copy));
+    }
+
+    #[test]
+    fn settings_from_the_strip_opens_the_instance_page() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let second = InstanceId(2);
+        let open = VisualsMessage::OpenSettings(second);
+        let _ = update(&mut app, Message::Visuals(open));
+        // Straight to the page, on every platform: no menu in between.
+        #[cfg(windows)]
+        assert!(app.menu.is_none());
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(second));
+        let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
+        assert_eq!(panel, Some(second));
+        assert_eq!(row_ids(&app), [1, 2, 3, 4]);
     }
 
     #[test]
