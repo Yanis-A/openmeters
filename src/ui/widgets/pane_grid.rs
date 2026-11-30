@@ -5,9 +5,10 @@
 // Adapted from iced_widget v0.13.4 pane_grid.
 // See docs/licenses/iced_widget_pane_grid.md for the MIT notice.
 
+use iced::advanced::text::{self as core_text, Renderer as _};
 use iced::advanced::widget::{self, tree::Tree};
 use iced::advanced::{Layout, Renderer as _, Shell, Widget, layout, mouse};
-use iced::{Element, Event, Length, Point, Rectangle, Size, keyboard};
+use iced::{Color, Element, Event, Length, Point, Rectangle, Size, keyboard};
 
 use crate::domain::visuals::InstanceId;
 use crate::util::color::with_alpha;
@@ -17,6 +18,20 @@ pub type Pane = InstanceId;
 
 const DIVIDER_HIT_WIDTH: f32 = 8.0;
 const EPS: f32 = 0.001;
+/// The title strip laid over the top of each block in layout mode.
+const STRIP_HEIGHT: f32 = 20.0;
+/// Below this grid height the strip shrinks to a row of icons in the block's top-left corner.
+const COMPACT_BELOW: f32 = 48.0;
+const COMPACT_ICON: f32 = 16.0;
+const COMPACT_INSET: f32 = 2.0;
+const COMPACT_GAP: f32 = 2.0;
+// Controls keep clear of the dividers' hit zones, so a press is never ambiguous.
+const SIDE_INSET: f32 = DIVIDER_HIT_WIDTH / 2.0;
+const INSERTION_BAR_WIDTH: f32 = 4.0;
+// A press on the grip becomes a drag once the pointer has moved this far.
+const DRAG_THRESHOLD: f32 = 4.0;
+const NAME_TEXT_SIZE: f32 = 11.0;
+const GHOST_TEXT_SIZE: f32 = 13.0;
 
 struct ResizeState {
     divider: usize,
@@ -26,16 +41,28 @@ struct ResizeState {
     current: Vec<f32>,
 }
 
+/// A block picked up by its grip. Nothing moves until it is dropped.
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    pane: Pane,
+    origin: Point,
+    // Where in the block the grip was taken, so the ghost keeps that point under the pointer.
+    grab_dx: f32,
+    x: f32,
+    // Past the threshold: the ghost and the insertion bar show.
+    active: bool,
+}
+
 #[derive(Default)]
 enum Gesture {
     #[default]
     Idle,
-    // A pane picked up at `origin`; `last_x` tells which way it is moving.
-    Dragging {
+    // A strip button held down; it acts when released over itself.
+    Pressing {
         pane: Pane,
-        origin: Point,
-        last_x: f32,
+        control: Control,
     },
+    Dragging(DragState),
     Resizing(ResizeState),
 }
 
@@ -43,7 +70,6 @@ enum Gesture {
 struct Interaction {
     gesture: Gesture,
     cursor_over: Option<Pane>,
-    modifiers: keyboard::Modifiers,
     // Panes can change under a still cursor, so the next move reports the hover again.
     panes: Vec<Pane>,
 }
@@ -55,9 +81,35 @@ impl Interaction {
             _ => None,
         }
     }
+
+    fn active_drag(&self) -> Option<&DragState> {
+        match &self.gesture {
+            Gesture::Dragging(drag) if drag.active => Some(drag),
+            _ => None,
+        }
+    }
 }
 
 pub type ResizeWidths = Vec<(Pane, f32)>;
+
+/// What the row may do in layout mode. Without it the row has no strips, no drag and no
+/// dividers.
+pub struct Editing<Message> {
+    /// A block dropped at its final position among the blocks.
+    pub on_drop: fn(Pane, usize) -> Message,
+    pub on_resize: fn(ResizeWidths) -> Message,
+    pub on_duplicate: fn(Pane) -> Message,
+    pub on_settings: fn(Pane) -> Message,
+    pub on_remove: fn(Pane) -> Message,
+}
+
+impl<Message> Clone for Editing<Message> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Message> Copy for Editing<Message> {}
 
 /// The widest a block's body is worth drawing, resolved once the row's height is known.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,8 +133,8 @@ pub struct Content<'a, Message> {
     min_width: f32,
     basis_width: f32,
     max_width: Option<WidthCap>,
-    // A Ctrl drag pans the pane's view instead of moving the pane.
-    pans_with_control: bool,
+    // The block's name on its strip and on the ghost that follows a drag.
+    title: String,
 }
 
 impl<'a, Message> Content<'a, Message> {
@@ -92,7 +144,7 @@ impl<'a, Message> Content<'a, Message> {
             min_width,
             basis_width,
             max_width: None,
-            pans_with_control: false,
+            title: String::new(),
         }
     }
 
@@ -102,35 +154,164 @@ impl<'a, Message> Content<'a, Message> {
         self
     }
 
-    pub fn pans_with_control(mut self, pans: bool) -> Self {
-        self.pans_with_control = pans;
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
         self
+    }
+}
+
+/// A control of a block's title strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Grip,
+    Duplicate,
+    Settings,
+    Remove,
+}
+
+impl Control {
+    // Glyphs every Windows UI font has (WGL4); shaping falls back elsewhere.
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Grip => "\u{2261}",
+            Self::Duplicate => "+",
+            Self::Settings => "\u{2026}",
+            Self::Remove => "\u{00d7}",
+        }
+    }
+}
+
+/// Where a block's title strip and its controls sit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Strip {
+    // Presses anywhere on it stay with the strip.
+    band: Rectangle,
+    grip: Rectangle,
+    duplicate: Rectangle,
+    settings: Rectangle,
+    remove: Rectangle,
+    // Only the full strip names its block.
+    name: Option<Rectangle>,
+}
+
+impl Strip {
+    fn controls(&self) -> [(Control, Rectangle); 4] {
+        [
+            (Control::Grip, self.grip),
+            (Control::Duplicate, self.duplicate),
+            (Control::Settings, self.settings),
+            (Control::Remove, self.remove),
+        ]
+    }
+
+    fn control_at(&self, position: Point) -> Option<Control> {
+        self.controls()
+            .into_iter()
+            .find_map(|(control, rect)| rect.contains(position).then_some(control))
+    }
+
+    fn compact(&self) -> bool {
+        self.name.is_none()
+    }
+}
+
+/// The strip of the block in `slot`, in a grid `grid_height` tall: a band across the
+/// block's top with the grip and name on the left and the buttons on the right, or, in a
+/// grid lower than [`COMPACT_BELOW`], the same four controls as small squares over the
+/// block's top-left corner. Every control stays inside the block.
+fn strip_layout(slot: Rectangle, grid_height: f32) -> Strip {
+    let square =
+        |x: f32, y: f32, size: f32| Rectangle::new(Point::new(x, y), Size::new(size, size));
+    let room = (slot.width - 2.0 * SIDE_INSET).max(0.0);
+    let left = slot.x + SIDE_INSET;
+    if grid_height < COMPACT_BELOW {
+        let size = (grid_height - 2.0 * COMPACT_INSET)
+            .min(COMPACT_ICON)
+            .min((room - 3.0 * COMPACT_GAP) / 4.0)
+            .max(0.0);
+        let y = slot.y + COMPACT_INSET;
+        let at = |i: f32| square(left + i * (size + COMPACT_GAP), y, size);
+        let band = Rectangle::new(
+            Point::new(left, y),
+            Size::new(4.0 * size + 3.0 * COMPACT_GAP, size),
+        );
+        return Strip {
+            band,
+            grip: at(0.0),
+            duplicate: at(1.0),
+            settings: at(2.0),
+            remove: at(3.0),
+            name: None,
+        };
+    }
+    let height = STRIP_HEIGHT.min(slot.height);
+    let size = height.min(room / 4.0);
+    let y = slot.y + (height - size) / 2.0;
+    let right = slot.x + slot.width - SIDE_INSET;
+    let grip = square(left, y, size);
+    let duplicate = square(right - 3.0 * size, y, size);
+    let name_x = grip.x + grip.width + 2.0;
+    let name_width = duplicate.x - 2.0 - name_x;
+    Strip {
+        band: Rectangle::new(slot.position(), Size::new(slot.width, height)),
+        grip,
+        duplicate,
+        settings: square(right - 2.0 * size, y, size),
+        remove: square(right - size, y, size),
+        name: Some(Rectangle::new(
+            Point::new(name_x, slot.y),
+            Size::new(name_width.max(0.0), height),
+        )),
+    }
+}
+
+/// Where a block dragged from position `dragged` lands for a pointer at `cursor_x`: its
+/// final position, counted as if it were taken out of the row first. The pointer picks
+/// the nearest gap between blocks, so passing a block's middle moves past it.
+fn insertion_index(cursor_x: f32, bounds: &[Rectangle], dragged: usize) -> usize {
+    let gap = bounds
+        .iter()
+        .filter(|slot| slot.center_x() < cursor_x)
+        .count();
+    if gap > dragged { gap - 1 } else { gap }
+}
+
+/// The x of the gap a block dragged from `from` lands in at final position `to`.
+fn insertion_x(bounds: &[Rectangle], from: usize, to: usize) -> Option<f32> {
+    let slot = bounds.get(to)?;
+    match to.cmp(&from) {
+        std::cmp::Ordering::Less => Some(slot.x),
+        std::cmp::Ordering::Greater => Some(slot.x + slot.width),
+        std::cmp::Ordering::Equal => None,
     }
 }
 
 pub struct PaneGrid<'a, Message> {
     entries: Vec<(Pane, Content<'a, Message>)>,
-    // Moves a pane to an index; repeats of one crossing in an event batch are then no-ops.
-    on_drag: Option<fn(Pane, usize) -> Message>,
-    // Without it the row has no dividers.
-    on_resize: Option<fn(ResizeWidths) -> Message>,
+    editing: Option<Editing<Message>>,
     on_hover: fn(Option<Pane>) -> Message,
+    // A right press anywhere in a block's slot, in and out of layout mode.
+    on_context: Option<fn(Pane) -> Message>,
 }
 
 impl<'a, Message: 'a> PaneGrid<'a, Message> {
     pub fn new<T>(
         state: &'a [T],
         view: impl Fn(&'a T) -> (Pane, Content<'a, Message>),
-        on_drag: Option<fn(Pane, usize) -> Message>,
-        on_resize: Option<fn(ResizeWidths) -> Message>,
+        editing: Option<Editing<Message>>,
         on_hover: fn(Option<Pane>) -> Message,
     ) -> Self {
         Self {
             entries: state.iter().map(view).collect(),
-            on_drag,
-            on_resize,
+            editing,
             on_hover,
+            on_context: None,
         }
+    }
+
+    pub fn on_context(mut self, on_context: fn(Pane) -> Message) -> Self {
+        self.on_context = Some(on_context);
+        self
     }
 
     fn pane_at(&self, layout: Layout<'_>, cursor: Point) -> Option<Pane> {
@@ -141,14 +322,14 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
     }
 
     fn divider_at(&self, layout: Layout<'_>, cursor: Point) -> Option<usize> {
-        self.on_resize?;
+        self.editing.as_ref()?;
         if !layout.bounds().contains(cursor) {
             return None;
         }
         let half = DIVIDER_HIT_WIDTH / 2.0;
         layout
             .children()
-            .take(self.entries.len() - 1)
+            .take(self.entries.len().saturating_sub(1))
             .enumerate()
             .find_map(|(i, child)| {
                 let x = child.bounds().x + child.bounds().width;
@@ -156,15 +337,28 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             })
     }
 
-    /// The pane a press at `position` drags, unless Ctrl makes it a pan of that pane's view.
-    fn draggable_at(&self, layout: Layout<'_>, position: Point, control: bool) -> Option<Pane> {
-        self.on_drag?;
-        let (pane, content) = self
-            .entries
-            .iter()
-            .zip(layout.children())
-            .find_map(|(entry, child)| child.bounds().contains(position).then_some(entry))?;
-        (!content.pans_with_control || !control).then_some(*pane)
+    /// The block whose strip is under `position`, with that strip; only in layout mode.
+    fn strip_at(&self, layout: Layout<'_>, position: Point) -> Option<(usize, Strip)> {
+        self.editing.as_ref()?;
+        let height = layout.bounds().height;
+        layout.children().enumerate().find_map(|(i, child)| {
+            let strip = strip_layout(child.bounds(), height);
+            strip.band.contains(position).then_some((i, strip))
+        })
+    }
+
+    fn control_at(&self, layout: Layout<'_>, position: Point) -> Option<(Pane, Control)> {
+        let (index, strip) = self.strip_at(layout, position)?;
+        let control = strip.control_at(position)?;
+        Some((self.entries.get(index)?.0, control))
+    }
+
+    /// What the visuals see of the pointer: nothing while it is over a strip.
+    fn child_cursor(&self, layout: Layout<'_>, cursor: mouse::Cursor) -> mouse::Cursor {
+        match cursor.position() {
+            Some(position) if self.strip_at(layout, position).is_some() => cursor.levitate(),
+            _ => cursor,
+        }
     }
 
     fn min_widths(&self) -> impl Iterator<Item = f32> + '_ {
@@ -195,6 +389,12 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         if !interaction.panes.iter().copied().eq(panes.clone()) {
             interaction.panes = panes.collect();
             interaction.cursor_over = None;
+            // A gesture over blocks that changed under it would act on the wrong ones.
+            interaction.gesture = Gesture::Idle;
+        }
+        // Leaving layout mode ends any gesture; nothing is published.
+        if self.editing.is_none() {
+            interaction.gesture = Gesture::Idle;
         }
         tree.diff_children_custom(
             &self.entries,
@@ -278,9 +478,8 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
 
     crate::macros::widget_method!(update Message; this; tree, event, layout, cursor, renderer, clipboard, shell, viewport => {
         let interaction = tree.state.downcast_mut::<Interaction>();
-        if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
-            interaction.modifiers = *modifiers;
-            shell.request_redraw();
+        if this.cancel_on_escape(interaction, event, shell) {
+            return;
         }
         if let Event::Mouse(event) = event
             && (this.update_resize(interaction, event, shell)
@@ -289,6 +488,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             return;
         }
 
+        let child_cursor = this.child_cursor(layout, cursor);
         for (((_, content), child), child_layout) in this
             .entries
             .iter_mut()
@@ -299,7 +499,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
                 child,
                 event,
                 body_layout(child_layout),
-                cursor,
+                child_cursor,
                 renderer,
                 clipboard,
                 shell,
@@ -313,6 +513,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             let pane = this.pane_at(layout, *position);
             this.hover(interaction, pane, shell);
         }
+        this.context_press(event, layout, cursor, shell);
     });
 
     fn mouse_interaction(
@@ -325,9 +526,22 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
     ) -> mouse::Interaction {
         let interaction = tree.state.downcast_ref::<Interaction>();
         match interaction.gesture {
-            Gesture::Dragging { .. } => return mouse::Interaction::Grabbing,
+            Gesture::Dragging(_) => return mouse::Interaction::Grabbing,
+            Gesture::Pressing { .. } => return mouse::Interaction::Pointer,
             Gesture::Resizing(_) => return mouse::Interaction::ResizingHorizontally,
             Gesture::Idle => {}
+        }
+        if let Some(position) = cursor.position()
+            && let Some((_, strip)) = self.strip_at(layout, position)
+        {
+            return match strip.control_at(position) {
+                Some(Control::Grip) => mouse::Interaction::Grab,
+                Some(_) => mouse::Interaction::Pointer,
+                None if self.divider_at(layout, position).is_some() => {
+                    mouse::Interaction::ResizingHorizontally
+                }
+                None => mouse::Interaction::Idle,
+            };
         }
         let child_interaction = self
             .entries
@@ -354,21 +568,20 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
         if self.divider_at(layout, position).is_some() {
             return mouse::Interaction::ResizingHorizontally;
         }
-        let control = interaction.modifiers.control();
-        if self.draggable_at(layout, position, control).is_some() {
-            return mouse::Interaction::Grab;
-        }
         child_interaction
     }
 
     crate::macros::widget_method!(draw this; tree, renderer, theme, defaults, layout, cursor, viewport => {
         let interaction = tree.state.downcast_ref::<Interaction>();
-        let accent = || theme.extended_palette().primary.base.color;
-        for (((pane, content), child), child_layout) in this
+        // While a block is carried or a button held, the visuals see no pointer.
+        let child_cursor = match interaction.gesture {
+            Gesture::Idle | Gesture::Resizing(_) => this.child_cursor(layout, cursor),
+            Gesture::Pressing { .. } | Gesture::Dragging(_) => mouse::Cursor::Unavailable,
+        };
+        for ((_, content), (child, child_layout)) in this
             .entries
             .iter()
-            .zip(&tree.children)
-            .zip(layout.children())
+            .zip(tree.children.iter().zip(layout.children()))
         {
             renderer.with_layer(child_layout.bounds(), |renderer| {
                 content.body.as_widget().draw(
@@ -377,26 +590,57 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
                     theme,
                     defaults,
                     body_layout(child_layout),
-                    cursor,
+                    child_cursor,
                     viewport,
                 );
             });
-            if matches!(interaction.gesture, Gesture::Dragging { pane: dragged, .. } if dragged == *pane)
-            {
-                let border = iced::border::color(with_alpha(accent(), 0.9)).width(2);
-                let fill = with_alpha(accent(), 0.4);
-                fill_bordered_rect(renderer, child_layout.bounds(), fill, border, true);
-            }
         }
-        if let Some(r) = interaction.resizing()
-            && let Some(child) = layout.children().nth(r.divider)
-        {
-            let b = layout.bounds();
-            let x = child.bounds().x + child.bounds().width - 1.0;
-            let divider = Rectangle::new(Point::new(x, b.y), Size::new(2.0, b.height));
-            fill_rect(renderer, divider, with_alpha(accent(), 0.75));
+        if this.editing.is_some() {
+            // A layer of its own, so it draws over the visuals' layers.
+            renderer.with_layer(layout.bounds(), |renderer| {
+                this.draw_layout_mode(interaction, renderer, theme, layout, cursor);
+            });
         }
     });
+}
+
+/// Text for the grid's own labels, `align_x` within `bounds` and centred vertically.
+fn label(content: &str, size: f32, bounds: Size, align_x: core_text::Alignment) -> core_text::Text {
+    core_text::Text {
+        content: content.to_owned(),
+        bounds,
+        size: iced::Pixels(size),
+        line_height: core_text::LineHeight::default(),
+        font: iced::Font::default(),
+        align_x,
+        align_y: iced::alignment::Vertical::Center,
+        shaping: core_text::Shaping::Auto,
+        wrapping: core_text::Wrapping::None,
+    }
+}
+
+fn fill_label(
+    renderer: &mut iced::Renderer,
+    content: &str,
+    size: f32,
+    rect: Rectangle,
+    centred: bool,
+    color: Color,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 || content.is_empty() {
+        return;
+    }
+    let (align_x, x) = if centred {
+        (core_text::Alignment::Center, rect.center_x())
+    } else {
+        (core_text::Alignment::Left, rect.x)
+    };
+    renderer.fill_text(
+        label(content, size, rect.size(), align_x),
+        Point::new(x, rect.center_y()),
+        color,
+        rect,
+    );
 }
 
 impl<'a, Message: 'a> PaneGrid<'a, Message> {
@@ -404,6 +648,74 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         if state.cursor_over != pane {
             state.cursor_over = pane;
             shell.publish((self.on_hover)(pane));
+        }
+    }
+
+    /// Escape ends a running gesture, puts the row back as it was and keeps the key, so
+    /// it does not also leave layout mode. With nothing running, the key is the app's.
+    fn cancel_on_escape(
+        &self,
+        interaction: &mut Interaction,
+        event: &Event,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) = event
+        else {
+            return false;
+        };
+        match std::mem::take(&mut interaction.gesture) {
+            Gesture::Idle => return false,
+            Gesture::Resizing(resizing) => {
+                if !widths_equal(&resizing.current, &resizing.start) {
+                    shell.invalidate_layout();
+                }
+            }
+            Gesture::Pressing { .. } | Gesture::Dragging(_) => {}
+        }
+        shell.request_redraw();
+        shell.capture_event();
+        true
+    }
+
+    /// A right press the visual left alone opens its block's menu. The whole slot
+    /// answers, margins beside a centred body included.
+    fn context_press(
+        &self,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+            && let Some(on_context) = self.on_context
+            && let Some(pane) = cursor.position().and_then(|p| self.pane_at(layout, p))
+        {
+            shell.publish(on_context(pane));
+            shell.capture_event();
+        }
+    }
+
+    /// Where a drag lands, if it moves its block.
+    fn drop_target(&self, layout: Layout<'_>, drag: &DragState) -> Option<(Pane, usize)> {
+        if !drag.active {
+            return None;
+        }
+        let from = self.entries.iter().position(|(p, _)| *p == drag.pane)?;
+        let bounds: Vec<_> = layout.children().map(|child| child.bounds()).collect();
+        let to = insertion_index(drag.x, &bounds, from);
+        (to != from).then_some((drag.pane, to))
+    }
+
+    fn button_message(&self, pane: Pane, control: Control) -> Option<Message> {
+        let editing = self.editing.as_ref()?;
+        match control {
+            Control::Grip => None,
+            Control::Duplicate => Some((editing.on_duplicate)(pane)),
+            Control::Settings => Some((editing.on_settings)(pane)),
+            Control::Remove => Some((editing.on_remove)(pane)),
         }
     }
 
@@ -415,92 +727,122 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         cursor: mouse::Cursor,
         shell: &mut Shell<'_, Message>,
     ) -> bool {
-        if matches!(event, mouse::Event::CursorLeft) {
-            let dragging = matches!(interaction.gesture, Gesture::Dragging { .. });
-            interaction.gesture = Gesture::Idle;
-            self.hover(interaction, None, shell);
-            if dragging {
-                shell.request_redraw();
-                shell.capture_event();
-            }
-            return dragging;
-        }
-
-        if let Gesture::Dragging {
-            pane,
-            origin,
-            last_x,
-        } = interaction.gesture
-        {
-            match event {
-                mouse::Event::CursorMoved { position } => {
-                    if position.distance(origin) > 5.0
-                        && let Some(idx) = self.entries.iter().position(|(p, _)| *p == pane)
-                    {
-                        let neighbor = if position.x > last_x {
-                            Some(idx + 1)
-                        } else if position.x < last_x {
-                            idx.checked_sub(1)
-                        } else {
-                            None
-                        };
-                        if let Some(n) = neighbor
-                            && let Some(child) = layout.children().nth(n)
+        match &mut interaction.gesture {
+            Gesture::Dragging(drag) => {
+                match event {
+                    mouse::Event::CursorMoved { position } => {
+                        drag.x = position.x;
+                        drag.active |= position.distance(drag.origin) > DRAG_THRESHOLD;
+                        shell.request_redraw();
+                    }
+                    mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                        let target = self.drop_target(layout, drag);
+                        interaction.gesture = Gesture::Idle;
+                        if let Some((pane, to)) = target
+                            && let Some(editing) = &self.editing
                         {
-                            let middle = child.bounds().center_x();
-                            let crossed = (n > idx && position.x > middle)
-                                || (n < idx && position.x < middle);
-                            if crossed && let Some(on_drag) = self.on_drag {
-                                shell.publish(on_drag(pane, n));
-                            }
+                            shell.publish((editing.on_drop)(pane, to));
+                        }
+                        shell.request_redraw();
+                    }
+                    mouse::Event::CursorLeft => {
+                        interaction.gesture = Gesture::Idle;
+                        self.hover(interaction, None, shell);
+                        shell.request_redraw();
+                    }
+                    _ => {}
+                }
+                shell.capture_event();
+                return true;
+            }
+            Gesture::Pressing { pane, control } => {
+                let (pane, control) = (*pane, *control);
+                match event {
+                    mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                        interaction.gesture = Gesture::Idle;
+                        let over = cursor.position().and_then(|p| self.control_at(layout, p));
+                        if over == Some((pane, control))
+                            && let Some(message) = self.button_message(pane, control)
+                        {
+                            shell.publish(message);
                         }
                     }
-                    interaction.gesture = Gesture::Dragging {
-                        pane,
-                        origin,
-                        last_x: position.x,
-                    };
+                    mouse::Event::CursorLeft => {
+                        interaction.gesture = Gesture::Idle;
+                        self.hover(interaction, None, shell);
+                    }
+                    _ => {}
                 }
-                mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                    interaction.gesture = Gesture::Idle;
-                    shell.request_redraw();
-                }
-                _ => {}
+                shell.request_redraw();
+                shell.capture_event();
+                return true;
+            }
+            Gesture::Resizing(_) | Gesture::Idle => {}
+        }
+
+        let (left, right) = match event {
+            mouse::Event::CursorLeft => {
+                self.hover(interaction, None, shell);
+                return false;
+            }
+            mouse::Event::ButtonPressed(mouse::Button::Left) => (true, false),
+            mouse::Event::ButtonPressed(mouse::Button::Right) => (false, true),
+            _ => (false, false),
+        };
+        let Some(position) = cursor.position().filter(|_| left || right) else {
+            return false;
+        };
+        let strip = self.strip_at(layout, position);
+        if right {
+            // A strip's right click is the block's menu, never the visual's.
+            let Some((index, _)) = strip else {
+                return false;
+            };
+            if let Some(on_context) = self.on_context {
+                shell.publish(on_context(self.entries[index].0));
             }
             shell.capture_event();
             return true;
         }
-
-        if let mouse::Event::ButtonPressed(mouse::Button::Left) = event
-            && let Some(position) = cursor.position()
+        if let Some((index, strip)) = strip
+            && let Some(control) = strip.control_at(position)
         {
-            if let Some(divider) = self.divider_at(layout, position) {
-                let start: Vec<_> = layout
-                    .children()
-                    .map(|c| c.bounds().width.max(0.0))
-                    .collect();
-                interaction.gesture = Gesture::Resizing(ResizeState {
-                    divider,
-                    origin_x: position.x,
-                    min: fit_mins(self.min_widths(), start.iter().sum()),
-                    current: start.clone(),
-                    start,
-                });
-                shell.capture_event();
-                shell.request_redraw();
-                return true;
-            }
-            if let Some(pane) = self.draggable_at(layout, position, interaction.modifiers.control())
-            {
-                interaction.gesture = Gesture::Dragging {
+            let pane = self.entries[index].0;
+            interaction.gesture = match control {
+                Control::Grip => Gesture::Dragging(DragState {
                     pane,
                     origin: position,
-                    last_x: position.x,
-                };
-                shell.capture_event();
-                shell.request_redraw();
-                return true;
-            }
+                    grab_dx: position.x
+                        - layout.children().nth(index).map_or(0.0, |c| c.bounds().x),
+                    x: position.x,
+                    active: false,
+                }),
+                control => Gesture::Pressing { pane, control },
+            };
+            shell.capture_event();
+            shell.request_redraw();
+            return true;
+        }
+        if let Some(divider) = self.divider_at(layout, position) {
+            let start: Vec<_> = layout
+                .children()
+                .map(|c| c.bounds().width.max(0.0))
+                .collect();
+            interaction.gesture = Gesture::Resizing(ResizeState {
+                divider,
+                origin_x: position.x,
+                min: fit_mins(self.min_widths(), start.iter().sum()),
+                current: start.clone(),
+                start,
+            });
+            shell.capture_event();
+            shell.request_redraw();
+            return true;
+        }
+        // The rest of a strip, around its name, keeps its presses from the visual.
+        if strip.is_some() {
+            shell.capture_event();
+            return true;
         }
         false
     }
@@ -537,8 +879,8 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                         .map(|(pane, _)| *pane)
                         .zip(resizing.current.iter().copied())
                         .collect();
-                    if let Some(on_resize) = self.on_resize {
-                        shell.publish(on_resize(widths));
+                    if let Some(editing) = &self.editing {
+                        shell.publish((editing.on_resize)(widths));
                     }
                     shell.invalidate_layout();
                 }
@@ -557,6 +899,245 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         }
         shell.capture_event();
         true
+    }
+
+    /// The strips, and while a block is carried its ghost and the insertion bar.
+    fn draw_layout_mode(
+        &self,
+        interaction: &Interaction,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        let palette = theme.extended_palette();
+        let (background, text) = (palette.background.base.color, palette.background.base.text);
+        let accent = palette.primary.base.color;
+        let danger = palette.danger.base.color;
+        let grid = layout.bounds();
+        let bounds: Vec<_> = layout.children().map(|child| child.bounds()).collect();
+        let drag = interaction.active_drag().and_then(|drag| {
+            let from = self.entries.iter().position(|(p, _)| *p == drag.pane)?;
+            Some((from, drag))
+        });
+        // The control lit under the pointer, or the one held down.
+        let lit = match interaction.gesture {
+            Gesture::Idle => cursor.position().and_then(|p| self.control_at(layout, p)),
+            Gesture::Pressing { pane, control } => Some((pane, control)),
+            Gesture::Dragging(drag) => Some((drag.pane, Control::Grip)),
+            Gesture::Resizing(_) => None,
+        };
+
+        for (i, ((pane, content), &slot)) in self.entries.iter().zip(&bounds).enumerate() {
+            let strip = strip_layout(slot, grid.height);
+            let radius = if strip.compact() { 3.0 } else { 0.0 };
+            let alpha = if strip.compact() { 0.75 } else { 0.6 };
+            fill_bordered_rect(
+                renderer,
+                strip.band,
+                with_alpha(background, alpha),
+                iced::border::rounded(radius),
+                true,
+            );
+            for (control, rect) in strip.controls() {
+                if lit == Some((*pane, control)) {
+                    let fill = match control {
+                        Control::Remove => with_alpha(danger, 0.6),
+                        _ => with_alpha(text, 0.18),
+                    };
+                    fill_bordered_rect(renderer, rect, fill, iced::border::rounded(3.0), true);
+                }
+                let size = (rect.height * 0.8).clamp(9.0, 15.0);
+                fill_label(renderer, control.glyph(), size, rect, true, text);
+            }
+            if let Some(name) = strip.name {
+                let color = with_alpha(text, 0.9);
+                fill_label(renderer, &content.title, NAME_TEXT_SIZE, name, false, color);
+            }
+            // The block being carried looks lifted out of its place.
+            if drag.is_some_and(|(from, _)| from == i) {
+                fill_rect(renderer, slot, with_alpha(background, 0.55));
+            }
+        }
+
+        if let Some(r) = interaction.resizing()
+            && let Some(child) = bounds.get(r.divider)
+        {
+            let x = child.x + child.width - 1.0;
+            let divider = Rectangle::new(Point::new(x, grid.y), Size::new(2.0, grid.height));
+            fill_rect(renderer, divider, with_alpha(accent, 0.75));
+        }
+
+        let Some((from, drag)) = drag else {
+            return;
+        };
+        // Above the strips' labels.
+        renderer.with_layer(grid, |renderer| {
+            let width = bounds[from].width.min(grid.width);
+            let x = (drag.x - drag.grab_dx).clamp(grid.x, grid.x + grid.width - width);
+            let ghost = Rectangle::new(Point::new(x, grid.y), Size::new(width, grid.height));
+            let border = iced::border::color(with_alpha(accent, 0.85))
+                .width(1.5)
+                .rounded(2.0);
+            fill_bordered_rect(renderer, ghost, with_alpha(accent, 0.2), border, true);
+            let title = &self.entries[from].1.title;
+            fill_label(renderer, title, GHOST_TEXT_SIZE, ghost, true, text);
+
+            let to = insertion_index(drag.x, &bounds, from);
+            if let Some(gap) = insertion_x(&bounds, from, to) {
+                let max_x = grid.x + grid.width - INSERTION_BAR_WIDTH;
+                let x = (gap - INSERTION_BAR_WIDTH / 2.0).clamp(grid.x, max_x.max(grid.x));
+                let bar = Rectangle::new(
+                    Point::new(x, grid.y),
+                    Size::new(INSERTION_BAR_WIDTH, grid.height),
+                );
+                fill_rect(renderer, bar, accent);
+            }
+        });
+    }
+}
+
+/// Drives a grid's gestures without a window or a renderer.
+#[cfg(test)]
+pub(crate) struct GridDriver<Message: 'static> {
+    grid: PaneGrid<'static, Message>,
+    node: layout::Node,
+    interaction: Interaction,
+    messages: Vec<Message>,
+    cursor: Point,
+}
+
+#[cfg(test)]
+impl<Message: 'static> GridDriver<Message> {
+    pub(crate) fn new(
+        panes: &[Pane],
+        widths: &[f32],
+        height: f32,
+        editing: Option<Editing<Message>>,
+        on_hover: fn(Option<Pane>) -> Message,
+    ) -> Self {
+        let entries = panes
+            .iter()
+            .map(|&pane| {
+                let body = iced::widget::Space::new();
+                (
+                    pane,
+                    Content::new(body, 0.0, 1.0).title(format!("{pane:?}")),
+                )
+            })
+            .collect();
+        let mut x = 0.0;
+        let slots = widths
+            .iter()
+            .map(|&width| {
+                let size = Size::new(width, height);
+                let slot = layout::Node::with_children(size, vec![layout::Node::new(size)])
+                    .move_to(Point::new(x, 0.0));
+                x += width;
+                slot
+            })
+            .collect();
+        Self {
+            grid: PaneGrid {
+                entries,
+                editing,
+                on_hover,
+                on_context: None,
+            },
+            node: layout::Node::with_children(Size::new(x, height), slots),
+            interaction: Interaction {
+                panes: panes.to_vec(),
+                ..Interaction::default()
+            },
+            messages: Vec::new(),
+            cursor: Point::ORIGIN,
+        }
+    }
+
+    /// The middle of block `slot`'s grip.
+    pub(crate) fn grip(&self, slot: usize) -> Point {
+        let layout = Layout::new(&self.node);
+        let bounds = layout.children().nth(slot).expect("a block").bounds();
+        strip_layout(bounds, layout.bounds().height).grip.center()
+    }
+
+    /// Whether the grid took the event.
+    pub(crate) fn mouse(&mut self, event: mouse::Event) -> bool {
+        if let mouse::Event::CursorMoved { position } = event {
+            self.cursor = position;
+        }
+        let layout = Layout::new(&self.node);
+        let mut shell = Shell::new(&mut self.messages);
+        let cursor = mouse::Cursor::Available(self.cursor);
+        self.grid
+            .update_resize(&mut self.interaction, &event, &mut shell)
+            || self.grid.update_interaction(
+                &mut self.interaction,
+                &event,
+                layout,
+                cursor,
+                &mut shell,
+            )
+    }
+
+    pub(crate) fn press(&mut self, at: Point) -> bool {
+        self.cursor = at;
+        self.mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+    }
+
+    pub(crate) fn move_to(&mut self, position: Point) {
+        self.mouse(mouse::Event::CursorMoved { position });
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    }
+
+    pub(crate) fn with_context(mut self, on_context: fn(Pane) -> Message) -> Self {
+        self.grid.on_context = Some(on_context);
+        self
+    }
+
+    /// A right press at `at`, reaching the slot when the grid's own handling leaves it.
+    pub(crate) fn right_press(&mut self, at: Point) {
+        self.cursor = at;
+        let event = mouse::Event::ButtonPressed(mouse::Button::Right);
+        if !self.mouse(event) {
+            let layout = Layout::new(&self.node);
+            let mut shell = Shell::new(&mut self.messages);
+            let cursor = mouse::Cursor::Available(at);
+            self.grid
+                .context_press(&Event::Mouse(event), layout, cursor, &mut shell);
+        }
+    }
+
+    pub(crate) fn escape(&mut self) -> bool {
+        let key = keyboard::Key::Named(keyboard::key::Named::Escape);
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let mut shell = Shell::new(&mut self.messages);
+        self.grid
+            .cancel_on_escape(&mut self.interaction, &event, &mut shell)
+    }
+
+    pub(crate) fn dragging(&self) -> bool {
+        matches!(self.interaction.gesture, Gesture::Dragging(_))
+    }
+
+    /// Everything published so far.
+    pub(crate) fn drops(&self) -> &[Message] {
+        &self.messages
+    }
+
+    pub(crate) fn into_messages(self) -> Vec<Message> {
+        self.messages
     }
 }
 
@@ -810,6 +1391,190 @@ mod tests {
     fn width_caps_resolve_against_the_block_height() {
         assert_eq!(WidthCap::PerHeight(1.5).resolve(100.0), 150.0);
         assert_eq!(WidthCap::Fixed(140.0).resolve(100.0), 140.0);
+    }
+
+    fn row_of(widths: &[f32]) -> Vec<Rectangle> {
+        let mut x = 0.0;
+        widths
+            .iter()
+            .map(|&width| {
+                let slot = Rectangle::new(Point::new(x, 0.0), Size::new(width, 100.0));
+                x += width;
+                slot
+            })
+            .collect()
+    }
+
+    #[test]
+    fn insertion_index_follows_the_nearest_gap() {
+        let bounds = row_of(&[100.0; 4]);
+        // Over the right half of block 1 while dragging block 3: it lands third.
+        assert_eq!(insertion_index(175.0, &bounds, 3), 2);
+        assert_eq!(insertion_index(125.0, &bounds, 3), 1);
+        assert_eq!(insertion_index(-50.0, &bounds, 3), 0);
+        // Over itself, or either gap beside it, nothing moves.
+        assert_eq!(insertion_index(340.0, &bounds, 3), 3);
+        assert_eq!(insertion_index(260.0, &bounds, 3), 3);
+        // Counted as if the dragged block were taken out first.
+        assert_eq!(insertion_index(390.0, &bounds, 0), 3);
+        assert_eq!(insertion_index(260.0, &bounds, 0), 2);
+        assert_eq!(insertion_index(160.0, &bounds, 0), 1);
+        assert_eq!(insertion_index(40.0, &bounds, 0), 0);
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Test {
+        Dropped(Pane, usize),
+        Hovered,
+        Other,
+    }
+
+    fn editing() -> Editing<Test> {
+        Editing {
+            on_drop: Test::Dropped,
+            on_resize: |_| Test::Other,
+            on_duplicate: |_| Test::Other,
+            on_settings: |_| Test::Other,
+            on_remove: |_| Test::Other,
+        }
+    }
+
+    const PANES: [Pane; 4] = [InstanceId(1), InstanceId(2), InstanceId(3), InstanceId(4)];
+
+    fn grip_of(slot: usize) -> Point {
+        let bounds = row_of(&[100.0; 4]);
+        strip_layout(bounds[slot], 100.0).grip.center()
+    }
+
+    #[test]
+    fn a_cancelled_drag_publishes_nothing() {
+        let cancels: [fn(&mut GridDriver<Test>) -> bool; 2] = [
+            |grid| grid.mouse(mouse::Event::CursorLeft),
+            |grid| grid.escape(),
+        ];
+        for cancel in cancels {
+            let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+                Test::Hovered
+            });
+            assert!(grid.press(grip_of(0)), "the grip takes the press");
+            grid.move_to(Point::new(350.0, 50.0));
+            assert!(grid.dragging());
+            assert!(cancel(&mut grid), "the cancel is captured");
+            assert!(!grid.dragging());
+            grid.move_to(Point::new(360.0, 50.0));
+            grid.release();
+            assert_eq!(grid.drops(), [], "nothing moved");
+            // With nothing running, Escape is left to the app.
+            assert!(!grid.escape());
+        }
+    }
+
+    #[test]
+    fn a_drag_publishes_one_drop_on_release() {
+        let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+            Test::Hovered
+        });
+        grid.press(grip_of(0));
+        for x in [60.0, 140.0, 220.0, 260.0, 340.0, 390.0] {
+            grid.move_to(Point::new(x, 50.0));
+            assert_eq!(grid.drops(), [], "nothing moves before the drop");
+        }
+        grid.release();
+        assert_eq!(grid.drops(), [Test::Dropped(PANES[0], 3)]);
+        assert!(!grid.dragging());
+
+        // Dropped where it was: no message.
+        let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+            Test::Hovered
+        });
+        grid.press(grip_of(1));
+        grid.move_to(Point::new(240.0, 50.0));
+        grid.release();
+        assert_eq!(grid.drops(), []);
+    }
+
+    #[test]
+    fn only_the_grip_starts_a_drag_and_only_in_layout_mode() {
+        let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing()), |_| {
+            Test::Hovered
+        });
+        // The visual's own area keeps its presses.
+        assert!(!grid.press(Point::new(50.0, 70.0)));
+        assert!(!grid.dragging());
+        let mut locked = GridDriver::new(&PANES, &[100.0; 4], 100.0, None, |_| Test::Hovered);
+        assert!(!locked.press(grip_of(0)));
+        assert!(!locked.dragging());
+    }
+
+    #[test]
+    fn a_right_press_anywhere_in_a_slot_opens_its_menu() {
+        for editing in [None, Some(editing())] {
+            let layout_mode = editing.is_some();
+            let mut grid = GridDriver::new(&PANES, &[100.0; 4], 100.0, editing, |_| Test::Hovered)
+                .with_context(|pane| Test::Dropped(pane, usize::MAX));
+            // The margin of a block, its strip, and another block's body.
+            grid.right_press(Point::new(102.0, 95.0));
+            grid.right_press(Point::new(150.0, 10.0));
+            grid.right_press(Point::new(350.0, 60.0));
+            let menus = [PANES[1], PANES[1], PANES[3]].map(|pane| Test::Dropped(pane, usize::MAX));
+            assert_eq!(grid.drops(), menus, "layout mode: {layout_mode}");
+        }
+    }
+
+    #[test]
+    fn strip_buttons_act_on_release_over_themselves() {
+        let editing = Editing {
+            on_duplicate: |pane| Test::Dropped(pane, 0),
+            on_remove: |pane| Test::Dropped(pane, 1),
+            ..editing()
+        };
+        let mut grid =
+            GridDriver::new(&PANES, &[100.0; 4], 100.0, Some(editing), |_| Test::Hovered);
+        let strip = strip_layout(row_of(&[100.0; 4])[2], 100.0);
+        assert!(grid.press(strip.duplicate.center()));
+        grid.release();
+        // Pressed on Remove, released elsewhere: nothing.
+        assert!(grid.press(strip.remove.center()));
+        grid.move_to(Point::new(250.0, 70.0));
+        grid.release();
+        // The name's part of the strip keeps its press from the visual.
+        assert!(grid.press(Point::new(230.0, 10.0)));
+        grid.release();
+        assert_eq!(grid.drops(), [Test::Dropped(PANES[2], 0)]);
+    }
+
+    #[test]
+    fn the_compact_strip_keeps_every_control_reachable() {
+        let height = 24.0;
+        assert!(height < COMPACT_BELOW);
+        for width in [400.0, 120.0, 80.0] {
+            let slot = Rectangle::new(Point::new(100.0, 0.0), Size::new(width, height));
+            let strip = strip_layout(slot, height);
+            let controls = strip.controls();
+            for (control, rect) in controls {
+                assert!(
+                    rect.width >= 12.0 && rect.height >= 12.0,
+                    "{control:?} {rect:?}"
+                );
+                let inside = rect.x >= slot.x
+                    && rect.y >= slot.y
+                    && rect.x + rect.width <= slot.x + slot.width
+                    && rect.y + rect.height <= slot.y + slot.height;
+                assert!(inside, "{control:?} {rect:?} outside {slot:?}");
+                assert_eq!(strip.control_at(rect.center()), Some(control));
+            }
+            for (i, (a, ra)) in controls.iter().enumerate() {
+                for (b, rb) in &controls[i + 1..] {
+                    let apart = ra.intersection(rb).is_none_or(|r| r.width * r.height < EPS);
+                    assert!(apart, "{a:?} overlaps {b:?}");
+                }
+            }
+        }
+        // A taller grid has the full strip along the block's top.
+        let slot = Rectangle::new(Point::ORIGIN, Size::new(300.0, 120.0));
+        let strip = strip_layout(slot, 120.0);
+        assert_eq!(strip.band.height, STRIP_HEIGHT);
+        assert!(strip.name.is_some());
     }
 
     #[test]

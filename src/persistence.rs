@@ -93,9 +93,9 @@ pub mod settings {
     pub use super::store::{SettingsHandle, Snapshot};
     pub use super::theme::{ThemeChoice, ThemeFile, ThemeName};
     pub use super::visuals::{
-        LoudnessSettings, OscilloscopeSettings, PopoutWindowSettings, SpectrogramSettings,
-        SpectrumSettings, StereometerSettings, VisualConfig, VisualRow, WaveformSettings,
-        WidthBasis,
+        LoudnessSettings, OscilloscopeSettings, PopoutWindowSettings, RowRefusal,
+        SpectrogramSettings, SpectrumSettings, StereometerSettings, VisualConfig, VisualRow,
+        WaveformSettings, WidthBasis,
     };
     #[cfg(test)]
     pub use super::visuals::{VisualInstance, VisualSettings};

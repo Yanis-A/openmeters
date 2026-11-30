@@ -83,6 +83,9 @@ pub struct SettingsManager {
     // What the running app shows; edits and reloads move `data` and `theme` ahead of it.
     applied: Snapshot,
     changed: bool,
+    // Edits that changed the settings, for tests that count writes.
+    #[cfg(test)]
+    writes: usize,
     document: Document<UiSettings>,
     theme_document: Option<Document<ThemeFile>>,
     // A theme shown over the user's own without replacing it, e.g. FL Studio's
@@ -133,6 +136,8 @@ impl SettingsManager {
             data,
             theme,
             changed: false,
+            #[cfg(test)]
+            writes: 0,
             document,
             theme_document,
             overlay: None,
@@ -169,6 +174,10 @@ impl SettingsManager {
         if self.data != before {
             self.changed = true;
             self.document.save(&self.data, true);
+            #[cfg(test)]
+            {
+                self.writes += 1;
+            }
             self.follow_theme();
         }
     }
@@ -319,6 +328,12 @@ impl SettingsHandle {
 
     pub fn edit(&self, edit: impl FnOnce(&mut UiSettings)) {
         self.0.borrow_mut().edit(edit);
+    }
+
+    /// How many edits have changed the settings so far.
+    #[cfg(test)]
+    pub fn writes(&self) -> usize {
+        self.0.borrow().writes
     }
 
     /// Records what the running app already shows, like a window's size. Runs twice.

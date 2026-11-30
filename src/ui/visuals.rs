@@ -2,29 +2,33 @@
 // Copyright (C) 2026 Maika Namuo
 
 use crate::domain::visuals::{InstanceId, VisualKind};
-use crate::persistence::settings::{SettingsHandle, WidthBasis};
-use crate::ui::widgets::pane_grid::{self, Content as PaneContent, Pane, WidthCap};
+use crate::persistence::settings::{SettingsHandle, VisualRow};
+use crate::ui::config::instance_names;
+use crate::ui::widgets::pane_grid::{self, Content as PaneContent, Editing, Pane, WidthCap};
 use crate::visuals::registry::{VisualContent, VisualSlot};
 use iced::widget::{MouseArea, container, mouse_area, text};
 use iced::{Element, Length};
 
 #[derive(Debug, Clone)]
 pub enum VisualsMessage {
-    PaneMoved(Pane, usize),
+    /// A block dropped at its final position among the row's docked blocks.
+    PaneDropped(Pane, usize),
     PaneResized(pane_grid::ResizeWidths),
     PaneHovered(Option<Pane>),
     SettingsRequested(InstanceId),
+    DuplicateRequested(InstanceId),
+    RemoveRequested(InstanceId),
 }
 
-type DragHandler = fn(Pane, usize) -> VisualsMessage;
-type ResizeHandler = fn(pane_grid::ResizeWidths) -> VisualsMessage;
-
-/// What the grid may do: outside layout mode it has no drag and no dividers.
-fn grid_handlers(layout_mode: bool) -> (Option<DragHandler>, Option<ResizeHandler>) {
-    (
-        layout_mode.then_some(VisualsMessage::PaneMoved as DragHandler),
-        layout_mode.then_some(VisualsMessage::PaneResized as ResizeHandler),
-    )
+/// What the grid may do: outside layout mode it has no strips, no drag and no dividers.
+fn grid_handlers(layout_mode: bool) -> Option<Editing<VisualsMessage>> {
+    layout_mode.then_some(Editing {
+        on_drop: VisualsMessage::PaneDropped,
+        on_resize: VisualsMessage::PaneResized,
+        on_duplicate: VisualsMessage::DuplicateRequested,
+        on_settings: VisualsMessage::SettingsRequested,
+        on_remove: VisualsMessage::RemoveRequested,
+    })
 }
 
 /// Where a kind stops gaining from extra width; the stretchy kinds never do.
@@ -66,50 +70,9 @@ impl VisualsPage {
     }
 
     pub fn update(&mut self, message: VisualsMessage) {
-        match message {
-            VisualsMessage::PaneResized(widths) => {
-                let bases = widths.into_iter().filter_map(|(pane, basis)| {
-                    let shown = self.panes.iter().any(|visual| visual.id == pane);
-                    shown.then_some((pane, WidthBasis::new(basis)?))
-                });
-                self.settings.edit(|s| {
-                    let row = s.current_row_mut();
-                    for (id, basis) in bases {
-                        if let Some(instance) = row.instance_mut(id) {
-                            instance.width = Some(basis);
-                        }
-                    }
-                });
-            }
-            VisualsMessage::PaneMoved(pane, to) => {
-                let mut shown: Vec<_> = self.panes.iter().map(|visual| visual.id).collect();
-                let Some(from) = shown.iter().position(|&id| id == pane) else {
-                    return;
-                };
-                if from == to || to >= shown.len() {
-                    return;
-                }
-                let moved = shown.remove(from);
-                shown.insert(to, moved);
-                self.settings.edit(|s| {
-                    let row = s.current_row_mut();
-                    // Shown visuals trade slots; hidden ones keep theirs.
-                    let slots: Vec<_> = (row.instances.iter().enumerate())
-                        .filter(|(_, instance)| shown.contains(&instance.id))
-                        .map(|(slot, _)| slot)
-                        .collect();
-                    let moved: Vec<_> = (shown.iter())
-                        .filter_map(|&id| row.instance(id).cloned())
-                        .collect();
-                    if moved.len() == slots.len() {
-                        for (slot, instance) in slots.into_iter().zip(moved) {
-                            row.instances[slot] = instance;
-                        }
-                    }
-                });
-            }
-            VisualsMessage::PaneHovered(pane) => self.hovered_pane = pane,
-            VisualsMessage::SettingsRequested(_) => {}
+        // Row edits are the app's (`UiApp::edit_row`); this page only follows the pointer.
+        if let VisualsMessage::PaneHovered(pane) = message {
+            self.hovered_pane = pane;
         }
     }
 
@@ -118,7 +81,7 @@ impl VisualsPage {
             .filter(|&hovered| self.panes.iter().any(|visual| visual.id == hovered))
     }
 
-    /// The row; only in layout mode can its blocks be dragged or its dividers moved.
+    /// The row; only in layout mode do its blocks get a strip, a grip and dividers.
     pub fn view(&self, layout_mode: bool) -> Element<'_, VisualsMessage> {
         if self.panes.is_empty() {
             return container(text("enable some visuals to see them here (Ctrl+Shift+H)"))
@@ -126,36 +89,77 @@ impl VisualsPage {
                 .into();
         }
 
-        let (on_drag, on_resize) = grid_handlers(layout_mode);
-        Element::new(pane_grid::PaneGrid::new(
+        let names = instance_names(self.settings.borrow().data.current_row());
+        let grid = pane_grid::PaneGrid::new(
             &self.panes,
-            |visual| {
+            move |visual| {
+                let name = names.get(&visual.id).cloned();
                 let content = PaneContent::new(
-                    visual_area(visual.id, &visual.content),
+                    visual.content.render(),
                     visual.min_width,
                     visual.width_basis.get(),
                 )
-                .max_width(width_cap(visual.kind()));
-                // Ctrl drags pan a zoomed spectrogram.
-                let pans = visual.kind() == VisualKind::Spectrogram;
-                (visual.id, content.pans_with_control(pans))
+                .max_width(width_cap(visual.kind()))
+                .title(name.unwrap_or_else(|| visual.kind().label().to_owned()));
+                (visual.id, content)
             },
-            on_drag,
-            on_resize,
+            grid_handlers(layout_mode),
             VisualsMessage::PaneHovered,
-        ))
+        );
+        Element::new(grid.on_context(VisualsMessage::SettingsRequested))
     }
 
-    /// Whether the row would get drag and resize handlers for `layout_mode`.
+    /// Whether the row would get its layout-mode handlers for `layout_mode`.
     #[cfg(test)]
-    pub(in crate::ui) fn grid_is_editable(layout_mode: bool) -> (bool, bool) {
-        let (drag, resize) = grid_handlers(layout_mode);
-        (drag.is_some(), resize.is_some())
+    pub(in crate::ui) fn grid_is_editable(layout_mode: bool) -> bool {
+        grid_handlers(layout_mode).is_some()
     }
 
+    /// What the grid publishes when block `from`'s grip is pressed and dragged through
+    /// `path` (x positions) in a row of `widths`, then released.
     #[cfg(test)]
+    pub(in crate::ui) fn drag_in_row(
+        ids: &[InstanceId],
+        widths: &[f32],
+        from: usize,
+        path: &[f32],
+    ) -> Vec<VisualsMessage> {
+        use pane_grid::GridDriver;
+        let handlers = grid_handlers(true);
+        let mut grid = GridDriver::new(ids, widths, 100.0, handlers, VisualsMessage::PaneHovered);
+        grid.press(grid.grip(from));
+        for &x in path {
+            grid.move_to(iced::Point::new(x, 60.0));
+        }
+        grid.release();
+        grid.into_messages()
+    }
+
+    /// The docked blocks, in the order the grid shows them.
     pub(in crate::ui) fn pane_ids(&self) -> Vec<InstanceId> {
         self.panes.iter().map(|visual| visual.id).collect()
+    }
+
+    /// The position among `row`'s shown instances that puts `id` at position `to` among
+    /// the grid's docked blocks: just before the block now there, or right after the last
+    /// one. Shown instances the grid lacks (popped out) keep their place between theirs.
+    pub(in crate::ui) fn row_position(
+        &self,
+        row: &VisualRow,
+        id: InstanceId,
+        to: usize,
+    ) -> Option<usize> {
+        let others: Vec<_> = (self.panes.iter().map(|visual| visual.id))
+            .filter(|&pane| pane != id)
+            .collect();
+        let shown: Vec<_> = (row.shown().map(|instance| instance.id))
+            .filter(|&shown| shown != id)
+            .collect();
+        let at = |pane: &InstanceId| shown.iter().position(|shown| shown == pane);
+        match others.get(to) {
+            Some(before) => at(before),
+            None => others.last().and_then(at).map(|last| last + 1),
+        }
     }
 
     pub(in crate::ui) fn show_slots<'a>(

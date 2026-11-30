@@ -22,7 +22,9 @@ mod windowing;
 use crate::domain::visuals::InstanceId;
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
-use crate::persistence::settings::{BarAlignment, SettingsHandle, clamp_bar_height};
+use crate::persistence::settings::{
+    BarAlignment, RowRefusal, SettingsHandle, WidthBasis, clamp_bar_height,
+};
 use crate::ui::config::ConfigPage;
 use crate::ui::outputs::BarOutputs;
 use crate::ui::settings::ActiveSettings;
@@ -55,6 +57,27 @@ use windowing::layershell_available;
 use windowing::{APP_ID, BarResizeState, MainWindow, open_main_window, open_tool_base_window};
 
 const TOAST_DISPLAY_DURATION: Duration = Duration::from_secs(2);
+
+/// An edit of the row in use, made through [`UiApp::edit_row`].
+#[derive(Debug, Clone)]
+enum RowEdit {
+    /// The block at its final position among the docked blocks.
+    Drop(InstanceId, usize),
+    Resize(crate::ui::widgets::pane_grid::ResizeWidths),
+    Duplicate(InstanceId),
+    Remove(InstanceId),
+}
+
+/// What the user is told about a refused row edit; a vanished instance is only logged.
+fn refusal_text(refusal: RowRefusal) -> Option<&'static str> {
+    match refusal {
+        RowRefusal::TooManyShown => Some("at most 8 visuals at once"),
+        RowRefusal::RowFull => Some("this row is full (16)"),
+        RowRefusal::LastInstance => Some("keep at least one visual"),
+        RowRefusal::UnknownInstance => None,
+    }
+}
+
 /// The colour of FL Studio's top bar, if FL is open (Windows).
 #[cfg(windows)]
 pub(in crate::ui) fn fl_toolbar_color() -> Option<iced::Color> {
@@ -154,6 +177,8 @@ struct UiApp {
     // At most one pop-out exists for each instance of the current row.
     popout_windows: HashMap<window::Id, (InstanceId, VisualContent)>,
     exit_warning_until: Option<Instant>,
+    // Why the last row edit was refused, shown until the deadline.
+    refusal_toast: Option<(&'static str, Instant)>,
     held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
     // The right-click menu's window and what it shows (Windows).
     #[cfg(windows)]
@@ -210,6 +235,7 @@ impl UiApp {
             settings_scroll: ScrollGlow::default(),
             popout_windows: HashMap::default(),
             exit_warning_until: None,
+            refusal_toast: None,
             held_shortcut: None,
             #[cfg(windows)]
             menu: None,
@@ -255,7 +281,11 @@ impl UiApp {
         if self.config_window.is_some() {
             subs.push(notifications(self.capture_changes.clone()).map(|()| Message::Refresh));
         }
-        if let Some(deadline) = self.exit_warning_until {
+        let toasts = [
+            self.exit_warning_until,
+            self.refusal_toast.map(|(_, until)| until),
+        ];
+        for deadline in toasts.into_iter().flatten() {
             subs.push(Subscription::run_with(deadline, toast_timer).map(|()| Message::Refresh));
         }
         Subscription::batch(subs)
@@ -338,6 +368,67 @@ impl UiApp {
             self.config_page.refresh_registry();
         }
         self.exit_warning_until.take_if(|deadline| now >= *deadline);
+        self.refusal_toast.take_if(|(_, deadline)| now >= *deadline);
+    }
+
+    /// The one path every edit of the row in use takes: a drop, a resize, a duplicate or
+    /// a removal. It writes the settings once, and the change reaches the visuals and the
+    /// windows like any settings change. A refused edit changes nothing and says why.
+    fn edit_row(&mut self, edit: RowEdit) -> Task<Message> {
+        let page = &self.visuals_page;
+        let mut outcome = Ok(None);
+        self.settings_handle.edit(|s| {
+            let mode = s.row_mode();
+            outcome = match edit {
+                RowEdit::Drop(id, to) => {
+                    let row = s.visuals.row_mut(mode);
+                    if let Some(to) = page.row_position(row, id, to) {
+                        row.move_shown(id, to);
+                    }
+                    Ok(None)
+                }
+                RowEdit::Resize(widths) => {
+                    let docked = page.pane_ids();
+                    let row = s.visuals.row_mut(mode);
+                    for (id, basis) in widths {
+                        if docked.contains(&id)
+                            && let Some(basis) = WidthBasis::new(basis)
+                            && let Some(instance) = row.instance_mut(id)
+                        {
+                            instance.width = Some(basis);
+                        }
+                    }
+                    Ok(None)
+                }
+                RowEdit::Duplicate(id) => s.visuals.duplicate(mode, id).map(Some),
+                RowEdit::Remove(id) => s.visuals.remove(mode, id).map(|()| None),
+            };
+        });
+        match outcome {
+            // The copy opens on its own page, where what tells it apart is set.
+            Ok(Some(copy)) => {
+                let applied = self.apply_settings_changes().unwrap_or_else(Task::none);
+                Task::batch([
+                    applied,
+                    self.show_tab(crate::ui::config::ConfigTab::Visual(copy)),
+                ])
+            }
+            Ok(None) => Task::none(),
+            Err(refusal) => {
+                match refusal_text(refusal) {
+                    Some(text) => {
+                        self.refusal_toast = Some((text, Instant::now() + TOAST_DISPLAY_DURATION));
+                    }
+                    None => tracing::warn!("[ui] row edit {refusal:?}: the instance is gone"),
+                }
+                Task::none()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn refusal_toast(&self) -> Option<&'static str> {
+        self.refusal_toast.map(|(text, _)| text)
     }
 
     fn set_rendering_paused(&mut self, paused: bool) {
@@ -420,6 +511,9 @@ impl UiApp {
                 .then_some("layout mode: drag to arrange | ctrl+L or Esc to finish"),
             self.rendering_paused.then_some("paused (p to resume)"),
             is_active(self.exit_warning_until).then_some("q again to exit"),
+            self.refusal_toast
+                .filter(|&(_, until)| is_active(Some(until)))
+                .map(|(text, _)| text),
         ];
 
         let overlay = toast_msgs.iter().any(Option::is_some).then(|| {
@@ -437,12 +531,13 @@ impl UiApp {
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Bottom)
         });
+        // Bottom right, clear of the blocks' title strips along the top.
         let done = self.layout_mode.then(|| {
             let chip = action_button("Done", Some(Message::ToggleLayoutMode)).padding([2, 8]);
             fill(chip)
                 .padding(8)
                 .align_x(Horizontal::Right)
-                .align_y(Vertical::Top)
+                .align_y(Vertical::Bottom)
         });
         stack![visuals_view, overlay, done].into()
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{TOAST_DISPLAY_DURATION, UiApp, windowing::AppWindow};
+use super::{RowEdit, TOAST_DISPLAY_DURATION, UiApp, windowing::AppWindow};
 use crate::ui::config::{ConfigMessage, ConfigTab};
 use crate::ui::outputs::BarOutputEvent;
 use crate::ui::settings::SettingsMessage;
@@ -175,7 +175,10 @@ pub(super) fn app_event(
             Some(Message::ToggleLayoutMode)
         }
         Key::Named(keyboard::key::Named::Space) if ctrl => Some(Message::PopOutOrDock(window_id)),
-        Key::Named(keyboard::key::Named::Escape) => Some(Message::EscapePressed(window_id)),
+        // A grid cancelling its gesture keeps the Escape that did it.
+        Key::Named(keyboard::key::Named::Escape) if status != event::Status::Captured => {
+            Some(Message::EscapePressed(window_id))
+        }
         Key::Character(ch) if no_modifiers && status != event::Status::Captured => {
             if ch.eq_ignore_ascii_case("p") {
                 Some(Message::TogglePause)
@@ -238,6 +241,18 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         // leaves layout mode.
         Message::EscapePressed(id) if app.layout_mode && Some(id) == app.main_window.id() => {
             app.layout_mode = false;
+        }
+        Message::Visuals(VisualsMessage::PaneDropped(id, to)) => {
+            return app.edit_row(RowEdit::Drop(id, to));
+        }
+        Message::Visuals(VisualsMessage::PaneResized(widths)) => {
+            return app.edit_row(RowEdit::Resize(widths));
+        }
+        Message::Visuals(VisualsMessage::DuplicateRequested(id)) => {
+            return app.edit_row(RowEdit::Duplicate(id));
+        }
+        Message::Visuals(VisualsMessage::RemoveRequested(id)) => {
+            return app.edit_row(RowEdit::Remove(id));
         }
         Message::Visuals(visuals_msg) => app.visuals_page.update(visuals_msg),
         Message::Shortcut(key, at, action) => {
@@ -800,8 +815,8 @@ mod instance_tests {
 
     #[test]
     fn the_row_is_locked_outside_layout_mode() {
-        assert_eq!(VisualsPage::grid_is_editable(false), (false, false));
-        assert_eq!(VisualsPage::grid_is_editable(true), (true, true));
+        assert!(!VisualsPage::grid_is_editable(false));
+        assert!(VisualsPage::grid_is_editable(true));
     }
 
     #[test]
@@ -909,7 +924,7 @@ mod instance_tests {
         let [(popout, InstanceId(2))] = popouts[..] else {
             panic!("expected the spectrum's pop-out: {popouts:?}");
         };
-        let move_pane = Message::Visuals(VisualsMessage::PaneMoved(InstanceId(6), 0));
+        let move_pane = Message::Visuals(VisualsMessage::PaneDropped(InstanceId(6), 0));
         let _ = update(&mut app, move_pane);
         let _ = update(&mut app, Message::PopOutOrDock(popout));
         assert!(app.popout_windows.is_empty());
@@ -919,12 +934,13 @@ mod instance_tests {
             assert!(row.instances.iter().all(|i| !i.popout.popped_out));
             row.instances.iter().map(|i| (i.id.0, i.kind)).collect()
         };
+        // The popped-out spectrum stays between its neighbours.
         assert_eq!(
             ids,
             [
                 (6, Loudness),
-                (2, Spectrum),
                 (1, Waveform),
+                (2, Spectrum),
                 (3, Spectrogram),
                 (4, Oscilloscope),
                 (5, Stereometer),
@@ -1088,5 +1104,147 @@ mod instance_tests {
         };
         assert_ne!(new, old);
         assert_eq!(content.kind(), VisualKind::Waveform);
+    }
+
+    fn row_ids(app: &UiApp) -> Vec<u32> {
+        let settings = app.settings_handle.borrow();
+        let row = settings.data.current_row();
+        row.instances.iter().map(|i| i.id.0).collect()
+    }
+
+    fn four_blocks() -> serde_json::Value {
+        window_row(serde_json::json!([
+            {"id": 1, "kind": "spectrum"},
+            {"id": 2, "kind": "waveform"},
+            {"id": 3, "kind": "oscilloscope"},
+            {"id": 4, "kind": "spectrogram"},
+        ]))
+    }
+
+    #[test]
+    fn a_drop_writes_the_row_once() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let ids = app.visuals_page.pane_ids();
+        assert_eq!(ids.len(), 4);
+        let before = app.settings_handle.writes();
+        // The first block's grip, dragged past its three neighbours to the end.
+        let path = [60.0, 140.0, 220.0, 300.0, 390.0];
+        let messages = VisualsPage::drag_in_row(&ids, &[100.0; 4], 0, &path);
+        for message in messages {
+            let _ = update(&mut app, Message::Visuals(message));
+        }
+        assert_eq!(app.settings_handle.writes() - before, 1);
+        assert_eq!(row_ids(&app), [2, 3, 4, 1]);
+        let order = app.visual_manager.borrow().order();
+        assert_eq!(order, [2, 3, 4, 1].map(InstanceId));
+    }
+
+    #[test]
+    fn a_drop_counts_only_the_docked_blocks() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "waveform"},
+            {"id": 2, "kind": "spectrum", "popout": {}},
+            {"id": 3, "kind": "spectrogram"},
+        ])));
+        assert_eq!(app.visuals_page.pane_ids(), [InstanceId(1), InstanceId(3)]);
+        // Waveform to the end of the docked row: after the spectrogram.
+        let dropped = VisualsMessage::PaneDropped(InstanceId(1), 1);
+        let _ = update(&mut app, Message::Visuals(dropped));
+        assert_eq!(row_ids(&app), [2, 3, 1]);
+        assert_eq!(app.visuals_page.pane_ids(), [InstanceId(3), InstanceId(1)]);
+    }
+
+    fn escape(status: event::Status) -> Option<Message> {
+        let key = Key::Named(keyboard::key::Named::Escape);
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        app_event(event, status, window::Id::unique())
+    }
+
+    #[test]
+    fn an_escape_the_grid_took_stays_in_layout_mode() {
+        // The grid captures Escape while it cancels a drag or a resize.
+        assert!(escape(event::Status::Captured).is_none());
+        let Some(Message::Shortcut(_, _, action)) = escape(event::Status::Ignored) else {
+            panic!("Escape is a shortcut");
+        };
+        assert!(matches!(*action, Message::EscapePressed(_)));
+    }
+
+    #[test]
+    fn duplicate_from_the_strip_opens_the_copy_settings() {
+        let (_dir, mut app) = app(&four_blocks());
+        let duplicate = VisualsMessage::DuplicateRequested(InstanceId(2));
+        let _ = update(&mut app, Message::Visuals(duplicate));
+        let ids = row_ids(&app);
+        assert_eq!(ids.len(), 5);
+        let copy = InstanceId(ids[2]);
+        assert!(![1, 2, 3, 4].contains(&copy.0));
+        {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            assert_eq!(row.instance(copy).unwrap().kind, VisualKind::Waveform);
+        }
+        assert!(app.visual_manager.borrow().order().contains(&copy));
+        assert_eq!(app.config_page.tab(), ConfigTab::Visual(copy));
+        let panel = app.settings_window.as_ref().map(|(_, panel)| panel.id());
+        assert_eq!(panel, Some(copy));
+    }
+
+    #[test]
+    fn remove_from_the_strip_remembers_the_settings() {
+        let (_dir, mut app) = app(&four_blocks());
+        let remove = VisualsMessage::RemoveRequested(InstanceId(3));
+        let _ = update(&mut app, Message::Visuals(remove));
+        assert_eq!(row_ids(&app), [1, 2, 4]);
+        assert!(!app.visual_manager.borrow().order().contains(&InstanceId(3)));
+        let settings = app.settings_handle.borrow();
+        let remembered = settings
+            .data
+            .visuals
+            .last_settings
+            .get(&VisualKind::Oscilloscope);
+        assert!(remembered.is_some());
+        assert!(app.refusal_toast().is_none());
+    }
+
+    #[test]
+    fn strip_refusals_show_a_toast_and_change_nothing() {
+        let (_dir, mut app) = app(&window_row(serde_json::json!([
+            {"id": 1, "kind": "stereometer"},
+        ])));
+        let before = app.settings_handle.writes();
+        let remove = VisualsMessage::RemoveRequested(InstanceId(1));
+        let _ = update(&mut app, Message::Visuals(remove));
+        assert_eq!(row_ids(&app), [1]);
+        assert_eq!(app.refusal_toast(), Some("keep at least one visual"));
+        assert_eq!(app.settings_handle.writes(), before);
+
+        let kinds = ["spectrum", "waveform", "oscilloscope", "spectrogram"];
+        let eight: Vec<_> = (1..=8)
+            .map(|id| serde_json::json!({"id": id, "kind": kinds[id % 4]}))
+            .collect();
+        let (_dir2, mut app) = self::app(&window_row(eight.into()));
+        let duplicate = VisualsMessage::DuplicateRequested(InstanceId(1));
+        let _ = update(&mut app, Message::Visuals(duplicate));
+        assert_eq!(row_ids(&app), (1..=8).collect::<Vec<_>>());
+        assert_eq!(app.refusal_toast(), Some("at most 8 visuals at once"));
+
+        // An instance that is gone shows nothing.
+        let (_dir3, mut app) = self::app(&four_blocks());
+        let before = app.settings_handle.writes();
+        let remove = VisualsMessage::RemoveRequested(InstanceId(99));
+        let _ = update(&mut app, Message::Visuals(remove));
+        assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+        assert!(app.refusal_toast().is_none());
+        assert_eq!(app.settings_handle.writes(), before);
     }
 }
