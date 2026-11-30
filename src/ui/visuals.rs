@@ -3,7 +3,7 @@
 
 use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::persistence::settings::{SettingsHandle, WidthBasis};
-use crate::ui::widgets::pane_grid::{self, Content as PaneContent, Pane};
+use crate::ui::widgets::pane_grid::{self, Content as PaneContent, Pane, WidthCap};
 use crate::visuals::registry::{VisualContent, VisualSlot};
 use iced::widget::{MouseArea, container, mouse_area, text};
 use iced::{Element, Length};
@@ -14,6 +14,22 @@ pub enum VisualsMessage {
     PaneResized(pane_grid::ResizeWidths),
     PaneHovered(Option<Pane>),
     SettingsRequested(InstanceId),
+}
+
+/// Where a kind stops gaining from extra width; the stretchy kinds never do.
+fn width_cap(kind: VisualKind) -> Option<WidthCap> {
+    match kind {
+        VisualKind::Stereometer => Some(WidthCap::PerHeight(1.5)),
+        // Loudness: 28 px of dB labels + 40 px of bars at its default 140 px basis + 72 px of value labels.
+        VisualKind::Loudness => Some(WidthCap::Fixed(140.0)),
+        _ => None,
+    }
+}
+
+/// The largest width worth giving a visual of `kind` in a block `height` tall.
+#[cfg_attr(not(test), allow(dead_code))]
+fn useful_width(kind: VisualKind, height: f32) -> Option<f32> {
+    width_cap(kind).map(|cap| cap.resolve(height))
 }
 
 pub(in crate::ui) fn visual_area(
@@ -105,7 +121,8 @@ impl VisualsPage {
                     visual_area(visual.id, &visual.content),
                     visual.min_width,
                     visual.width_basis.get(),
-                );
+                )
+                .max_width(width_cap(visual.kind()));
                 // Ctrl drags pan a zoomed spectrogram.
                 let pans = visual.kind() == VisualKind::Spectrogram;
                 (visual.id, content.pans_with_control(pans))
@@ -130,5 +147,25 @@ impl VisualsPage {
             .into_iter()
             .filter(|slot| slot.enabled && !exclude(slot.id));
         self.panes = shown.cloned().collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn useful_widths_match_the_spec() {
+        assert_eq!(useful_width(VisualKind::Stereometer, 100.0), Some(150.0));
+        assert_eq!(useful_width(VisualKind::Stereometer, 200.0), Some(300.0));
+        assert_eq!(useful_width(VisualKind::Loudness, 100.0), Some(140.0));
+        assert_eq!(useful_width(VisualKind::Spectrogram, 100.0), None);
+        for kind in [
+            VisualKind::Spectrum,
+            VisualKind::Oscilloscope,
+            VisualKind::Waveform,
+        ] {
+            assert_eq!(useful_width(kind, 100.0), None);
+        }
     }
 }

@@ -59,10 +59,28 @@ impl Interaction {
 
 pub type ResizeWidths = Vec<(Pane, f32)>;
 
+/// The widest a block's body is worth drawing, resolved once the row's height is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WidthCap {
+    /// A multiple of the block's height.
+    PerHeight(f32),
+    Fixed(f32),
+}
+
+impl WidthCap {
+    pub fn resolve(self, height: f32) -> f32 {
+        match self {
+            Self::PerHeight(ratio) => ratio * height,
+            Self::Fixed(width) => width,
+        }
+    }
+}
+
 pub struct Content<'a, Message> {
     body: Element<'a, Message>,
     min_width: f32,
     basis_width: f32,
+    max_width: Option<WidthCap>,
     // A Ctrl drag pans the pane's view instead of moving the pane.
     pans_with_control: bool,
 }
@@ -73,8 +91,15 @@ impl<'a, Message> Content<'a, Message> {
             body: body.into(),
             min_width,
             basis_width,
+            max_width: None,
             pans_with_control: false,
         }
+    }
+
+    /// Stops the body at its largest useful width; the slot still fills the row.
+    pub fn max_width(mut self, max: Option<WidthCap>) -> Self {
+        self.max_width = max;
+        self
     }
 
     pub fn pans_with_control(mut self, pans: bool) -> Self {
@@ -140,10 +165,15 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         (!content.pans_with_control || !control).then_some(*pane)
     }
 
-    fn width_specs(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
-        self.entries
-            .iter()
-            .map(|(_, content)| (content.min_width, content.basis_width))
+    fn min_widths(&self) -> impl Iterator<Item = f32> + '_ {
+        self.entries.iter().map(|(_, content)| content.min_width)
+    }
+
+    fn width_specs(&self, height: f32) -> impl Iterator<Item = (f32, f32, Option<f32>)> + '_ {
+        self.entries.iter().map(move |(_, content)| {
+            let max = content.max_width.map(|cap| cap.resolve(height));
+            (content.min_width, content.basis_width, max)
+        })
     }
 }
 
@@ -191,7 +221,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
                     && (r.current.iter().sum::<f32>() - available_width).abs() < 0.5
             })
             .map_or_else(
-                || solve_widths(self.width_specs(), available_width),
+                || solve_widths(self.width_specs(size.height), available_width),
                 |r| fit_sum(r.current.clone(), available_width),
             );
 
@@ -203,15 +233,20 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             .zip(widths)
             .map(|(((_, content), child), width)| {
                 let width = width.max(0.0);
-                let child_size = Size::new(width, size.height);
-                let limits = layout::Limits::new(child_size, child_size);
-                let node = content
+                let max = content.max_width.map(|cap| cap.resolve(size.height));
+                let (body_width, offset) = body_extent(width, content.min_width, max);
+                let body_size = Size::new(body_width, size.height);
+                let limits = layout::Limits::new(body_size, body_size);
+                let body = content
                     .body
                     .as_widget_mut()
                     .layout(child, renderer, &limits)
+                    .move_to(Point::new(offset, 0.0));
+                // The slot spans the whole share; the body sits inside it.
+                let slot = layout::Node::with_children(Size::new(width, size.height), vec![body])
                     .move_to(Point::new(x, 0.0));
                 x += width;
-                node
+                slot
             })
             .collect();
         layout::Node::with_children(size, children)
@@ -230,10 +265,12 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             .zip(&mut tree.children)
             .zip(layout.children())
         {
-            content
-                .body
-                .as_widget_mut()
-                .operate(child, child_layout, renderer, operation);
+            content.body.as_widget_mut().operate(
+                child,
+                body_layout(child_layout),
+                renderer,
+                operation,
+            );
         }
     }
 
@@ -259,7 +296,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             content.body.as_widget_mut().update(
                 child,
                 event,
-                child_layout,
+                body_layout(child_layout),
                 cursor,
                 renderer,
                 clipboard,
@@ -298,7 +335,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
             .map(|(((_, content), child), child_layout)| {
                 content.body.as_widget().mouse_interaction(
                     child,
-                    child_layout,
+                    body_layout(child_layout),
                     cursor,
                     viewport,
                     renderer,
@@ -337,7 +374,7 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
                     renderer,
                     theme,
                     defaults,
-                    child_layout,
+                    body_layout(child_layout),
                     cursor,
                     viewport,
                 );
@@ -443,7 +480,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                 interaction.gesture = Gesture::Resizing(ResizeState {
                     divider,
                     origin_x: position.x,
-                    min: fit_mins(self.width_specs(), start.iter().sum()),
+                    min: fit_mins(self.min_widths(), start.iter().sum()),
                     current: start.clone(),
                     start,
                 });
@@ -519,45 +556,112 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
     }
 }
 
-fn solve_widths(specs: impl IntoIterator<Item = (f32, f32)>, available: f32) -> Vec<f32> {
+/// The width of a block's body and its offset inside a slot of `slot` px.
+/// A maximum below the minimum counts as the minimum.
+fn body_extent(slot: f32, min: f32, max: Option<f32>) -> (f32, f32) {
+    let width = max.map_or(slot, |max| {
+        slot.min(finite_nonnegative(max).max(finite_nonnegative(min)))
+    });
+    (width, (slot - width) / 2.0)
+}
+
+/// The body's layout inside a block's slot.
+fn body_layout(slot: Layout<'_>) -> Layout<'_> {
+    slot.children().next().unwrap_or(slot)
+}
+
+/// Slot widths from `(min, basis, max)`, always summing to `available`.
+/// Widths follow the bases, held between each block's minimum and maximum.
+/// Surplus that no block can take goes to the uncapped ones, else to all in
+/// proportion to their maximums.
+fn solve_widths(
+    specs: impl IntoIterator<Item = (f32, f32, Option<f32>)>,
+    available: f32,
+) -> Vec<f32> {
     let available = finite_nonnegative(available);
-    let mut free: Vec<_> = specs.into_iter().enumerate().collect();
-    let mut min = fit_mins(free.iter().map(|&(_, spec)| spec), available);
+    let specs: Vec<_> = specs.into_iter().collect();
+    let min = fit_mins(specs.iter().map(|spec| spec.0), available);
     if min.iter().sum::<f32>() >= available - EPS {
         return fit_sum(min, available);
     }
+    let basis: Vec<f64> = specs
+        .iter()
+        .zip(&min)
+        .map(|(spec, &min)| width_basis(spec.1, min))
+        .collect();
+    let max: Vec<Option<f32>> = specs
+        .iter()
+        .zip(&min)
+        .map(|(spec, &min)| spec.2.map(|max| finite_nonnegative(max).max(min)))
+        .collect();
 
+    let mut widths = min.clone();
+    let mut free: Vec<usize> = (0..specs.len()).collect();
     let mut remaining = available;
     while !free.is_empty() {
-        let basis_sum: f64 = free
+        let basis_sum: f64 = free.iter().map(|&i| basis[i]).sum();
+        let pool = f64::from(remaining.max(0.0));
+        let share = |i: usize| (pool * basis[i] / basis_sum) as f32;
+        let too_small: Vec<_> = free
             .iter()
-            .map(|&(i, spec)| width_basis(spec, min[i]))
-            .sum();
-        let available = f64::from(remaining.max(0.0));
-        let mut fixed = false;
-        free.retain(|&(i, spec)| {
-            let keep = (available * width_basis(spec, min[i]) / basis_sum) as f32 >= min[i] - EPS;
-            if !keep {
-                remaining -= min[i];
-                fixed = true;
+            .copied()
+            .filter(|&i| share(i) < min[i] - EPS)
+            .collect();
+        let too_big: Vec<_> = free
+            .iter()
+            .copied()
+            .filter(|&i| max[i].is_some_and(|max| share(i) > max + EPS))
+            .collect();
+        if too_small.is_empty() && too_big.is_empty() {
+            for &i in &free {
+                widths[i] = share(i);
             }
-            keep
-        });
-        if !fixed {
-            for (i, spec) in free {
-                min[i] = (available * width_basis(spec, min[i]) / basis_sum) as f32;
-            }
+            remaining = 0.0;
             break;
         }
+        // Freeze the side that is off by more; the other may settle once the pool shrinks.
+        let small_excess: f32 = too_small.iter().map(|&i| min[i] - share(i)).sum();
+        let big_excess: f32 = too_big
+            .iter()
+            .filter_map(|&i| Some(share(i) - max[i]?))
+            .sum();
+        let (frozen, at_max) = if small_excess >= big_excess {
+            (too_small, false)
+        } else {
+            (too_big, true)
+        };
+        for &i in &frozen {
+            widths[i] = if at_max {
+                max[i].unwrap_or(min[i])
+            } else {
+                min[i]
+            };
+            remaining -= widths[i];
+        }
+        free.retain(|i| !frozen.contains(i));
     }
-    fit_sum(min, available)
+
+    if remaining > EPS {
+        let uncapped: Vec<_> = (0..widths.len()).filter(|&i| max[i].is_none()).collect();
+        let (targets, weights): (Vec<_>, Vec<f64>) = if uncapped.is_empty() {
+            let all: Vec<_> = (0..widths.len()).collect();
+            let weights = all.iter().map(|&i| f64::from(widths[i]).max(1.0)).collect();
+            (all, weights)
+        } else {
+            let weights = uncapped.iter().map(|&i| basis[i]).collect();
+            (uncapped, weights)
+        };
+        let total: f64 = weights.iter().sum();
+        let surplus = f64::from(remaining);
+        for (&i, weight) in targets.iter().zip(weights) {
+            widths[i] += (surplus * weight / total) as f32;
+        }
+    }
+    fit_sum(widths, available)
 }
 
-fn fit_mins(specs: impl IntoIterator<Item = (f32, f32)>, available: f32) -> Vec<f32> {
-    let mut min: Vec<_> = specs
-        .into_iter()
-        .map(|(min, _)| finite_nonnegative(min))
-        .collect();
+fn fit_mins(mins: impl IntoIterator<Item = f32>, available: f32) -> Vec<f32> {
+    let mut min: Vec<_> = mins.into_iter().map(finite_nonnegative).collect();
     let sum = min.iter().sum::<f32>();
     if sum > available {
         for w in &mut min {
@@ -567,8 +671,8 @@ fn fit_mins(specs: impl IntoIterator<Item = (f32, f32)>, available: f32) -> Vec<
     min
 }
 
-fn width_basis(spec: (f32, f32), min: f32) -> f64 {
-    f64::from(finite_nonnegative(spec.1).max(min).max(1.0))
+fn width_basis(basis: f32, min: f32) -> f64 {
+    f64::from(finite_nonnegative(basis).max(min).max(1.0))
 }
 
 fn finite_nonnegative(value: f32) -> f32 {
@@ -626,11 +730,11 @@ mod tests {
     #[test]
     fn solve_widths_uses_basis_and_minimums() {
         assert_eq!(
-            solve_widths([(0.0, 1.0), (0.0, 3.0)], 800.0),
+            solve_widths([(0.0, 1.0, None), (0.0, 3.0, None)], 800.0),
             [200.0, 600.0]
         );
         assert_eq!(
-            solve_widths([(300.0, 1.0), (0.0, 100.0)], 400.0),
+            solve_widths([(300.0, 1.0, None), (0.0, 100.0, None)], 400.0),
             [300.0, 100.0]
         );
     }
@@ -644,7 +748,7 @@ mod tests {
         let widths = solve_widths(
             panes
                 .iter()
-                .map(|slot| (slot.min_width, slot.width_basis.get())),
+                .map(|slot| (slot.min_width, slot.width_basis.get(), None)),
             crate::persistence::settings::MainWindowSettings::default().width as f32,
         );
         let loudness = panes
@@ -655,6 +759,53 @@ mod tests {
             widths[loudness] >= crate::visuals::loudness::render::MIN_LABELED_WIDTH,
             "room for meters and their value label"
         );
+    }
+
+    #[test]
+    fn capped_blocks_give_their_extra_width_to_stretchy_ones() {
+        assert_eq!(
+            solve_widths([(150.0, 100.0, Some(150.0)), (320.0, 300.0, None)], 1000.0),
+            [150.0, 850.0]
+        );
+    }
+
+    #[test]
+    fn a_row_of_only_capped_blocks_still_fills_the_width() {
+        assert_eq!(
+            solve_widths([(150.0, 100.0, Some(150.0))], 1000.0),
+            [1000.0]
+        );
+        // The body keeps its useful width and sits in the middle of the slot.
+        let (width, offset) = body_extent(1000.0, 150.0, Some(150.0));
+        assert_eq!((width, offset), (150.0, 425.0));
+
+        // Surplus is shared in proportion to the caps.
+        let widths = solve_widths(
+            [(100.0, 100.0, Some(100.0)), (100.0, 100.0, Some(300.0))],
+            800.0,
+        );
+        assert_eq!(widths, [200.0, 600.0]);
+    }
+
+    #[test]
+    fn maximums_never_drop_below_minimums() {
+        assert_eq!(
+            solve_widths([(200.0, 100.0, Some(50.0)), (0.0, 100.0, None)], 1000.0),
+            [200.0, 800.0]
+        );
+        assert_eq!(body_extent(1000.0, 200.0, Some(50.0)), (200.0, 400.0));
+    }
+
+    #[test]
+    fn uncapped_bodies_fill_their_slot() {
+        assert_eq!(body_extent(300.0, 100.0, None), (300.0, 0.0));
+        assert_eq!(body_extent(120.0, 100.0, Some(500.0)), (120.0, 0.0));
+    }
+
+    #[test]
+    fn width_caps_resolve_against_the_block_height() {
+        assert_eq!(WidthCap::PerHeight(1.5).resolve(100.0), 150.0);
+        assert_eq!(WidthCap::Fixed(140.0).resolve(100.0), 140.0);
     }
 
     #[test]
