@@ -41,22 +41,24 @@ const GHOST_TEXT_SIZE: f32 = 13.0;
 const SNAP_DISTANCE: f32 = 8.0;
 /// Two presses on one divider this close together make a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-/// The fractions of two neighbours' combined width a divider snaps to.
+/// The fractions of the two resized blocks' combined width a divider snaps to.
 const SNAP_FRACTIONS: [f32; 5] = [1.0 / 2.0, 1.0 / 3.0, 2.0 / 3.0, 1.0 / 4.0, 3.0 / 4.0];
 /// The pill drawn on each divider in layout mode.
 const HANDLE_WIDTH: f32 = 3.0;
 const HANDLE_HEIGHT: f32 = 24.0;
 const HANDLE_INSET: f32 = 4.0;
-/// The two neighbours' shares, shown while a divider is dragged.
+/// The two resized blocks' shares, shown while a divider is dragged.
 const SHARE_TEXT_SIZE: f32 = 11.0;
 const SHARE_HEIGHT: f32 = 18.0;
 const SHARE_INSET: f32 = 4.0;
 
 struct ResizeState {
     divider: usize,
+    // The two blocks the divider resizes: see `resized_pair`.
+    pair: (usize, usize),
     origin_x: f32,
     start: Vec<f32>,
-    // The widths the left neighbour may take, from both neighbours' minimums and maximums.
+    // The widths the pair's left block may take, from both blocks' minimums and maximums.
     range: (f32, f32),
     current: Vec<f32>,
     // The pointer's last x, so a change of Shift re-snaps where it stands.
@@ -75,18 +77,25 @@ impl ResizeState {
         if !self.dragged {
             return false;
         }
-        let d = self.divider;
-        let (Some(&left), Some(&right)) = (self.start.get(d), self.start.get(d + 1)) else {
+        let (l, r) = self.pair;
+        let (Some(&left), Some(&right)) = (self.start.get(l), self.start.get(r)) else {
             return false;
         };
         let proposed = left + (x - self.origin_x);
         let next_left = snap_split(left, right, proposed, &self.start, free, self.range);
-        let next = with_split(&self.start, d, next_left);
+        let next = with_split(&self.start, self.pair, next_left);
         if widths_equal(&next, &self.current) {
             return false;
         }
         self.current = next;
         true
+    }
+
+    /// The share label shown while the divider is dragged.
+    fn share(&self) -> Option<String> {
+        let (l, r) = self.pair;
+        let (&left, &right) = (self.current.get(l)?, self.current.get(r)?);
+        Some(share_label(left, right, self.current.iter().sum()))
     }
 }
 
@@ -354,7 +363,7 @@ fn insertion_x(bounds: &[Rectangle], from: Option<usize>, to: usize) -> Option<f
     }
 }
 
-/// The widths the left of two neighbours sharing `pair` px may take, each given as
+/// The widths the left of two resized blocks sharing `pair` px may take, each given as
 /// `(min, max)` with no maximum meaning unbounded. When the limits cannot all hold, the
 /// middle of the empty range, kept within the pair.
 fn split_range(left: (f32, Option<f32>), right: (f32, Option<f32>), pair: f32) -> (f32, f32) {
@@ -396,16 +405,30 @@ fn snap_split(
         .map_or_else(|| clamp(proposed_left), |(target, _)| clamp(target))
 }
 
-/// `widths` with the divider after block `divider` moved so that block is `left` wide;
-/// its right neighbour takes the rest of their pair.
-fn with_split(widths: &[f32], divider: usize, left: f32) -> Vec<f32> {
+/// `widths` with the left block of `pair` made `left` wide and the right one taking the
+/// rest of their combined width; every other block keeps its width.
+fn with_split(widths: &[f32], pair: (usize, usize), left: f32) -> Vec<f32> {
     let mut next = widths.to_vec();
-    if let [a, b, ..] = &mut next[divider.min(widths.len())..] {
-        let pair = *a + *b;
-        *a = left;
-        *b = pair - left;
+    if let (Some(&a), Some(&b)) = (widths.get(pair.0), widths.get(pair.1)) {
+        next[pair.0] = left;
+        next[pair.1] = a + b - left;
     }
     next
+}
+
+/// The two blocks `divider` resizes, given each block's `(min, max)`: the nearest block
+/// on each side that is not frozen. A frozen block, whose own range is too narrow to move
+/// in, keeps its width and slides along between them; any other block counts, even one
+/// at its minimum or its largest useful width. None when a side has only frozen blocks.
+fn resized_pair(limits: &[(f32, Option<f32>)], divider: usize) -> Option<(usize, usize)> {
+    let free = |&i: &usize| {
+        let (min, max) = limits[i];
+        max.is_none_or(|max| max - min >= MIN_DIVIDER_TRAVEL)
+    };
+    // Found first, so `divider` is known to be inside the row.
+    let right = (divider + 1..limits.len()).find(free)?;
+    let left = (0..=divider).rev().find(free)?;
+    Some((left, right))
 }
 
 /// Whether a press on `divider` at `now` completes a double click begun by `last`.
@@ -415,7 +438,7 @@ fn is_double_click(last: Option<(usize, Instant)>, divider: usize, now: Instant)
     })
 }
 
-/// Two neighbours' widths as whole percentages of a row `total` px wide.
+/// Two resized blocks' widths as whole percentages of a row `total` px wide.
 fn share_label(left: f32, right: f32, total: f32) -> String {
     let percent = |width: f32| {
         if total > EPS {
@@ -516,8 +539,8 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             .map(|(i, _)| i)
     }
 
-    /// The dividers that can move, with their x. One whose neighbours leave it no room
-    /// (a block at once at its minimum and its largest useful width) is inert: no
+    /// The dividers that can move, with their x. One with no block to resize on a side
+    /// (only frozen blocks there), or whose resized pair leaves it no room, is inert: no
     /// handle, no cursor, no gesture.
     fn live_dividers<'b>(&'b self, layout: Layout<'b>) -> impl Iterator<Item = (usize, f32)> + 'b {
         let widths: Vec<_> = layout
@@ -529,10 +552,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             .children()
             .take(self.entries.len().saturating_sub(1))
             .enumerate()
-            .filter(move |&(i, _)| {
-                let (low, high) = self.divider_range(&widths, height, i);
-                high - low >= MIN_DIVIDER_TRAVEL
-            })
+            .filter(move |&(i, _)| self.divider_split(&widths, height, i).is_some())
             .map(|(i, child)| (i, child.bounds().x + child.bounds().width))
     }
 
@@ -580,20 +600,38 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         })
     }
 
-    /// The widths the block left of `divider` may take in a row of `widths`, `height`
-    /// tall: neither neighbour below its minimum nor past its largest useful width.
-    fn divider_range(&self, widths: &[f32], height: f32, divider: usize) -> (f32, f32) {
+    /// Each block's own `(min, max)` in a row of `widths`, `height` tall: its minimum,
+    /// shrunk with the others' when they overflow the row, and its largest useful width,
+    /// floored at that minimum (none: unbounded).
+    fn block_limits(&self, widths: &[f32], height: f32) -> Vec<(f32, Option<f32>)> {
         let mins = fit_mins(self.min_widths(), widths.iter().sum());
-        let limits = |i: usize| {
-            let min = mins.get(i).copied().unwrap_or(0.0);
-            let max = (self.entries.get(i))
-                .and_then(|(_, content)| content.max_width)
-                .map(|cap| finite_nonnegative(cap.resolve(height)).max(min));
-            (min, max)
-        };
-        let pair = widths.get(divider).copied().unwrap_or(0.0)
-            + widths.get(divider + 1).copied().unwrap_or(0.0);
-        split_range(limits(divider), limits(divider + 1), pair)
+        self.entries
+            .iter()
+            .zip(mins)
+            .map(|((_, content), min)| {
+                let max = content
+                    .max_width
+                    .map(|cap| finite_nonnegative(cap.resolve(height)).max(min));
+                (min, max)
+            })
+            .collect()
+    }
+
+    /// The pair `divider` resizes in a row of `widths`, `height` tall (see
+    /// [`resized_pair`]), and the widths its left block may take: neither block below its
+    /// minimum nor past its largest useful width. None when the divider is inert: no
+    /// pair, or less room than [`MIN_DIVIDER_TRAVEL`].
+    fn divider_split(
+        &self,
+        widths: &[f32],
+        height: f32,
+        divider: usize,
+    ) -> Option<((usize, usize), (f32, f32))> {
+        let limits = self.block_limits(widths, height);
+        let (l, r) = resized_pair(&limits, divider)?;
+        let pair = widths.get(l)? + widths.get(r)?;
+        let range = split_range(limits[l], limits[r], pair);
+        (range.1 - range.0 >= MIN_DIVIDER_TRAVEL).then_some(((l, r), range))
     }
 
     fn resize_message(&self, widths: &[f32]) -> Option<Message> {
@@ -1176,13 +1214,16 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                 .children()
                 .map(|c| c.bounds().width.max(0.0))
                 .collect();
-            let range = self.divider_range(&start, layout.bounds().height, divider);
+            let Some((pair, range)) = self.divider_split(&start, layout.bounds().height, divider)
+            else {
+                return false;
+            };
             if is_double_click(interaction.last_click, divider, now) {
-                // The two neighbours become equal, at once; this press starts no resize.
+                // The two resized blocks become equal, at once; this press starts no resize.
                 interaction.last_click = None;
-                let pair: f32 = start.iter().skip(divider).take(2).sum();
-                let left = (pair / 2.0).max(range.0).min(range.1);
-                let equal = with_split(&start, divider, left);
+                let both = start[pair.0] + start[pair.1];
+                let left = (both / 2.0).max(range.0).min(range.1);
+                let equal = with_split(&start, pair, left);
                 if !widths_equal(&equal, &start)
                     && let Some(message) = self.resize_message(&equal)
                 {
@@ -1193,6 +1234,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                 interaction.last_click = Some((divider, now));
                 interaction.gesture = Gesture::Resizing(ResizeState {
                     divider,
+                    pair,
                     origin_x: position.x,
                     range,
                     current: start.clone(),
@@ -1342,13 +1384,11 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             fill_bordered_rect(renderer, handle, color, radius, false);
         }
         if let Some(r) = resizing
-            && let (Some(&left), Some(&right)) =
-                (r.current.get(r.divider), r.current.get(r.divider + 1))
+            && let Some(share) = r.share()
             && let Some(child) = bounds.get(r.divider)
         {
             // Above the strips' labels.
             renderer.with_layer(grid, |renderer| {
-                let share = share_label(left, right, r.current.iter().sum());
                 let rect = share_label_rect(grid, child.x + child.width, &share);
                 let border = iced::border::color(with_alpha(accent, 0.85))
                     .width(1.0)
@@ -1638,6 +1678,11 @@ impl<Message: 'static> GridDriver<Message> {
     /// The widths the row shows while a divider is dragged.
     pub(crate) fn resize_widths(&self) -> Option<&[f32]> {
         Some(&self.interaction.resizing()?.current)
+    }
+
+    /// The share label shown while a divider is dragged.
+    pub(crate) fn share(&self) -> Option<String> {
+        self.interaction.resizing()?.share()
     }
 
     /// Everything published so far.
@@ -2492,48 +2537,184 @@ mod tests {
         assert!(grid.ctrl_z(), "and while a kind is carried in");
     }
 
-    #[test]
-    fn a_divider_beside_a_frozen_block_is_inert() {
-        // A loudness meter is 140 px at its minimum and at its largest useful width.
-        let open = (0.0, None);
-        let loudness = (140.0, Some(WidthCap::Fixed(140.0)));
-        let mut grid = GridDriver::new(
-            &PANES,
-            &[200.0, 140.0, 200.0, 260.0],
-            100.0,
+    const STRETCHY: (f32, Option<WidthCap>) = (0.0, None);
+    // A loudness meter is 140 px at its minimum and at its largest useful width.
+    const LOUDNESS: (f32, Option<WidthCap>) = (140.0, Some(WidthCap::Fixed(140.0)));
+    const STEREOMETER: (f32, Option<WidthCap>) = (100.0, Some(WidthCap::PerHeight(1.5)));
+
+    fn row(widths: &[f32], height: f32, limits: &[(f32, Option<WidthCap>)]) -> GridDriver<Test> {
+        GridDriver::new(
+            &PANES[..widths.len()],
+            widths,
+            height,
             Some(editing()),
             |_| Test::Hovered,
         )
-        .with_limits(&[open, loudness, open, open]);
-        assert_eq!(grid.handles(), [2], "no handle on either side of it");
-        for divider in [0, 1] {
-            let at = grid.divider(divider);
-            assert_eq!(grid.divider_under(at), None, "no resize cursor");
-            assert!(!grid.press(at), "the press is the visual's");
-            assert!(!grid.resizing());
-            grid.move_to(Point::new(at.x + 40.0, at.y));
-            grid.release();
-            // Nor half of a double click.
-            grid.press(at);
-            grid.release();
-        }
-        assert_eq!(grid.drops(), [], "nothing moves, nothing is written");
+        .with_limits(limits)
+    }
 
-        // The divider between the two stretchy blocks still works.
-        let at = grid.divider(2);
-        assert_eq!(grid.divider_under(at), Some(2));
-        assert!(grid.press(at));
-        grid.move_to(Point::new(at.x + 20.0, at.y));
+    /// Drags divider `divider` of a fresh `row` by `dx` and lets go.
+    fn drag_divider(
+        widths: &[f32],
+        height: f32,
+        limits: &[(f32, Option<WidthCap>)],
+        divider: usize,
+        dx: f32,
+    ) -> Vec<Test> {
+        let mut grid = row(widths, height, limits);
+        let at = grid.divider(divider);
+        assert_eq!(grid.divider_under(at), Some(divider), "a resize cursor");
+        assert!(grid.press(at), "the divider takes the press");
+        grid.move_to(Point::new(at.x + dx, at.y));
         grid.release();
-        assert_eq!(grid.drops(), [resized(&[200.0, 140.0, 220.0, 240.0])]);
+        grid.into_messages()
+    }
 
-        // A stereometer in a bar too low for its 100 px minimum is frozen too.
-        let grid = GridDriver::new(&PANES[..2], &[100.0, 500.0], 60.0, Some(editing()), |_| {
-            Test::Hovered
-        })
-        .with_limits(&[(100.0, Some(WidthCap::PerHeight(1.5))), open]);
-        assert!(grid.handles().is_empty());
-        assert_eq!(grid.divider_under(grid.divider(0)), None);
+    #[test]
+    fn a_divider_passes_width_through_a_frozen_block() {
+        // Spectrum | Loudness | Spectrogram, and a stereometer frozen in a 40 px bar
+        // (its 60 px useful width floored at its 100 px minimum) between stretchy blocks.
+        let cases = [
+            ([200.0, 140.0, 300.0], 100.0, [STRETCHY, LOUDNESS, STRETCHY]),
+            (
+                [200.0, 100.0, 300.0],
+                40.0,
+                [STRETCHY, STEREOMETER, STRETCHY],
+            ),
+        ];
+        for (widths, height, limits) in cases {
+            let frozen = widths[1];
+            assert_eq!(row(&widths, height, &limits).handles(), [0, 1]);
+            for divider in [0, 1] {
+                // The left block grows by the pointer's travel; the frozen one slides along.
+                assert_eq!(
+                    drag_divider(&widths, height, &limits, divider, 30.0),
+                    [resized(&[230.0, frozen, 270.0])],
+                    "divider {divider} at {height} px"
+                );
+            }
+        }
+
+        // Two frozen blocks side by side are both passed through.
+        let widths = [200.0, 140.0, 140.0, 300.0];
+        let limits = [STRETCHY, LOUDNESS, LOUDNESS, STRETCHY];
+        assert_eq!(row(&widths, 100.0, &limits).handles(), [0, 1, 2]);
+        for divider in [0, 1, 2] {
+            assert_eq!(
+                drag_divider(&widths, 100.0, &limits, divider, 30.0),
+                [resized(&[230.0, 140.0, 140.0, 270.0])],
+                "divider {divider}"
+            );
+        }
+
+        // A divider between two stretchy blocks resizes just those two, as before.
+        let widths = [200.0, 140.0, 200.0, 260.0];
+        let limits = [STRETCHY, LOUDNESS, STRETCHY, STRETCHY];
+        assert_eq!(
+            drag_divider(&widths, 100.0, &limits, 2, 20.0),
+            [resized(&[200.0, 140.0, 220.0, 240.0])]
+        );
+        assert_eq!(
+            drag_divider(&widths, 100.0, &limits, 0, 30.0),
+            [resized(&[230.0, 140.0, 170.0, 260.0])]
+        );
+    }
+
+    #[test]
+    fn only_a_frozen_block_is_passed_through() {
+        // A stereometer at its 150 px useful width can still shrink: it is resized, not
+        // skipped.
+        let mut grid = row(
+            &[200.0, 150.0, 250.0],
+            100.0,
+            &[STRETCHY, (60.0, Some(WidthCap::PerHeight(1.5))), STRETCHY],
+        );
+        grid.shift(true);
+        let at = grid.divider(0);
+        grid.press(at);
+        grid.move_to(Point::new(at.x + 30.0, at.y));
+        grid.release();
+        assert_eq!(grid.drops(), [resized(&[230.0, 120.0, 250.0])]);
+    }
+
+    #[test]
+    fn a_divider_with_only_frozen_blocks_on_one_side_is_inert() {
+        let open_side = [
+            // Loudness | Spectrum, Spectrum | Loudness, Spectrum | Loudness | Loudness.
+            (vec![140.0, 460.0], 100.0, vec![LOUDNESS, STRETCHY], vec![0]),
+            (vec![460.0, 140.0], 100.0, vec![STRETCHY, LOUDNESS], vec![0]),
+            (
+                vec![320.0, 140.0, 140.0],
+                100.0,
+                vec![STRETCHY, LOUDNESS, LOUDNESS],
+                vec![0, 1],
+            ),
+            // A stereometer in a bar too low for its 100 px minimum is frozen too.
+            (
+                vec![100.0, 500.0],
+                60.0,
+                vec![STEREOMETER, STRETCHY],
+                vec![0],
+            ),
+        ];
+        for (widths, height, limits, inert) in open_side {
+            let mut grid = row(&widths, height, &limits);
+            assert!(grid.handles().is_empty(), "no handle in {widths:?}");
+            for divider in inert {
+                let at = grid.divider(divider);
+                assert_eq!(grid.divider_under(at), None, "no resize cursor");
+                assert!(!grid.press(at), "the press is the visual's");
+                assert!(!grid.resizing());
+                grid.move_to(Point::new(at.x + 40.0, at.y));
+                grid.release();
+                // Nor half of a double click.
+                grid.press(at);
+                grid.release();
+            }
+            assert_eq!(grid.drops(), [], "nothing moves, nothing is written");
+        }
+    }
+
+    #[test]
+    fn a_double_click_beside_a_frozen_block_equalizes_the_resized_pair() {
+        for divider in [0, 1] {
+            let mut grid = row(
+                &[200.0, 140.0, 300.0],
+                100.0,
+                &[STRETCHY, LOUDNESS, STRETCHY],
+            );
+            let at = grid.divider(divider);
+            for _ in 0..2 {
+                assert!(grid.press(at));
+                grid.release();
+            }
+            assert_eq!(
+                grid.drops(),
+                [resized(&[250.0, 140.0, 250.0])],
+                "divider {divider}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_share_label_beside_a_frozen_block_shows_the_resized_pair() {
+        for divider in [0, 1] {
+            let mut grid = row(
+                &[200.0, 140.0, 300.0],
+                100.0,
+                &[STRETCHY, LOUDNESS, STRETCHY],
+            );
+            let at = grid.divider(divider);
+            grid.press(at);
+            grid.move_to(Point::new(at.x + 30.0, at.y));
+            // 230 and 270 of 640 px; the loudness meter's 22 % is not shown.
+            assert_eq!(grid.share().as_deref(), Some("36 % · 42 %"));
+        }
+        // Between two stretchy blocks: their own shares.
+        let mut grid = three_blocks();
+        grid.press(grid.divider(0));
+        grid.move_to(Point::new(146.0, 60.0));
+        assert_eq!(grid.share().as_deref(), Some("25 % · 25 %"));
     }
 
     #[test]
