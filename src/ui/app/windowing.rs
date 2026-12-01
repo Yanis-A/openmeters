@@ -10,8 +10,10 @@ use super::{ActiveSettings, UiApp};
 use crate::domain::visuals::InstanceId;
 #[cfg(target_os = "linux")]
 use crate::persistence::settings::BarAlignment;
+#[cfg(not(windows))]
+use crate::persistence::settings::clamp_bar_height;
 use crate::persistence::settings::{
-    BarHeight, MainWindowSettings, PopoutWindowSettings, UiSettings, clamp_bar_height,
+    BarHeight, MainWindowSettings, PopoutWindowSettings, UiSettings,
 };
 use crate::ui::config::{ConfigTab, instance_names};
 use crate::ui::widgets::scroll_glow::ScrollGlow;
@@ -759,6 +761,13 @@ impl UiApp {
             return Task::none();
         }
 
+        // The shell sizes a Windows bar to the strip it grants, which a neighbouring bar can
+        // squeeze; only the settings and the resize handle change the height it asks for.
+        #[cfg(windows)]
+        if self.main_window.is_bar() {
+            return Task::none();
+        }
+        #[cfg(not(windows))]
         if self.main_window.is_bar() {
             let height = clamp_bar_height(new_size.height.round() as u32);
             self.settings_handle.observe(|s| s.bar.height = height);

@@ -10,6 +10,8 @@ mod infra;
 mod macros;
 mod meter;
 mod persistence;
+#[cfg(windows)]
+mod single_instance;
 mod ui;
 mod util;
 mod visuals;
@@ -33,6 +35,11 @@ fn main() -> ExitCode {
         eprintln!("[telemetry] failed to initialise tracing subscriber: {err}");
     }
     info!("Sightline Meters (based on OpenMeters) starting up");
+    // Held until the end, after the settings are saved.
+    #[cfg(windows)]
+    let Some(_instance) = single_instance::claim() else {
+        return ExitCode::SUCCESS;
+    };
 
     let settings_handle = SettingsHandle::load_and_watch();
     let capture_config = settings_handle.borrow().data.capture_config();
