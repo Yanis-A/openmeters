@@ -50,6 +50,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+pub(crate) use windowing::APP_NAME;
 #[cfg(target_os = "linux")]
 use windowing::layershell_available;
 use windowing::{APP_ID, BarResizeState, MainWindow, open_main_window, open_tool_base_window};
