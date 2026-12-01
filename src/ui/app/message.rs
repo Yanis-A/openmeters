@@ -1794,6 +1794,39 @@ mod instance_tests {
     }
 
     #[test]
+    fn the_kind_list_hides_the_layout_hint_it_would_cover() {
+        let (_dir, mut app) = app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let now = Instant::now();
+        let hint = |app: &UiApp| app.toasts(now)[0].is_some();
+        assert!(app.layout_hint_shown(now) && hint(&app));
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        assert!(
+            !app.layout_hint_shown(now),
+            "hidden while the kinds are listed"
+        );
+        assert!(!hint(&app));
+        let kind = VisualKind::Waveform;
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindPressed(kind)),
+        );
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        assert!(!app.add_list_open);
+        assert!(!app.layout_hint_shown(now), "and while a kind is carried");
+        // Other toasts still show.
+        app.refusal_toast = Some(("refused".to_owned(), now + Duration::from_secs(5)));
+        app.rendering_paused = true;
+        let shown: Vec<_> = app.toasts(now).into_iter().flatten().collect();
+        assert_eq!(shown, ["paused (p to resume)", "refused"]);
+        let _ = update(
+            &mut app,
+            Message::Visuals(VisualsMessage::KindDragCancelled),
+        );
+        assert!(app.layout_hint_shown(now), "back once the kind is let go");
+    }
+
+    #[test]
     fn leaving_layout_mode_closes_the_kind_list() {
         let (_dir, mut app) = app(&four_blocks());
         let _ = update(&mut app, Message::ToggleLayoutMode);

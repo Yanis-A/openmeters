@@ -537,10 +537,12 @@ impl UiApp {
     }
 
     /// Whether layout mode's hint shows: all along in a window; in a bar, over whose low
-    /// blocks it would lie, only for a moment after layout mode comes on.
+    /// blocks it would lie, only for a moment after layout mode comes on. Never while the
+    /// kinds are listed or one is carried: the kind chips run along the bottom over it.
     fn layout_hint_shown(&self, now: Instant) -> bool {
         let fresh = self.layout_hint_until.is_some_and(|until| now < until);
-        self.layout_mode && (fresh || !self.main_window.is_bar())
+        let kinds_out = self.add_list_open || self.adding.is_some();
+        self.layout_mode && !kinds_out && (fresh || !self.main_window.is_bar())
     }
 
     /// How far below the row's top edge the blocks' strips start: clear of the resize
@@ -652,15 +654,10 @@ impl UiApp {
         stack![content, clock].into()
     }
 
-    fn visuals_with_toasts(&self) -> Element<'_, Message> {
-        let visuals_view = self
-            .visuals_page
-            .view(self.layout_mode, self.adding, self.strip_top())
-            .map(Message::Visuals);
-
-        let now = Instant::now();
+    /// The toasts on show at `now`, in the order they line up.
+    fn toasts(&self, now: Instant) -> [Option<&str>; 4] {
         let is_active = |deadline: Option<Instant>| deadline.is_some_and(|expires| now < expires);
-        let toast_msgs = [
+        [
             self.layout_hint_shown(now)
                 .then_some("layout mode: drag to arrange | ctrl+L or Esc to finish"),
             self.rendering_paused.then_some("paused (p to resume)"),
@@ -668,8 +665,16 @@ impl UiApp {
             (self.refusal_toast.as_ref())
                 .filter(|&&(_, until)| is_active(Some(until)))
                 .map(|(text, _)| text.as_str()),
-        ];
+        ]
+    }
 
+    fn visuals_with_toasts(&self) -> Element<'_, Message> {
+        let visuals_view = self
+            .visuals_page
+            .view(self.layout_mode, self.adding, self.strip_top())
+            .map(Message::Visuals);
+
+        let toast_msgs = self.toasts(Instant::now());
         let overlay = toast_msgs.iter().any(Option::is_some).then(|| {
             let toast = container(
                 row(toast_msgs.into_iter().flatten().map(|m| {
