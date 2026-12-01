@@ -30,7 +30,7 @@ use crate::ui::config::ConfigPage;
 use crate::ui::outputs::BarOutputs;
 use crate::ui::settings::ActiveSettings;
 use crate::ui::theme;
-use crate::ui::visuals::{VisualsPage, layout_chip};
+use crate::ui::visuals::{self, VisualsPage};
 use crate::ui::widgets::{
     fill,
     frame_clock::{FrameCoordinator, frame_clock, frame_watchdog},
@@ -668,11 +668,27 @@ impl UiApp {
         ]
     }
 
+    /// How much of the main window's right end the row leaves free: in layout mode in a
+    /// bar, room for "+ Add" and "Done", which would otherwise cover the last block's
+    /// controls. A window's chips lie over the blocks' content, below their strips.
+    fn row_reserve(&self) -> f32 {
+        if self.layout_mode && self.main_window.is_bar() {
+            visuals::bar_chips_reserve()
+        } else {
+            0.0
+        }
+    }
+
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
         let visuals_view = self
             .visuals_page
             .view(self.layout_mode, self.adding, self.strip_top())
             .map(Message::Visuals);
+        // Always wrapped, so the row keeps its widget state as layout mode comes and goes.
+        let visuals_view = container(visuals_view)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding::ZERO.right(self.row_reserve()));
 
         let toast_msgs = self.toasts(Instant::now());
         let overlay = toast_msgs.iter().any(Option::is_some).then(|| {
@@ -695,21 +711,20 @@ impl UiApp {
 
     /// Layout mode's chips: the kinds when listed, "+ Add" and "Done". Bottom right,
     /// clear of the blocks' title strips along the top. A bar gets small chips on the
-    /// edge away from its resize handle, so they fit in its 24 px.
+    /// edge away from its resize handle, so they fit in its 24 px, in the room the row
+    /// leaves them at its right end (see `row_reserve`).
     fn layout_chips(&self) -> Option<Element<'_, Message>> {
         if !self.layout_mode {
             return None;
         }
         let bar = self.main_window.is_bar();
-        let add = VisualsPage::add_chips(self.add_list_open, self.adding, bar);
-        let done = layout_chip("Done", Message::ToggleLayoutMode, bar);
-        let chips = row![add.map(Message::Visuals), done]
-            .spacing(6)
-            .align_y(Vertical::Center);
+        let (open, adding) = (self.add_list_open, self.adding);
+        let done = Message::ToggleLayoutMode;
+        let chips = visuals::layout_chips(open, adding, bar, Message::Visuals, done);
         let (inset, edge) = match self.settings_handle.borrow().data.bar.alignment {
-            _ if !bar => ([8, 8], Vertical::Bottom),
-            BarAlignment::Top => ([2, 8], Vertical::Top),
-            BarAlignment::Bottom => ([2, 8], Vertical::Bottom),
+            _ if !bar => (visuals::WINDOW_CHIPS_INSET, Vertical::Bottom),
+            BarAlignment::Top => (visuals::BAR_CHIPS_INSET, Vertical::Top),
+            BarAlignment::Bottom => (visuals::BAR_CHIPS_INSET, Vertical::Bottom),
         };
         let chips = fill(chips)
             .padding(inset)

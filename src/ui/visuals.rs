@@ -7,9 +7,23 @@ use crate::ui::config::instance_names;
 use crate::ui::theme;
 use crate::ui::widgets::pane_grid::{self, Content as PaneContent, Editing, Pane, WidthCap};
 use crate::visuals::registry::{VisualContent, VisualSlot};
+use iced::advanced::text::Renderer as TextRenderer;
 use iced::widget::text::Wrapping;
 use iced::widget::{MouseArea, button, container, mouse_area, row, text};
 use iced::{Element, Length};
+use std::sync::OnceLock;
+
+const ADD_LABEL: &str = "+ Add";
+const DONE_LABEL: &str = "Done";
+/// Between the kind chips, and between "+ Add" and "Done".
+const KIND_SPACING: f32 = 4.0;
+const CHIP_SPACING: f32 = 6.0;
+/// Layout mode's chips keep this far from the window's edges, and in a bar from its
+/// right end and its edge away from the resize handle.
+pub(in crate::ui) const WINDOW_CHIPS_INSET: [u16; 2] = [8, 8];
+pub(in crate::ui) const BAR_CHIPS_INSET: [u16; 2] = [2, 8];
+/// Between the row and the chips at a bar's right end.
+const BAR_CHIPS_GAP: f32 = 4.0;
 
 #[derive(Debug, Clone)]
 pub enum VisualsMessage {
@@ -82,6 +96,63 @@ fn chip_padding(compact: bool) -> [u16; 2] {
     if compact { [1, 6] } else { [2, 8] }
 }
 
+fn chip_text_size(compact: bool) -> f32 {
+    if compact {
+        theme::SMALL_TEXT_SIZE
+    } else {
+        theme::BODY_TEXT_SIZE
+    }
+}
+
+/// The width of a layout chip labelled `label`: its text measured as the text widget
+/// measures it, and its padding.
+fn chip_width(label: &str, compact: bool) -> f32 {
+    use iced::advanced::text::{self as core_text, Paragraph as _};
+    let paragraph = <iced::Renderer as TextRenderer>::Paragraph::with_text(core_text::Text {
+        content: label,
+        bounds: iced::Size::INFINITE,
+        size: iced::Pixels(chip_text_size(compact)),
+        line_height: core_text::LineHeight::default(),
+        font: iced::Font::default(),
+        align_x: core_text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: core_text::Shaping::default(),
+        wrapping: Wrapping::None,
+    });
+    paragraph.min_bounds().width + 2.0 * f32::from(chip_padding(compact)[1])
+}
+
+/// How much of a bar's right end layout mode leaves its "+ Add" and "Done" chips: their
+/// width, their inset from the end, and a gap before the row. The kinds "+ Add" lists
+/// may run on over the row.
+pub(in crate::ui) fn bar_chips_reserve() -> f32 {
+    static RESERVE: OnceLock<f32> = OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let chips = chip_width(ADD_LABEL, true) + CHIP_SPACING + chip_width(DONE_LABEL, true);
+        chips + f32::from(BAR_CHIPS_INSET[1]) + BAR_CHIPS_GAP
+    })
+}
+
+/// Layout mode's chips: the kinds when `open`, "+ Add" and "Done". `compact` makes them
+/// fit a thin bar.
+pub(in crate::ui) fn layout_chips<'a, M, R>(
+    open: bool,
+    adding: Option<VisualKind>,
+    compact: bool,
+    visuals: fn(VisualsMessage) -> M,
+    done: M,
+) -> Element<'a, M, iced::Theme, R>
+where
+    M: Clone + 'a,
+    R: TextRenderer + 'a,
+{
+    let add = VisualsPage::add_chips(open, adding, compact).map(visuals);
+    row![add, layout_chip(DONE_LABEL, done, compact)]
+        .spacing(CHIP_SPACING)
+        .align_y(iced::alignment::Vertical::Center)
+        .into()
+}
+
 /// A kind chip, lit while it is carried, in the look of the buttons beside it.
 fn chip_style(theme: &iced::Theme, carried: bool) -> container::Style {
     let style = theme::button_style(theme, carried, button::Status::Active);
@@ -95,16 +166,16 @@ fn chip_style(theme: &iced::Theme, carried: bool) -> container::Style {
 }
 
 /// One of layout mode's buttons ("+ Add", "Done"); `compact` makes it fit a thin bar.
-pub(in crate::ui) fn layout_chip<'a, M: Clone + 'a>(
+fn layout_chip<'a, M, R>(
     label: &'a str,
     message: M,
     compact: bool,
-) -> Element<'a, M> {
-    let size = if compact {
-        theme::SMALL_TEXT_SIZE
-    } else {
-        theme::BODY_TEXT_SIZE
-    };
+) -> Element<'a, M, iced::Theme, R>
+where
+    M: Clone + 'a,
+    R: TextRenderer + 'a,
+{
+    let size = chip_text_size(compact);
     button(text(label).size(size).wrapping(Wrapping::None))
         .padding(chip_padding(compact))
         .style(|theme, status| theme::button_style(theme, false, status))
@@ -196,11 +267,11 @@ impl VisualsPage {
     /// Layout mode's "+ Add" chip, after the kinds it lists while open. A kind chip
     /// clicked adds that kind at the row's end; pressed and carried onto the row, it
     /// lands where it is let go. `compact` makes the chips fit a thin bar.
-    pub(in crate::ui) fn add_chips<'a>(
+    fn add_chips<'a, R: TextRenderer + 'a>(
         open: bool,
         adding: Option<VisualKind>,
         compact: bool,
-    ) -> Element<'a, VisualsMessage> {
+    ) -> Element<'a, VisualsMessage, iced::Theme, R> {
         let kinds = if open { VisualKind::ALL } else { &[] };
         let kinds = kinds.iter().map(|&kind| {
             let carried = adding == Some(kind);
@@ -216,9 +287,9 @@ impl VisualsPage {
                 .interaction(iced::mouse::Interaction::Grab)
                 .into()
         });
-        let add = layout_chip("+ Add", VisualsMessage::ToggleAddList, compact);
+        let add = layout_chip(ADD_LABEL, VisualsMessage::ToggleAddList, compact);
         row(kinds.chain([add]))
-            .spacing(4)
+            .spacing(KIND_SPACING)
             .align_y(iced::alignment::Vertical::Center)
             .into()
     }
@@ -336,5 +407,127 @@ mod tests {
         ] {
             assert_eq!(useful_width(kind, 100.0), None);
         }
+    }
+
+    /// A renderer that draws nothing but lays text out as the app's renderer does, with the
+    /// same paragraphs and fonts, so widgets can be laid out without a GPU.
+    struct Measuring;
+
+    impl iced::advanced::Renderer for Measuring {
+        fn start_layer(&mut self, _bounds: iced::Rectangle) {}
+        fn end_layer(&mut self) {}
+        fn start_transformation(&mut self, _transformation: iced::Transformation) {}
+        fn end_transformation(&mut self) {}
+        fn reset(&mut self, _new_bounds: iced::Rectangle) {}
+        fn fill_quad(
+            &mut self,
+            _quad: iced::advanced::renderer::Quad,
+            _background: impl Into<iced::Background>,
+        ) {
+        }
+        fn allocate_image(
+            &mut self,
+            _handle: &iced::advanced::image::Handle,
+            callback: impl FnOnce(
+                Result<iced::advanced::image::Allocation, iced::advanced::image::Error>,
+            ) + Send
+            + 'static,
+        ) {
+            callback(Err(iced::advanced::image::Error::Unsupported));
+        }
+    }
+
+    impl TextRenderer for Measuring {
+        type Font = iced::Font;
+        type Paragraph = <iced::Renderer as TextRenderer>::Paragraph;
+        type Editor = <iced::Renderer as TextRenderer>::Editor;
+
+        const ICON_FONT: iced::Font = iced::Font::DEFAULT;
+        const CHECKMARK_ICON: char = '0';
+        const ARROW_DOWN_ICON: char = '0';
+        const SCROLL_UP_ICON: char = '0';
+        const SCROLL_DOWN_ICON: char = '0';
+        const SCROLL_LEFT_ICON: char = '0';
+        const SCROLL_RIGHT_ICON: char = '0';
+        const ICED_LOGO: char = '0';
+
+        fn default_font(&self) -> iced::Font {
+            iced::Font::default()
+        }
+
+        fn default_size(&self) -> iced::Pixels {
+            iced::Pixels(16.0)
+        }
+
+        fn fill_paragraph(
+            &mut self,
+            _: &Self::Paragraph,
+            _: iced::Point,
+            _: iced::Color,
+            _: iced::Rectangle,
+        ) {
+        }
+
+        fn fill_editor(
+            &mut self,
+            _: &Self::Editor,
+            _: iced::Point,
+            _: iced::Color,
+            _: iced::Rectangle,
+        ) {
+        }
+
+        fn fill_text(
+            &mut self,
+            _: iced::advanced::Text,
+            _: iced::Point,
+            _: iced::Color,
+            _: iced::Rectangle,
+        ) {
+        }
+    }
+
+    /// Layout mode's chips laid out in a bar `width` px wide, as the app places them: the
+    /// bounds of its "+ Add" and "Done" chips.
+    fn bar_chips(open: bool, width: f32) -> [iced::Rectangle; 2] {
+        use iced::advanced::{Layout, layout, widget::Tree};
+        let chips = layout_chips::<_, Measuring>(open, None, true, |_| (), ());
+        let mut placed: Element<'_, (), iced::Theme, Measuring> = container(chips)
+            .width(Length::Fill)
+            .padding(BAR_CHIPS_INSET)
+            .align_right(Length::Fill)
+            .into();
+        let mut tree = Tree::new(&placed);
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 24.0));
+        let node = placed
+            .as_widget_mut()
+            .layout(&mut tree, &Measuring, &limits);
+        let layout = Layout::new(&node);
+        let row = layout.children().next().expect("the chips' row");
+        let mut parts = row.children();
+        let add_row = parts.next().expect("the kinds and + Add");
+        let add = add_row.children().last().expect("+ Add").bounds();
+        let done = parts.next().expect("Done").bounds();
+        [add, done]
+    }
+
+    #[test]
+    fn a_bar_leaves_add_and_done_the_room_they_take() {
+        let width = 1000.0;
+        let reserve = bar_chips_reserve();
+        let free_from = width - reserve + BAR_CHIPS_GAP;
+        let [add, done] = bar_chips(false, width);
+        // Laid out by the widgets themselves, "+ Add" starts where the reserve leaves it
+        // room, and "Done" ends at the inset.
+        assert!((add.x - free_from).abs() < 0.01, "{add:?} from {free_from}");
+        let end = width - f32::from(BAR_CHIPS_INSET[1]);
+        assert!(
+            (done.x + done.width - end).abs() < 0.01,
+            "{done:?} to {end}"
+        );
+        assert!(add.width > 2.0 * 6.0 && done.width > 2.0 * 6.0);
+        // With the kinds listed, they run on over the row, but "+ Add" and "Done" stay put.
+        let [open_add, open_done] = bar_chips(true, width);
+        assert_eq!((open_add, open_done), (add, done));
     }
 }

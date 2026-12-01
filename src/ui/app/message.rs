@@ -2436,6 +2436,32 @@ mod instance_tests {
 
     #[cfg(windows)]
     #[test]
+    fn in_a_bar_layout_mode_leaves_its_chips_room_at_the_row_end() {
+        let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
+        assert!(app.main_window.is_bar());
+        assert_eq!(
+            app.row_reserve(),
+            0.0,
+            "outside layout mode the row fills the bar"
+        );
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        let reserve = app.row_reserve();
+        assert_eq!(reserve, crate::ui::visuals::bar_chips_reserve());
+        assert!(reserve > 0.0);
+        // Listing the kinds, which may run on over the row, leaves the row as it is.
+        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
+        assert_eq!(app.row_reserve(), reserve);
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert_eq!(app.row_reserve(), 0.0);
+
+        // A window's chips lie below the strips: its row keeps the full width.
+        let (_dir2, mut app) = self::app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert_eq!(app.row_reserve(), 0.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn in_a_bar_the_layout_hint_shows_only_for_a_moment() {
         use crate::ui::app::BAR_RESIZE_HANDLE_THICKNESS;
         let later = TOAST_DISPLAY_DURATION + Duration::from_millis(1);
