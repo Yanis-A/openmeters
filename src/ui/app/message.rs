@@ -770,6 +770,21 @@ mod instance_tests {
         })
     }
 
+    // The shell sizes a Windows bar; a smaller strip it imposes is not the user's choice.
+    #[cfg(windows)]
+    #[test]
+    fn a_bar_squeezed_by_the_shell_keeps_its_saved_height() {
+        use crate::ui::app::windowing::MainWindow;
+        let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true, "height": 100}}));
+        let bar = window::Id::unique();
+        app.main_window = MainWindow::Bar(Some(bar));
+        let _ = update(
+            &mut app,
+            Message::WindowResized(bar, Size::new(1920.0, 76.0)),
+        );
+        assert_eq!(app.settings_handle.borrow().data.bar.height.get(), 100);
+    }
+
     #[test]
     fn instance_names_number_repeated_kinds() {
         use VisualKind::*;
