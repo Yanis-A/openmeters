@@ -233,13 +233,15 @@ enum Control {
 }
 
 impl Control {
-    // Glyphs Segoe UI has (a gear is only in the symbol and emoji fonts); shaping falls
-    // back elsewhere.
+    // Plain glyphs centred on the maths axis like "+", so they line up. "*" sits up near
+    // the cap height, and a gear comes from the emoji font, in colour. Segoe UI lacks the
+    // asterisk operator: shaping takes it from Segoe UI Symbol (elsewhere, from fonts such
+    // as DejaVu Sans).
     fn glyph(self) -> &'static str {
         match self {
             Self::Grip => "\u{2261}",
             Self::Duplicate => "+",
-            Self::Settings => "*",
+            Self::Settings => "\u{2217}",
             Self::Remove => "\u{00d7}",
         }
     }
@@ -2815,5 +2817,49 @@ mod tests {
         // A centred label is drawn from the rect's centre.
         let (_, at) = label("+", 12.0, strip(16.0), true);
         assert_eq!(at, Point::new(38.0, STRIP_HEIGHT / 2.0));
+    }
+
+    /// How far below the top of its line `glyph`'s ink is centred when drawn at `size` in
+    /// the grid's font, as the system's fonts shape it, and whether it is a plain
+    /// (single-colour, not emoji) glyph the fonts have.
+    #[cfg(windows)]
+    fn ink_middle(glyph: &str, size: f32) -> (f32, bool) {
+        use iced_wgpu::graphics::text::{self as graphics_text, cosmic_text};
+        let mut font_system = graphics_text::font_system().write().expect("font system");
+        let font_system = font_system.raw();
+        let line_height = core_text::LineHeight::default().to_absolute(iced::Pixels(size));
+        let metrics = cosmic_text::Metrics::new(size, line_height.0);
+        let mut buffer = cosmic_text::Buffer::new(font_system, metrics);
+        let attrs = graphics_text::to_attributes(iced::Font::default());
+        let shaping = graphics_text::to_shaping(core_text::Shaping::Auto, glyph);
+        buffer.set_text(font_system, glyph, &attrs, shaping, None);
+        let run = buffer.layout_runs().next().expect("a line");
+        let shaped = run.glyphs.first().expect("a glyph");
+        let key = shaped.physical((0.0, 0.0), 1.0).cache_key;
+        let image = cosmic_text::SwashCache::new()
+            .get_image_uncached(font_system, key)
+            .expect("ink");
+        let top = run.line_y - run.line_top - image.placement.top as f32;
+        let plain = shaped.glyph_id != 0
+            && matches!(image.content, cosmic_text::SwashContent::Mask)
+            && image.placement.height > 0;
+        (top + image.placement.height as f32 / 2.0, plain)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_settings_glyph_sits_level_with_its_neighbours() {
+        for size in [9.0, 12.0, 15.0] {
+            let middle = |control: Control| ink_middle(control.glyph(), size);
+            let (duplicate, _) = middle(Control::Duplicate);
+            for control in [Control::Grip, Control::Settings, Control::Remove] {
+                let (at, plain) = middle(control);
+                assert!(plain, "{control:?} renders as a plain glyph");
+                assert!(
+                    (at - duplicate).abs() <= 1.0,
+                    "{control:?} at {size} px: ink centred {at}, beside {duplicate}"
+                );
+            }
+        }
     }
 }
