@@ -1221,7 +1221,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             if is_double_click(interaction.last_click, divider, now) {
                 // The two resized blocks become equal, at once; this press starts no resize.
                 interaction.last_click = None;
-                let both = start[pair.0] + start[pair.1];
+                let both: f32 = [pair.0, pair.1].iter().filter_map(|&i| start.get(i)).sum();
                 let left = (both / 2.0).max(range.0).min(range.1);
                 let equal = with_split(&start, pair, left);
                 if !widths_equal(&equal, &start)
@@ -2618,6 +2618,47 @@ mod tests {
             drag_divider(&widths, 100.0, &limits, 0, 30.0),
             [resized(&[230.0, 140.0, 170.0, 260.0])]
         );
+    }
+
+    #[test]
+    fn a_drag_through_a_frozen_block_snaps_and_clamps_on_the_resized_pair() {
+        let widths = [200.0, 140.0, 300.0];
+        // 245 px is 5 px from the half of the 500 px pair, so it snaps there.
+        assert_eq!(
+            drag_divider(&widths, 100.0, &[STRETCHY, LOUDNESS, STRETCHY], 1, 45.0),
+            [resized(&[250.0, 140.0, 250.0])]
+        );
+        // Dragged far past the right block's 200 px minimum: it stops right there.
+        assert_eq!(
+            drag_divider(
+                &widths,
+                100.0,
+                &[STRETCHY, LOUDNESS, (200.0, None)],
+                1,
+                300.0
+            ),
+            [resized(&[300.0, 140.0, 200.0])]
+        );
+    }
+
+    #[test]
+    fn escape_cancels_a_drag_through_a_frozen_block() {
+        let widths = [200.0, 140.0, 300.0];
+        let mut grid = row(&widths, 100.0, &[STRETCHY, LOUDNESS, STRETCHY]);
+        let at = grid.divider(1);
+        grid.press(at);
+        grid.move_to(Point::new(at.x + 30.0, at.y));
+        assert_eq!(grid.resize_widths(), Some(&[230.0, 140.0, 270.0][..]));
+        assert!(grid.escape());
+        assert!(!grid.resizing());
+        assert_eq!(
+            grid.resize_widths(),
+            None,
+            "the row goes back to its widths"
+        );
+        grid.move_to(Point::new(at.x + 60.0, at.y));
+        grid.release();
+        assert_eq!(grid.drops(), []);
     }
 
     #[test]
