@@ -886,11 +886,22 @@ impl<Message: 'static> Widget<Message, iced::Theme, iced::Renderer> for PaneGrid
     });
 }
 
-/// Text for the grid's own labels, `align_x` within `bounds` and centred vertically.
-fn label(content: &str, size: f32, bounds: Size, align_x: core_text::Alignment) -> core_text::Text {
-    core_text::Text {
+/// One of the grid's own labels in `rect`, left-aligned or `centred`, and centred
+/// vertically: the text and where it is drawn from. It stays on one line; whatever does
+/// not fit is cut at `rect`'s edges, the clip `fill_label` draws it with.
+///
+/// `fill_text` ignores `Wrapping`: the renderers shape it through the graphics text cache,
+/// whose key leaves wrapping out, so cosmic-text wraps at the bounds' width. Unbounded in
+/// width, the text has nowhere to wrap.
+fn label(content: &str, size: f32, rect: Rectangle, centred: bool) -> (core_text::Text, Point) {
+    let (align_x, x) = if centred {
+        (core_text::Alignment::Center, rect.center_x())
+    } else {
+        (core_text::Alignment::Left, rect.x)
+    };
+    let text = core_text::Text {
         content: content.to_owned(),
-        bounds,
+        bounds: Size::new(f32::INFINITY, rect.height),
         size: iced::Pixels(size),
         line_height: core_text::LineHeight::default(),
         font: iced::Font::default(),
@@ -898,7 +909,8 @@ fn label(content: &str, size: f32, bounds: Size, align_x: core_text::Alignment) 
         align_y: iced::alignment::Vertical::Center,
         shaping: core_text::Shaping::Auto,
         wrapping: core_text::Wrapping::None,
-    }
+    };
+    (text, Point::new(x, rect.center_y()))
 }
 
 fn fill_label(
@@ -912,17 +924,8 @@ fn fill_label(
     if rect.width <= 0.0 || rect.height <= 0.0 || content.is_empty() {
         return;
     }
-    let (align_x, x) = if centred {
-        (core_text::Alignment::Center, rect.center_x())
-    } else {
-        (core_text::Alignment::Left, rect.x)
-    };
-    renderer.fill_text(
-        label(content, size, rect.size(), align_x),
-        Point::new(x, rect.center_y()),
-        color,
-        rect,
-    );
+    let (text, position) = label(content, size, rect, centred);
+    renderer.fill_text(text, position, color, rect);
 }
 
 impl<'a, Message: 'a> PaneGrid<'a, Message> {
@@ -2776,5 +2779,41 @@ mod tests {
         // The handle fits a low bar too.
         assert!(handle_rect(low, 300.0).height <= 12.0);
         assert_eq!(handle_rect(grid, 300.0).height, HANDLE_HEIGHT);
+    }
+
+    /// The bounds `fill_text` lays `text` out in. iced_wgpu and iced_tiny_skia both shape
+    /// it through the graphics text cache, keyed as here.
+    fn filled_text_bounds(text: &core_text::Text) -> Size {
+        use iced_wgpu::graphics::text::{self as graphics_text, cache};
+        let mut cache = cache::Cache::new();
+        let mut font_system = graphics_text::font_system().write().expect("font system");
+        let key = cache::Key {
+            content: &text.content,
+            size: text.size.0,
+            line_height: text.line_height.to_absolute(text.size).0,
+            font: text.font,
+            bounds: text.bounds,
+            shaping: text.shaping,
+            align_x: text.align_x,
+        };
+        cache.allocate(font_system.raw(), key).1.min_bounds
+    }
+
+    #[test]
+    fn a_name_too_long_for_its_strip_stays_on_one_line() {
+        let strip =
+            |width: f32| Rectangle::new(Point::new(30.0, 0.0), Size::new(width, STRIP_HEIGHT));
+        let (wide, _) = label("Oscilloscope", NAME_TEXT_SIZE, strip(1000.0), false);
+        let one_line = filled_text_bounds(&wide);
+        assert!(one_line.height < 1.5 * NAME_TEXT_SIZE, "{one_line:?}");
+        for width in [20.0, 34.0, 60.0] {
+            let (narrow, at) = label("Oscilloscope", NAME_TEXT_SIZE, strip(width), false);
+            assert_eq!(filled_text_bounds(&narrow), one_line, "{width} px wide");
+            // Drawn from the name's left edge; `fill_label` clips it to the name's rect.
+            assert_eq!(at, Point::new(30.0, STRIP_HEIGHT / 2.0));
+        }
+        // A centred label is drawn from the rect's centre.
+        let (_, at) = label("+", 12.0, strip(16.0), true);
+        assert_eq!(at, Point::new(38.0, STRIP_HEIGHT / 2.0));
     }
 }
