@@ -2434,11 +2434,32 @@ mod instance_tests {
         assert!(!app.layout_mode, "the second leaves layout mode");
     }
 
+    /// How wide the row is laid out in a main window `width` px wide.
+    #[cfg(windows)]
+    fn row_width(app: &UiApp, width: f32) -> f32 {
+        use crate::ui::widgets::measuring::Measuring;
+        use iced::advanced::{Layout, layout, widget::Tree};
+        let row: iced::Element<'_, (), iced::Theme, Measuring> = iced::widget::Space::new()
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into();
+        let mut placed = app.reserved_row(row);
+        let mut tree = Tree::new(&placed);
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 24.0));
+        let node = placed
+            .as_widget_mut()
+            .layout(&mut tree, &Measuring, &limits);
+        let layout = Layout::new(&node);
+        let row = layout.children().next().expect("the row");
+        row.bounds().width
+    }
+
     #[cfg(windows)]
     #[test]
     fn in_a_bar_layout_mode_leaves_its_chips_room_at_the_row_end() {
         let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
         assert!(app.main_window.is_bar());
+        assert_eq!(row_width(&app, 1000.0), 1000.0);
         assert_eq!(
             app.row_reserve(),
             0.0,
@@ -2448,6 +2469,11 @@ mod instance_tests {
         let reserve = app.row_reserve();
         assert_eq!(reserve, crate::ui::visuals::bar_chips_reserve());
         assert!(reserve > 0.0);
+        assert_eq!(
+            row_width(&app, 1000.0),
+            1000.0 - reserve,
+            "the row ends short"
+        );
         // Listing the kinds, which may run on over the row, leaves the row as it is.
         let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
         assert_eq!(app.row_reserve(), reserve);
@@ -2458,6 +2484,7 @@ mod instance_tests {
         let (_dir2, mut app) = self::app(&four_blocks());
         let _ = update(&mut app, Message::ToggleLayoutMode);
         assert_eq!(app.row_reserve(), 0.0);
+        assert_eq!(row_width(&app, 1000.0), 1000.0);
     }
 
     #[cfg(windows)]

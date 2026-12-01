@@ -679,16 +679,25 @@ impl UiApp {
         }
     }
 
+    /// The row, ending `row_reserve` px short of the window's right end. Always wrapped,
+    /// so the row keeps its widget state as layout mode comes and goes.
+    fn reserved_row<'a, M: 'a, R: iced::advanced::Renderer + 'a>(
+        &self,
+        row: Element<'a, M, iced::Theme, R>,
+    ) -> Element<'a, M, iced::Theme, R> {
+        container(row)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding::ZERO.right(self.row_reserve()))
+            .into()
+    }
+
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
         let visuals_view = self
             .visuals_page
             .view(self.layout_mode, self.adding, self.strip_top())
             .map(Message::Visuals);
-        // Always wrapped, so the row keeps its widget state as layout mode comes and goes.
-        let visuals_view = container(visuals_view)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(iced::Padding::ZERO.right(self.row_reserve()));
+        let visuals_view = self.reserved_row(visuals_view);
 
         let toast_msgs = self.toasts(Instant::now());
         let overlay = toast_msgs.iter().any(Option::is_some).then(|| {

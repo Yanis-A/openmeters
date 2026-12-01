@@ -37,6 +37,8 @@ const INSERTION_BAR_WIDTH: f32 = 4.0;
 const DRAG_THRESHOLD: f32 = 4.0;
 const NAME_TEXT_SIZE: f32 = 11.0;
 const GHOST_TEXT_SIZE: f32 = 13.0;
+/// The ghost's title keeps this far from the ghost's sides.
+const GHOST_TEXT_INSET: f32 = 4.0;
 /// A divider within this many px of a clean split lands on it, unless Shift is held.
 const SNAP_DISTANCE: f32 = 8.0;
 /// Two presses on one divider this close together make a double click.
@@ -915,6 +917,27 @@ fn label(content: &str, size: f32, rect: Rectangle, centred: bool) -> (core_text
     (text, Point::new(x, rect.center_y()))
 }
 
+/// How wide `content` is on one line at `size` in the grid's font.
+fn label_width(content: &str, size: f32) -> f32 {
+    use core_text::Paragraph as _;
+    let (text, _) = label(content, size, Rectangle::with_size(Size::INFINITE), false);
+    <iced::Renderer as core_text::Renderer>::Paragraph::with_text(text.with_content(content))
+        .min_bounds()
+        .width
+}
+
+/// Where a carried block's ghost shows a title `title_width` px wide: centred in the
+/// ghost, inside its inset, when it fits; otherwise from the inset's left edge, cut at its
+/// right like a strip's name. The rect to draw it in, and whether it is centred.
+fn ghost_title(ghost: Rectangle, title_width: f32) -> (Rectangle, bool) {
+    let inset = GHOST_TEXT_INSET.min(ghost.width / 2.0);
+    let rect = Rectangle::new(
+        Point::new(ghost.x + inset, ghost.y),
+        Size::new(ghost.width - 2.0 * inset, ghost.height),
+    );
+    (rect, title_width <= rect.width)
+}
+
 fn fill_label(
     renderer: &mut iced::Renderer,
     content: &str,
@@ -1426,7 +1449,8 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
                 .rounded(2.0);
             fill_bordered_rect(renderer, ghost, with_alpha(accent, 0.2), border, true);
             let title = &self.entries[from].1.title;
-            fill_label(renderer, title, GHOST_TEXT_SIZE, ghost, true, text);
+            let (rect, centred) = ghost_title(ghost, label_width(title, GHOST_TEXT_SIZE));
+            fill_label(renderer, title, GHOST_TEXT_SIZE, rect, centred, text);
 
             let to = insertion_index(drag.x, &bounds, Some(from));
             if let Some(gap) = insertion_x(&bounds, Some(from), to) {
@@ -2861,5 +2885,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_ghost_title_too_wide_is_cut_on_the_right_only() {
+        let ghost = Rectangle::new(Point::new(100.0, 0.0), Size::new(60.0, 80.0));
+        let inside = Rectangle::new(Point::new(104.0, 0.0), Size::new(52.0, 80.0));
+        assert_eq!(ghost_title(ghost, 40.0), (inside, true), "fits: centred");
+        assert_eq!(ghost_title(ghost, 52.0), (inside, true));
+        assert_eq!(
+            ghost_title(ghost, 90.0),
+            (inside, false),
+            "too wide: from the left"
+        );
+        // A sliver of a ghost keeps a rect inside it.
+        let sliver = Rectangle::new(Point::new(0.0, 0.0), Size::new(6.0, 80.0));
+        let (rect, centred) = ghost_title(sliver, 20.0);
+        assert!(!centred && rect.x >= 0.0 && rect.width >= 0.0);
+        assert!(rect.x + rect.width <= 6.0);
+        // Measured as drawn: a long name is wider than a narrow ghost, a short one is not.
+        let long = label_width("Oscilloscope", GHOST_TEXT_SIZE);
+        assert!(long > 52.0 && long < 200.0, "{long}");
+        assert!(label_width("Osc", GHOST_TEXT_SIZE) < long);
+        let wide = Rectangle::new(Point::ORIGIN, Size::new(400.0, 80.0));
+        assert!(ghost_title(wide, long).1);
+        assert!(!ghost_title(ghost, long).1);
     }
 }

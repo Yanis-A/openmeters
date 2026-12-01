@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Maika Namuo
 
 pub(super) mod frame_clock;
+#[cfg(test)]
+pub(super) mod measuring;
 pub(super) mod palette_editor;
 pub(super) mod pane_grid;
 pub(super) mod scroll_glow;
