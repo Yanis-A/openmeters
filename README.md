@@ -211,7 +211,9 @@ each; **Default** is built in.
 
 Only one Sightline runs at a time. If one is already running, a launch
 with `--layout` hands the layout over to it and exits, so there is never
-a second bar.
+a second bar. A handover never takes the focus, in window or bar mode:
+a minimized window is restored without being activated. Only a launch
+without `--layout` brings the running Sightline to the front.
 
 The launch exits with one of these codes:
 

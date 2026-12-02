@@ -3252,11 +3252,7 @@ mod instance_tests {
                 let task = update(&mut app, Message::HandoverFrame(main));
                 assert_eq!(signalled(), [EVENT]);
                 assert!(app.pending_handover.is_none());
-                assert_eq!(
-                    window_actions(task),
-                    1,
-                    "the main window comes to the front"
-                );
+                assert_eq!(window_actions(task), 0, "a handover never takes the focus");
                 let _ = update(&mut app, Message::HandoverFrame(main));
                 assert_eq!(signalled(), [EVENT], "once");
             }

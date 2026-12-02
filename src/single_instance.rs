@@ -4,14 +4,15 @@
 //!
 //! Two instances would share one settings file and, in bar mode, split one
 //! reserved strip between two bars. A named mutex marks the running instance;
-//! a second launch brings that instance's window to the front and exits.
+//! a plain second launch brings that instance's window to the front and exits.
 //!
 //! An instance that is closing has no window left but still holds the mutex
 //! while it saves its settings, so a launch that finds no window waits a
 //! little for it to finish instead of giving up at once.
 //!
 //! A launch with `--layout` hands the layout over to the running instance
-//! ([`hand_over`]) and exits with the code its answer gives.
+//! ([`hand_over`]) and exits with the code its answer gives. It never takes the focus:
+//! a minimized window is restored without being activated.
 #![allow(unsafe_code)]
 
 use crate::cli::LaunchCode;
@@ -30,8 +31,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-    WM_COPYDATA,
+    SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_COPYDATA,
 };
 use windows::core::{BOOL, HSTRING, PWSTR, w};
 
@@ -58,9 +59,11 @@ impl Drop for Guard {
     }
 }
 
-/// Claims the single running instance; `None` if another one runs, which is
-/// then brought to the front.
-pub fn claim() -> Option<Guard> {
+/// Claims the single running instance; `None` if another one runs. That one is
+/// brought to the front if `bring_to_front`, as for a plain second launch; a launch
+/// with `--layout` leaves it as it is and hands the layout over ([`hand_over`]).
+/// Either way, an instance without a window, as one closing, is waited for.
+pub fn claim(bring_to_front: bool) -> Option<Guard> {
     // SAFETY: a named mutex in this session; the handle is owned by `Guard`.
     let mutex = match unsafe { CreateMutexW(None, true, w!("Local\\SightlineMeters.Instance")) } {
         Ok(mutex) => mutex,
@@ -73,8 +76,13 @@ pub fn claim() -> Option<Guard> {
     if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
         return Some(Guard(Some(mutex)));
     }
-    if activate_other() {
-        tracing::info!("[startup] already running; brought it to the front");
+    let has_window = if bring_to_front {
+        activate_other()
+    } else {
+        !instance_windows().is_empty()
+    };
+    if has_window {
+        tracing::info!("[startup] already running (brought to the front: {bring_to_front})");
         // SAFETY: the handle is ours and not used again.
         let _ = unsafe { CloseHandle(mutex) };
         return None;
@@ -134,6 +142,27 @@ fn activate_other() -> bool {
     true
 }
 
+/// Restores another instance's first window, if minimized, without activating it, so
+/// it draws again; it never comes to the front.
+fn restore_other_unfocused() {
+    let Some(&window) = instance_windows().first() else {
+        return;
+    };
+    // SAFETY: plain calls on another process's window, which may be gone already.
+    unsafe {
+        if let Some(command) = unfocused_show(IsIconic(window).as_bool()) {
+            let _ = ShowWindow(window, command);
+        }
+    }
+}
+
+/// The `ShowWindow` command a handover gives the instance's window, `iconic` or not:
+/// a minimized one is shown in its last place without being activated; any other is
+/// left alone.
+fn unfocused_show(iconic: bool) -> Option<SHOW_WINDOW_CMD> {
+    iconic.then_some(SW_SHOWNOACTIVATE)
+}
+
 unsafe extern "system" fn visit(window: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `instance_windows` passes its live `Search`.
     let search = unsafe { &mut *(lparam.0 as *mut Search) };
@@ -180,8 +209,9 @@ fn image_of(pid: u32) -> Option<PathBuf> {
 /// [`HANDOVER_WAIT`].
 ///
 /// The instance answers at once with a code ([`reply`]), then sets the named event the
-/// payload carries once the layout is on screen. After a 0 or a 4 the launch brings the
-/// instance to the front and waits for the event in the time left.
+/// payload carries once the layout is on screen. After a 0 or a 4 the launch restores a
+/// minimized instance without activating it and waits for the event in the time left.
+/// It never takes the focus.
 pub fn hand_over(layout: &str) -> LaunchCode {
     let started = Instant::now();
     let left_ms = || {
@@ -241,10 +271,10 @@ pub fn hand_over(layout: &str) -> LaunchCode {
         }
     }
     let waits = waits_for_screen(sent);
-    // Brought to the front as a plain second launch does, before the wait: a minimized
-    // window draws no frame, so it could never report the layout on screen.
+    // Restored before the wait, but never brought to the front: a minimized window draws
+    // no frame, so it could never report the layout on screen.
     if waits {
-        activate_other();
+        restore_other_unfocused();
     }
     // SAFETY: waits on our own handle to the event.
     let signalled = waits && unsafe { WaitForSingleObject(event, left_ms()) } == WAIT_OBJECT_0;
@@ -408,6 +438,13 @@ mod tests {
         assert!(!waits_for_screen(Ok(3)));
         assert!(!waits_for_screen(Ok(7)));
         assert!(!waits_for_screen(Err(())));
+    }
+
+    #[test]
+    fn a_handover_restores_a_minimized_window_without_activating_it() {
+        assert_eq!(unfocused_show(true), Some(SW_SHOWNOACTIVATE));
+        // A window already showing is left as it is.
+        assert_eq!(unfocused_show(false), None);
     }
 
     #[test]

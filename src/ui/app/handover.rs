@@ -185,9 +185,9 @@ impl UiApp {
     }
 
     /// A frame of `window` was drawn at `now`. The first of the main window, in its final
-    /// place and in time, tells the waiting launch its layout is on screen. It also gives
-    /// the window the focus: the launch brought the instance to the front, but after a
-    /// mode switch the window it raised may be the one that closed.
+    /// place and in time, tells the waiting launch its layout is on screen. A handover
+    /// never takes the focus: the launch only restores a minimized window, without
+    /// activating it, so the task is always empty.
     pub(super) fn on_handover_frame(&mut self, window: window::Id, now: Instant) -> Task<Message> {
         self.expire_handover(now);
         let main = self.main_window;
@@ -202,7 +202,7 @@ impl UiApp {
             pending.event
         );
         (self.signal_on_screen)(&pending.event);
-        window::gain_focus(window)
+        Task::none()
     }
 }
 

@@ -60,9 +60,9 @@ fn main() -> ExitCode {
         None => None,
     };
     // Held until the end, after the settings are saved. Another instance is brought to the
-    // front; a layout asked for is handed over to it.
+    // front by a plain launch; a layout asked for is handed over to it without the focus.
     #[cfg(windows)]
-    let Some(_instance) = single_instance::claim() else {
+    let Some(_instance) = single_instance::claim(launch.is_none()) else {
         let Some((name, _)) = &launch else {
             return ExitCode::SUCCESS;
         };
