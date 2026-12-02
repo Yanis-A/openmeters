@@ -124,8 +124,8 @@ pub(super) struct PendingHandover {
 impl UiApp {
     /// A launch handed over `handover`: VertiRec wins over whatever is under way. Layout
     /// mode ends first (its gesture cancelled, the kind list closed, the undo history
-    /// cleared), a pending replace or delete is dismissed as a no, and the layout applies
-    /// as from a launch. The launch's event waits for [`UiApp::on_handover_frame`]. A
+    /// cleared), a pending replace or delete is dismissed as a no, a bar resize under way
+    /// is dropped unwritten, and the layout applies as from a launch. The launch's event waits for [`UiApp::on_handover_frame`]. A
     /// layout gone since the hook found it leaves the event unset, and the launch then
     /// gives up waiting. `received` is when it arrived.
     pub(super) fn apply_handover(
@@ -142,6 +142,8 @@ impl UiApp {
             self.set_layout_mode(false);
         }
         self.cancel_layout_confirm();
+        // Its release would otherwise write the dragged height over the layout's.
+        self.bar_resize_state = None;
         let bar_before = self.settings_handle.borrow().data.bar.clone();
         let main_before = self.main_window.id();
         let edit = RowEdit::Apply(Box::new(entry.layout), ApplyTarget::Launch);

@@ -3333,6 +3333,38 @@ mod instance_tests {
             }
 
             #[test]
+            fn a_handover_mid_bar_resize_keeps_the_layout_s_height() {
+                let (_dir, mut app) = handover_app(&serde_json::json!({"bar": {"enabled": true}}));
+                let bar = window::Id::unique();
+                app.main_window = MainWindow::Bar(Some(bar));
+                let mut layout = two_kinds("Tall");
+                layout.placement = Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Bottom,
+                    monitor: None,
+                });
+                app.layouts.save(&layout).unwrap();
+                let _ = update(&mut app, Message::BarResizeStart);
+                let _ = update(
+                    &mut app,
+                    Message::BarResizeMove(iced::Point::new(0.0, 300.0)),
+                );
+                let _ = update(
+                    &mut app,
+                    Message::BarResizeMove(iced::Point::new(0.0, 150.0)),
+                );
+                let dragged = app.bar_resize_state.as_ref().unwrap().pending_height;
+                assert_ne!(dragged, BarHeight::must(80));
+
+                let _ = hand_over(&mut app, "Tall");
+                // The button's release still arrives after the handover.
+                let _ = update(&mut app, Message::BarResizeEnd);
+
+                let bar_settings = app.settings_handle.borrow().data.bar.clone();
+                assert_eq!(bar_settings.height, BarHeight::must(80));
+            }
+
+            #[test]
             fn a_window_layout_handed_to_a_bar_signals_on_the_new_window() {
                 let (_dir, mut app) = handover_app(&serde_json::json!({"bar": {"enabled": true}}));
                 let bar = window::Id::unique();
