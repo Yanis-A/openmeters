@@ -13,6 +13,7 @@
 //! Everything here runs on the UI thread, which owns the window.
 #![allow(unsafe_code)]
 
+use super::appbar_log::{self as log, rect as show};
 use super::monitors::{self, Monitor};
 use crate::persistence::settings::BarAlignment;
 use crate::util::Notifier;
@@ -34,8 +35,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, KillTimer,
     RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos,
-    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_NCDESTROY, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING,
+    WINDOWPOS, WM_ACTIVATE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
 };
 use windows::core::w;
 
@@ -135,14 +136,20 @@ fn bar_monitor(window: HWND) -> Option<HMONITOR> {
 
 /// Steps the bar behind a full-screen application, or brings it back.
 fn set_covered(window: HWND, on: bool) {
-    if COVERED.swap(on, Ordering::AcqRel) != on {
+    let changed = COVERED.swap(on, Ordering::AcqRel) != on;
+    if changed {
         CHANGES.notify();
     }
+    log::event(format!(
+        "covered={on} ({}); z-order {}",
+        if changed { "changed" } else { "unchanged" },
+        if on { "HWND_BOTTOM" } else { "HWND_TOPMOST" }
+    ));
     let placed =
         BARS.with_borrow(|bars| bars.get(&(window.0 as isize)).map(|bar| bar.rect.is_some()));
     if !on && placed == Some(false) {
         // It waited for the full-screen application to close before taking its strip.
-        place(window);
+        place(window, "full-screen application gone");
         return;
     }
     let after = if on { HWND_BOTTOM } else { HWND_TOPMOST };
@@ -167,6 +174,7 @@ fn recheck(window: HWND) {
 
 /// Starts or stops watching a full-screen application Windows announced.
 fn announce(window: HWND, open: bool) {
+    log::event(format!("ABN_FULLSCREENAPP open={open}"));
     ANNOUNCED.set(open);
     // SAFETY: a timer on this thread's live window, stopped with it.
     unsafe {
@@ -188,7 +196,13 @@ fn register(window: HWND) -> bool {
     let mut data = appbar_data(window);
     data.uCallbackMessage = CALLBACK_MESSAGE;
     // SAFETY: `data` is a valid APPBARDATA for this thread's window.
-    unsafe { SHAppBarMessage(ABM_NEW, &mut data) != 0 }
+    let accepted = unsafe { SHAppBarMessage(ABM_NEW, &mut data) != 0 };
+    log::event(format!(
+        "ABM_NEW window={:#x} {}",
+        window.0 as usize,
+        if accepted { "accepted" } else { "refused" }
+    ));
+    accepted
 }
 
 /// Registers `hwnd` as an AppBar and places it; returns the monitor it went to.
@@ -199,6 +213,17 @@ pub(super) fn attach(
     height: u32,
 ) -> Option<u32> {
     let window = HWND(hwnd as *mut _);
+    let screens: Vec<String> = monitors::scan()
+        .iter()
+        .map(|m| {
+            let primary = if m.primary { " (primary)" } else { "" };
+            format!("{:?}{primary} {}", m.name, show(m.rect))
+        })
+        .collect();
+    log::event(format!(
+        "attach: monitor={monitor:?} edge={edge:?} height={height} (logical); monitors: {}",
+        screens.join("; ")
+    ));
     // Looked up now, so a restart of Explorer is recognised when it comes.
     LazyLock::force(&TASKBAR_CREATED);
     if !register(window) {
@@ -228,7 +253,7 @@ pub(super) fn attach(
         let selected = BARS.with_borrow(|bars| bars.get(&hwnd).and_then(|bar| bar.monitor.clone()));
         return pick(&monitors, selected.as_deref()).map(|monitor| monitor.id);
     }
-    place(window)
+    place(window, "attach")
 }
 
 /// Moves a registered bar to another edge or height.
@@ -238,7 +263,7 @@ pub(super) fn update(hwnd: isize, edge: BarAlignment, height: u32) -> Option<u32
             (bar.edge, bar.height) = (edge, height);
         })
     });
-    known.and_then(|()| place(HWND(hwnd as *mut _)))
+    known.and_then(|()| place(HWND(hwnd as *mut _), "edge or height changed"))
 }
 
 fn appbar_data(window: HWND) -> APPBARDATA {
@@ -250,6 +275,12 @@ fn appbar_data(window: HWND) -> APPBARDATA {
 }
 
 fn notify(window: HWND, message: u32) {
+    log::event(match message {
+        ABM_ACTIVATE => "ABM_ACTIVATE",
+        ABM_WINDOWPOSCHANGED => "ABM_WINDOWPOSCHANGED",
+        ABM_REMOVE => "ABM_REMOVE",
+        _ => "ABM_?",
+    });
     let mut data = appbar_data(window);
     // SAFETY: `data` is a valid APPBARDATA.
     unsafe { SHAppBarMessage(message, &mut data) };
@@ -289,7 +320,7 @@ fn to_rect([left, top, right, bottom]: [i32; 4]) -> RECT {
 }
 
 /// Asks the shell for the bar's strip, reserves it and moves the window there.
-fn place(window: HWND) -> Option<u32> {
+fn place(window: HWND, reason: &str) -> Option<u32> {
     let key = window.0 as isize;
     let (selected, edge, height, placed) = BARS.with_borrow(|bars| {
         let bar = bars.get(&key)?;
@@ -301,6 +332,9 @@ fn place(window: HWND) -> Option<u32> {
         ))
     })?;
     if covered() && !placed {
+        log::event(format!(
+            "place ({reason}): skipped, covered and not placed yet"
+        ));
         return None;
     }
     let monitors = monitors::scan();
@@ -316,15 +350,27 @@ fn place(window: HWND) -> Option<u32> {
         BarAlignment::Bottom => ABE_BOTTOM,
     };
     data.rc = to_rect(bar_rect(to_array(monitor.rect), edge, pixels));
+    let asked = data.rc;
     PLACING.set(true);
     // SAFETY: `data` is a valid APPBARDATA for a registered bar.
-    unsafe {
+    let queried = unsafe {
         SHAppBarMessage(ABM_QUERYPOS, &mut data);
+        let queried = data.rc;
         // The shell may move the strip off the taskbar; keep the height from there.
         data.rc = to_rect(bar_rect(to_array(data.rc), edge, pixels));
         SHAppBarMessage(ABM_SETPOS, &mut data);
-    }
+        queried
+    };
     let rect = data.rc;
+    log::event(format!(
+        "place ({reason}): monitor {:?} {} dpi {dpi_y}; {height} logical = {pixels} px; \
+         ABM_QUERYPOS asked {} got {}; ABM_SETPOS {}",
+        monitor.name,
+        show(monitor.rect),
+        show(asked),
+        show(queried),
+        show(rect)
+    ));
     BARS.with_borrow_mut(|bars| {
         if let Some(bar) = bars.get_mut(&key) {
             bar.rect = Some(rect);
@@ -345,6 +391,7 @@ fn place(window: HWND) -> Option<u32> {
     PLACING.set(false);
     if let Err(err) = moved {
         tracing::warn!("[ui] failed to move the bar: {err}");
+        log::event(format!("SetWindowPos failed: {err}"));
     }
     Some(monitor.id)
 }
@@ -361,13 +408,14 @@ unsafe extern "system" fn subclass(
     // Explorer restarted and forgot the bar: register it and take its strip again.
     if message == *TASKBAR_CREATED && message != 0 {
         tracing::info!("[ui] Explorer restarted; registering the bar again");
+        log::event("TaskbarCreated: Explorer restarted");
         BARS.with_borrow_mut(|bars| {
             if let Some(bar) = bars.get_mut(&key) {
                 bar.rect = None;
             }
         });
         if register(window) {
-            place(window);
+            place(window, "Explorer restarted");
         }
         return LRESULT(0);
     }
@@ -375,11 +423,13 @@ unsafe extern "system" fn subclass(
         CALLBACK_MESSAGE => {
             match wparam.0 as u32 {
                 ABN_POSCHANGED if !PLACING.get() => {
-                    place(window);
+                    log::event("ABN_POSCHANGED");
+                    place(window, "ABN_POSCHANGED");
                 }
+                ABN_POSCHANGED => log::event("ABN_POSCHANGED while placing: ignored"),
                 // Make way for full-screen applications (videos, games) and come back after.
                 ABN_FULLSCREENAPP => announce(window, lparam.0 != 0),
-                _ => {}
+                other => log::event(format!("AppBar notification {other}")),
             }
             return LRESULT(0);
         }
@@ -389,6 +439,20 @@ unsafe extern "system" fn subclass(
             if let Some(rect) = rect {
                 // SAFETY: WM_WINDOWPOSCHANGING carries a valid WINDOWPOS.
                 let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+                let size = (rect.right - rect.left, rect.bottom - rect.top);
+                let moving =
+                    !pos.flags.contains(SWP_NOMOVE) && (pos.x, pos.y) != (rect.left, rect.top);
+                let sizing = !pos.flags.contains(SWP_NOSIZE) && (pos.cx, pos.cy) != size;
+                if moving || sizing {
+                    log::event(format!(
+                        "WM_WINDOWPOSCHANGING to {},{} {}x{} pinned back to {}",
+                        pos.x,
+                        pos.y,
+                        pos.cx,
+                        pos.cy,
+                        show(rect)
+                    ));
+                }
                 (pos.x, pos.y) = (rect.left, rect.top);
                 (pos.cx, pos.cy) = (rect.right - rect.left, rect.bottom - rect.top);
                 pos.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
@@ -400,6 +464,14 @@ unsafe extern "system" fn subclass(
             }
             return LRESULT(0);
         }
+        WM_DPICHANGED => log::event(format!("WM_DPICHANGED dpi {}", (wparam.0 >> 16) & 0xFFFF)),
+        WM_DISPLAYCHANGE => log::event(format!(
+            "WM_DISPLAYCHANGE {}x{} {} bpp",
+            lparam.0 & 0xFFFF,
+            (lparam.0 >> 16) & 0xFFFF,
+            wparam.0
+        )),
+        WM_SETTINGCHANGE => log::event(format!("WM_SETTINGCHANGE action {:#x}", wparam.0)),
         WM_ACTIVATE => notify(window, ABM_ACTIVATE),
         WM_WINDOWPOSCHANGED => notify(window, ABM_WINDOWPOSCHANGED),
         // However the window goes, give the strip back.

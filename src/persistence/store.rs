@@ -16,7 +16,7 @@ use std::{
 use tracing::warn;
 
 #[cfg(windows)]
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     // %APPDATA%\Sightline Meters, the roaming per-user settings folder.
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -61,7 +61,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
 }
 
 #[cfg(not(windows))]
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     // XDG: an empty or relative value is invalid and means unset.
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

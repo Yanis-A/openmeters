@@ -17,6 +17,8 @@ mod watch;
 #[path = "persistence/watch_windows.rs"]
 mod watch;
 
+pub(crate) use store::config_dir;
+
 use std::{
     fs,
     io::{self, Write},

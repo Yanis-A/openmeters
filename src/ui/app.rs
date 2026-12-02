@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod appbar;
 #[cfg(windows)]
+mod appbar_log;
+#[cfg(windows)]
 mod close_guard;
 #[cfg(windows)]
 mod context_menu;
