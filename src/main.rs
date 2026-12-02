@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         Ok(backend) => backend,
         Err(err) => {
             error!("[capture] failed to start audio capture backend: {err}");
-            return ExitCode::FAILURE;
+            return LaunchCode::StartFailed.into();
         }
     };
     // A first launch: the layout is in the settings before the first frame.
@@ -100,7 +100,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!("[ui] failed: {err}");
-            ExitCode::FAILURE
+            LaunchCode::StartFailed.into()
         }
     };
     tracing::debug!("[ui] closed; saving settings");

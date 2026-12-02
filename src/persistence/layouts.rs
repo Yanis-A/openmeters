@@ -171,6 +171,14 @@ pub enum Applied {
     MonitorAbsent,
 }
 
+/// What the user is told when a layout's saved monitor is not connected: the bar stayed on
+/// the monitor `settings` name.
+pub fn monitor_absent_note(settings: &UiSettings) -> String {
+    let monitor = settings.bar.monitor.as_deref();
+    let monitor = monitor.unwrap_or("the default monitor");
+    format!("saved monitor not connected; using {monitor}")
+}
+
 /// Applies `layout` to `settings` and returns the mode whose row it replaced. In the bar,
 /// a placement also sets the bar's height, edge and monitor; `connected` names the
 /// monitors there are, as `bar.monitor` does. Writes no file.

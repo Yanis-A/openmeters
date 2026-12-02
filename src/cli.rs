@@ -2,9 +2,10 @@
 
 //! The command line, and what a launch with `--layout` does before the app starts.
 
-use crate::persistence::layouts::{Applied, ApplyTarget, LayoutStore, apply_layout};
+use crate::persistence::layouts::{
+    Applied, ApplyTarget, LayoutStore, apply_layout, monitor_absent_note,
+};
 use crate::persistence::settings::SettingsHandle;
-use crate::ui::monitor_absent_note;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -23,6 +24,8 @@ pub enum LaunchCode {
     UnknownLayout = 2,
     NoAnswer = 3,
     MonitorAbsent = 4,
+    /// The app failed to start: the audio backend or the UI.
+    StartFailed = 5,
 }
 
 impl From<LaunchCode> for ExitCode {
@@ -43,9 +46,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<LaunchRequest, 
     while let Some(arg) = args.next() {
         let name = if arg == LAYOUT_FLAG {
             layout_name(args.next().unwrap_or_default())?
-        } else if arg.to_string_lossy().starts_with(&prefix) {
-            let arg = layout_name(arg)?;
-            layout_name(OsString::from(&arg[prefix.len()..]))?
+        } else if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix(&prefix)) {
+            layout_name(OsString::from(value))?
         } else {
             continue;
         };
@@ -152,6 +154,7 @@ mod tests {
             (LaunchCode::UnknownLayout, 2),
             (LaunchCode::NoAnswer, 3),
             (LaunchCode::MonitorAbsent, 4),
+            (LaunchCode::StartFailed, 5),
         ];
         for (code, number) in codes {
             assert_eq!(code as u8, number);

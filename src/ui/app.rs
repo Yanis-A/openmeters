@@ -26,11 +26,11 @@ use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::layouts::{
     Applied, ApplyTarget, BarPlacement, Fits, Layout, LayoutError, LayoutName, LayoutSource,
-    LayoutStore, apply_layout, is_reserved,
+    LayoutStore, apply_layout, is_reserved, monitor_absent_note,
 };
 use crate::persistence::settings::{
-    BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, UiSettings,
-    VisualRow, WidthBasis, clamp_bar_height,
+    BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
+    WidthBasis, clamp_bar_height,
 };
 use crate::ui::config::ConfigPage;
 use crate::ui::outputs::BarOutputs;
@@ -108,14 +108,6 @@ pub(crate) fn connected_monitors() -> Vec<String> {
     return monitors::connected_names();
     #[cfg(not(windows))]
     Vec::new()
-}
-
-/// What the user is told when a layout's saved monitor is not connected: the bar stayed on
-/// the monitor `settings` name.
-pub(crate) fn monitor_absent_note(settings: &UiSettings) -> String {
-    let monitor = settings.bar.monitor.as_deref();
-    let monitor = monitor.unwrap_or("the default monitor");
-    format!("saved monitor not connected; using {monitor}")
 }
 
 /// What the user is told about a refused row edit; a vanished instance is only logged.
