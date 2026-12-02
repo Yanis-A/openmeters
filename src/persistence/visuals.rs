@@ -476,7 +476,12 @@ impl VisualSettings {
     /// Replaces the row of `mode` with a copy of `row`, each instance with a fresh id and
     /// docked. The instances that leave remember their settings for the next one of their
     /// kind, as [`Self::remove`] does: per kind, the one [`Self::base_config`] used.
+    /// `row` must not be empty: a row always keeps at least one instance.
     pub fn install_row(&mut self, mode: RowMode, row: &VisualRow) {
+        debug_assert!(
+            !row.instances.is_empty(),
+            "a row always keeps at least one instance"
+        );
         let old = std::mem::take(&mut self.row_mut(mode).instances);
         let old = VisualRow { instances: old };
         for &kind in VisualKind::ALL {

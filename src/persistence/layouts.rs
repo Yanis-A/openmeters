@@ -758,8 +758,19 @@ mod tests {
         use crate::persistence::visuals::{PopoutWindowSettings, SpectrumSettings};
         use std::collections::HashSet;
 
-        fn window_mode() -> UiSettings {
+        /// Bar mode, with a bar height no layout here uses, so a copied one shows.
+        fn bar_mode() -> UiSettings {
             let mut settings = UiSettings::default();
+            settings.bar.height = BarHeight::must(60);
+            assert_ne!(
+                settings.bar.height,
+                bar_layout("any").placement.unwrap().height
+            );
+            settings
+        }
+
+        fn window_mode() -> UiSettings {
+            let mut settings = bar_mode();
             settings.bar.enabled = false;
             settings
         }
@@ -838,15 +849,18 @@ mod tests {
         #[test]
         fn launch_follows_fits_and_the_window_ignores_the_placement() {
             // Fits only the window: the bar goes away and its placement stays as it was.
-            let mut settings = UiSettings::default();
+            let mut settings = bar_mode();
             let bar_before = BarSettings {
                 enabled: false,
                 ..settings.bar.clone()
             };
             let mut layout = bar_layout("Reel EDM");
             layout.fits = Fits::Window;
-            let result = apply_layout(&mut settings, &layout, ApplyTarget::Launch, &[]);
+            // Its monitor is connected, so only the mode keeps the placement out.
+            let monitors = connected(&["F24G3xTF"]);
+            let result = apply_layout(&mut settings, &layout, ApplyTarget::Launch, &monitors);
             assert_eq!(result, (RowMode::Window, Applied::Done));
+            assert_eq!(settings.bar.height, BarHeight::must(60));
             assert_eq!(settings.bar, bar_before);
             assert_eq!(shape(&settings.visuals.window), shape(&layout.row));
 
@@ -855,7 +869,7 @@ mod tests {
             let result = apply_layout(&mut settings, &layout, ApplyTarget::Launch, &[]);
             assert_eq!(result, (RowMode::Window, Applied::Done));
             assert_eq!(settings.bar, bar_before);
-            let mut settings = UiSettings::default();
+            let mut settings = bar_mode();
             let result = apply_layout(
                 &mut settings,
                 &layout,
@@ -863,12 +877,13 @@ mod tests {
                 &connected(&["F24G3xTF"]),
             );
             assert_eq!(result, (RowMode::Bar, Applied::Done));
+            assert_eq!(settings.bar.height, BarHeight::must(100));
             assert_eq!(settings.bar.monitor.as_deref(), Some("F24G3xTF"));
         }
 
         #[test]
         fn an_absent_monitor_keeps_the_settings_monitor() {
-            let mut settings = UiSettings::default();
+            let mut settings = bar_mode();
             settings.bar.monitor = Some("B".to_owned());
             let mut layout = bar_layout("Reel EDM");
             layout.placement.as_mut().unwrap().monitor = Some("A".to_owned());
