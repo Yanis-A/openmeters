@@ -673,6 +673,7 @@ impl UiApp {
                 }
             }),
             EditLayout => self.set_layout_mode(!self.layout_mode),
+            // Applies the built-in Default layout, which is exactly a reset.
             ResetLayout => return self.edit_row(self.mode_in_use(), RowEdit::Reset),
             Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),

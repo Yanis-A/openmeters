@@ -59,10 +59,15 @@ pub fn is_reserved(name: &LayoutName) -> bool {
     name.key() == DEFAULT_LAYOUT.to_lowercase()
 }
 
-crate::macros::choice_enum!(
-    /// The modes a layout was made for.
-    pub enum Fits { Bar => "Bar", Window => "Window", Both => "Both" }
-);
+// In a module of its own, so the allow covers only what `choice_enum` adds.
+mod fits {
+    #![allow(dead_code, reason = "choice_enum's ALL: nothing lists every fit")]
+    crate::macros::choice_enum!(
+        /// The modes a layout was made for.
+        pub enum Fits { Bar => "Bar", Window => "Window", Both => "Both" }
+    );
+}
+pub use fits::Fits;
 
 lossy::settings_struct! {
     /// Where the bar sits, as a layout saved from the bar holds it.
@@ -271,6 +276,10 @@ impl LayoutStore {
     }
 
     /// Default first, then the user's layouts by name.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Layouts page lists them from Task 4")
+    )]
     pub fn list(&self) -> Vec<LayoutEntry> {
         let own = self.own().into_iter().map(OwnFile::into_entry);
         std::iter::once(LayoutEntry::built_in())

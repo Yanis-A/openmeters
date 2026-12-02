@@ -48,6 +48,39 @@ pub(super) enum Message {
     TogglePause,
     ToggleLayoutMode,
     UndoLayout,
+    // The Layouts page: a layout by name applied to the mode in use, the row of the mode
+    // in use saved under a name, a layout deleted, and the yes or no to a replace or a
+    // delete.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Layouts page sends it from Task 4")
+    )]
+    ApplyLayout(String),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Layouts page sends it from Task 4")
+    )]
+    SaveLayout(String),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Layouts page sends it from Task 4")
+    )]
+    DeleteLayout(String),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Layouts page sends it from Task 4")
+    )]
+    ConfirmLayoutReplace,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Layouts page sends it from Task 4")
+    )]
+    ConfirmLayoutDelete,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Layouts page sends it from Task 4")
+    )]
+    CancelLayoutConfirm,
     PopOutOrDock(window::Id),
     BarResizeStart,
     BarResizeMove(iced::Point),
@@ -240,7 +273,8 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             let mode = app.config_page.edited_mode();
             return app.edit_row(mode, RowEdit::SetEnabled(id, enabled));
         }
-        // The screen's layout, like the menu's: the mode in use, not the row edited.
+        // The screen's layout, like the menu's: the mode in use, not the row edited. It
+        // applies the built-in Default layout, which is exactly a reset.
         Message::Config(ConfigMessage::ResetLayout) => {
             return app.edit_row(app.mode_in_use(), RowEdit::Reset);
         }
@@ -338,6 +372,12 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::ToggleConfig => return app.toggle_config_window(),
         Message::ToggleLayoutMode => app.set_layout_mode(!app.layout_mode),
         Message::UndoLayout => return app.undo_layout(),
+        Message::ApplyLayout(name) => return app.apply_named_layout(&name),
+        Message::SaveLayout(name) => app.save_layout(&name),
+        Message::DeleteLayout(name) => app.delete_layout(&name),
+        Message::ConfirmLayoutReplace => app.confirm_layout_replace(),
+        Message::ConfirmLayoutDelete => app.confirm_layout_delete(),
+        Message::CancelLayoutConfirm => app.cancel_layout_confirm(),
         Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -2589,5 +2629,318 @@ mod instance_tests {
         assert_eq!(widget_operations(task), 0);
         let task = app.show_tab(ConfigTab::General);
         assert_eq!(widget_operations(task), 0);
+    }
+
+    mod layouts {
+        use super::*;
+        use crate::persistence::layouts::{BarPlacement, Fits, Layout, LayoutName, LayoutSource};
+        use crate::persistence::settings::{BarAlignment, BarHeight};
+        use crate::ui::app::LayoutConfirm;
+
+        fn kinds(app: &UiApp) -> Vec<VisualKind> {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            row.instances.iter().map(|i| i.kind).collect()
+        }
+
+        fn current_row(app: &UiApp) -> VisualRow {
+            app.settings_handle.borrow().data.current_row().clone()
+        }
+
+        /// The file holding the user's layout `name`.
+        fn file_of(app: &UiApp, name: &str) -> std::path::PathBuf {
+            match app.layouts.find(name).map(|entry| entry.source) {
+                Some(LayoutSource::Own(path)) => path,
+                other => panic!("no own layout {name:?}: {other:?}"),
+            }
+        }
+
+        fn two_kinds(name: &str) -> Layout {
+            let instances = [(1, VisualKind::Loudness), (2, VisualKind::Stereometer)]
+                .map(|(id, kind)| VisualInstance::new(InstanceId(id), kind));
+            Layout {
+                name: LayoutName::new(name).unwrap(),
+                fits: Fits::Both,
+                placement: None,
+                row: VisualRow {
+                    instances: instances.into(),
+                },
+            }
+        }
+
+        fn save(app: &mut UiApp, name: &str) {
+            let _ = update(app, Message::SaveLayout(name.to_owned()));
+        }
+
+        #[test]
+        fn the_store_lives_in_the_settings_folder() {
+            let (dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+            assert_eq!(path.parent(), Some(dir.path().join("layouts").as_path()));
+        }
+
+        #[test]
+        fn applying_a_layout_is_one_write_and_undoable_in_layout_mode() {
+            let (_dir, mut app) = app(&four_blocks());
+            app.layouts.save(&two_kinds("Two")).unwrap();
+            let _ = update(&mut app, Message::ToggleLayoutMode);
+            let before_row = current_row(&app);
+            let before = app.settings_handle.writes();
+
+            let _ = update(&mut app, Message::ApplyLayout("two".to_owned()));
+
+            assert_eq!(app.settings_handle.writes() - before, 1);
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            assert_eq!(app.layout_history.len(), 1);
+            let _ = update(&mut app, Message::UndoLayout);
+            assert_eq!(current_row(&app), before_row);
+        }
+
+        #[test]
+        fn applying_outside_layout_mode_records_nothing() {
+            let (_dir, mut app) = app(&four_blocks());
+            app.layouts.save(&two_kinds("Two")).unwrap();
+            let _ = update(&mut app, Message::ApplyLayout("Two".to_owned()));
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            assert!(app.layout_history.is_empty());
+        }
+
+        #[test]
+        fn a_launch_that_switches_modes_records_the_row_it_replaced() {
+            use crate::persistence::layouts::ApplyTarget;
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = update(&mut app, Message::ToggleLayoutMode);
+            let bar_before = app.settings_handle.borrow().data.visuals.bar.clone();
+            let mut layout = two_kinds("Bar only");
+            layout.fits = Fits::Bar;
+
+            let edit = RowEdit::Apply(Box::new(layout), ApplyTarget::Launch);
+            let _ = app.edit_row(RowMode::Window, edit);
+
+            assert_eq!(app.mode_in_use(), RowMode::Bar);
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            assert_eq!(app.layout_history, [(RowMode::Bar, bar_before.clone())]);
+            let _ = update(&mut app, Message::UndoLayout);
+            assert_eq!(app.settings_handle.borrow().data.visuals.bar, bar_before);
+        }
+
+        #[test]
+        fn applying_default_is_reset() {
+            let settings = four_blocks();
+            let (_dir, mut applied) = app(&settings);
+            let (_dir2, mut reset) = app(&settings);
+            for app in [&mut applied, &mut reset] {
+                drop_first_last(app);
+            }
+
+            let _ = update(&mut applied, Message::ApplyLayout("Default".to_owned()));
+            let _ = reset.edit_row(RowMode::Window, RowEdit::Reset);
+
+            assert_eq!(current_row(&applied), current_row(&reset));
+            assert_eq!(
+                applied.settings_handle.borrow().data,
+                reset.settings_handle.borrow().data
+            );
+        }
+
+        #[test]
+        fn a_vanished_layout_is_told_and_changes_nothing() {
+            let (_dir, mut app) = app(&four_blocks());
+            let before = app.settings_handle.writes();
+            let _ = update(&mut app, Message::ApplyLayout("Gone".to_owned()));
+            assert_eq!(app.settings_handle.writes(), before);
+            assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+            assert_eq!(
+                app.refusal_toast(),
+                Some(r#"layout "Gone" no longer exists"#)
+            );
+        }
+
+        #[test]
+        fn an_absent_monitor_is_told_and_the_bar_stays_on_its_own() {
+            let monitor = "Sightline test monitor, never connected";
+            let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
+            let mut layout = two_kinds("Away");
+            layout.placement = Some(BarPlacement {
+                height: BarHeight::must(80),
+                alignment: BarAlignment::Top,
+                monitor: Some(monitor.to_owned()),
+            });
+            app.layouts.save(&layout).unwrap();
+
+            let _ = update(&mut app, Message::ApplyLayout("Away".to_owned()));
+
+            assert_eq!(
+                app.refusal_toast(),
+                Some("saved monitor not connected; using the default monitor")
+            );
+            let bar = app.settings_handle.borrow().data.bar.clone();
+            assert_eq!((bar.height.get(), bar.alignment), (80, BarAlignment::Top));
+            assert_eq!(bar.monitor, None);
+
+            // A monitor chosen in the settings is named.
+            let _ = app.edit_row(RowMode::Bar, RowEdit::Reset);
+            app.settings_handle
+                .edit(|s| s.bar.monitor = Some("Desk".to_owned()));
+            let _ = update(&mut app, Message::ApplyLayout("Away".to_owned()));
+            assert_eq!(
+                app.refusal_toast(),
+                Some("saved monitor not connected; using Desk")
+            );
+        }
+
+        #[test]
+        fn saving_takes_the_mode_in_use_with_its_placement() {
+            // 80, not the default 100, so a copied height shows.
+            let (_dir, mut app) = app(&serde_json::json!({
+                "bar": {"enabled": true, "height": 80, "alignment": "top", "monitor": "X"},
+            }));
+            assert_eq!(app.mode_in_use(), RowMode::Bar);
+
+            save(&mut app, "Reel EDM");
+
+            let layout = app.layouts.find("Reel EDM").unwrap().layout;
+            assert_eq!(layout.name.as_str(), "Reel EDM");
+            assert_eq!(layout.fits, Fits::Bar);
+            assert_eq!(
+                layout.placement,
+                Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Top,
+                    monitor: Some("X".to_owned()),
+                })
+            );
+            assert_eq!(layout.row, app.settings_handle.borrow().data.visuals.bar);
+            assert_eq!(app.refusal_toast(), Some(r#"saved layout "Reel EDM""#));
+
+            // From the window: the window row, and no placement.
+            let (_dir2, mut app) = self::app(&four_blocks());
+            save(&mut app, "Desk");
+            let layout = app.layouts.find("Desk").unwrap().layout;
+            assert_eq!(layout.fits, Fits::Window);
+            assert_eq!(layout.placement, None);
+            assert_eq!(layout.row, current_row(&app));
+        }
+
+        #[test]
+        fn saving_over_an_own_layout_asks_first() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+            let first = std::fs::read(&path).unwrap();
+            drop_first_last(&mut app);
+
+            save(&mut app, " a ");
+            assert!(matches!(
+                app.layout_confirm,
+                Some(LayoutConfirm::Replace(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), first, "nothing yet");
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.layouts.find("A").unwrap().layout.row, current_row(&app));
+            assert_eq!(file_of(&app, "A"), path, "the same file");
+            assert_eq!(app.refusal_toast(), Some(r#"saved layout "a""#));
+
+            // A cancel keeps the file as it is.
+            let saved = std::fs::read(&path).unwrap();
+            let remove = VisualsMessage::RemoveRequested(InstanceId(2));
+            let _ = update(&mut app, Message::Visuals(remove));
+            save(&mut app, "A");
+            let _ = update(&mut app, Message::CancelLayoutConfirm);
+            assert_eq!(app.layout_confirm, None);
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+
+        #[test]
+        fn a_reserved_name_is_refused_with_a_note() {
+            let (dir, mut app) = app(&four_blocks());
+            save(&mut app, "default");
+            assert!(!dir.path().join("layouts").exists());
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(
+                app.refusal_toast(),
+                Some(r#""default" is a built-in layout; pick another name"#)
+            );
+        }
+
+        #[test]
+        fn an_empty_name_saves_nothing() {
+            let (dir, mut app) = app(&four_blocks());
+            save(&mut app, "   ");
+            assert!(!dir.path().join("layouts").exists());
+            assert_eq!(app.layout_confirm, None);
+        }
+
+        #[test]
+        fn changing_the_row_never_rewrites_a_layout() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+            let bytes = std::fs::read(&path).unwrap();
+            let _ = update(&mut app, Message::ToggleLayoutMode);
+
+            drop_first_last(&mut app);
+            let resized =
+                VisualsMessage::PaneResized(vec![(InstanceId(1), 150.0), (InstanceId(2), 300.0)]);
+            let _ = update(&mut app, Message::Visuals(resized));
+            let remove = VisualsMessage::RemoveRequested(InstanceId(3));
+            let _ = update(&mut app, Message::Visuals(remove));
+            let _ = update(&mut app, Message::UndoLayout);
+            app.settings_handle.flush();
+
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        #[test]
+        fn delete_asks_then_removes() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+
+            let _ = update(&mut app, Message::DeleteLayout("a".to_owned()));
+            assert!(matches!(app.layout_confirm, Some(LayoutConfirm::Delete(_))));
+            assert!(path.exists(), "nothing yet");
+            let _ = update(&mut app, Message::CancelLayoutConfirm);
+            let _ = update(&mut app, Message::ConfirmLayoutDelete);
+            assert!(path.exists(), "cancelled");
+
+            let _ = update(&mut app, Message::DeleteLayout("A".to_owned()));
+            // The other confirm is not this one's.
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert!(path.exists());
+            let _ = update(&mut app, Message::ConfirmLayoutDelete);
+            assert!(!path.exists());
+            assert_eq!(app.layouts.find("A"), None);
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.refusal_toast(), Some(r#"deleted layout "A""#));
+        }
+
+        #[test]
+        fn the_built_in_layout_cannot_be_deleted() {
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = update(&mut app, Message::DeleteLayout("Default".to_owned()));
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(
+                app.refusal_toast(),
+                Some(r#""Default" is a built-in layout"#)
+            );
+        }
+
+        #[test]
+        fn the_layout_saved_is_the_one_asked_for() {
+            // A replace confirmed later saves the row as it was when Save was pressed.
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            drop_first_last(&mut app);
+            let asked = current_row(&app);
+            save(&mut app, "A");
+            let remove = VisualsMessage::RemoveRequested(InstanceId(2));
+            let _ = update(&mut app, Message::Visuals(remove));
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert_eq!(app.layouts.find("A").unwrap().layout.row, asked);
+        }
     }
 }
