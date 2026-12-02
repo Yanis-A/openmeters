@@ -29,8 +29,8 @@ use crate::persistence::layouts::{
     LayoutStore, apply_layout, is_reserved,
 };
 use crate::persistence::settings::{
-    BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
-    WidthBasis, clamp_bar_height,
+    BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, UiSettings,
+    VisualRow, WidthBasis, clamp_bar_height,
 };
 use crate::ui::config::ConfigPage;
 use crate::ui::outputs::BarOutputs;
@@ -103,11 +103,19 @@ enum LayoutConfirm {
 
 /// The names of the connected monitors, as `bar.monitor` stores them; none are known
 /// outside Windows.
-fn connected_monitors() -> Vec<String> {
+pub(crate) fn connected_monitors() -> Vec<String> {
     #[cfg(windows)]
     return monitors::connected_names();
     #[cfg(not(windows))]
     Vec::new()
+}
+
+/// What the user is told when a layout's saved monitor is not connected: the bar stayed on
+/// the monitor `settings` name.
+pub(crate) fn monitor_absent_note(settings: &UiSettings) -> String {
+    let monitor = settings.bar.monitor.as_deref();
+    let monitor = monitor.unwrap_or("the default monitor");
+    format!("saved monitor not connected; using {monitor}")
 }
 
 /// What the user is told about a refused row edit; a vanished instance is only logged.
@@ -185,6 +193,9 @@ pub(crate) struct UiConfig {
     pub(crate) capture: CaptureControl,
     pub(crate) audio: Rc<RefCell<Option<AudioReader>>>,
     pub(crate) settings_handle: SettingsHandle,
+    /// Shown in the toast as the app starts, e.g. why a launch layout's monitor was not
+    /// used.
+    pub(crate) start_note: Option<String>,
 }
 
 pub(crate) fn run(config: UiConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -280,6 +291,7 @@ impl UiApp {
             capture,
             audio,
             settings_handle,
+            start_note,
         } = config;
         let data = settings_handle.borrow().data.clone();
         let mut manager = VisualManager::default();
@@ -335,6 +347,9 @@ impl UiApp {
             #[cfg(windows)]
             fl_open: false,
         };
+        if let Some(note) = start_note {
+            app.show_note(note);
+        }
         let restore_popouts = app.sync_visual_windows(&data, &data);
         let preview = app.preview_settings_page();
         (app, Task::batch([open_task, restore_popouts, preview]))
@@ -541,10 +556,8 @@ impl UiApp {
             None => mode,
         };
         if applied == Applied::MonitorAbsent {
-            // The bar stayed on the settings' monitor.
-            let monitor = self.settings_handle.borrow().data.bar.monitor.clone();
-            let monitor = monitor.as_deref().unwrap_or("the default monitor");
-            self.show_note(format!("saved monitor not connected; using {monitor}"));
+            let note = monitor_absent_note(&self.settings_handle.borrow().data);
+            self.show_note(note);
         }
         // Only a layout change that took effect in layout mode can be undone.
         if outcome.is_ok()

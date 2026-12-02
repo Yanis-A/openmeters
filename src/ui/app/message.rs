@@ -536,6 +536,7 @@ mod tests {
                 capture: CaptureControl::for_test(),
                 audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
                 settings_handle: SettingsHandle::load_from(dir.path()),
+                start_note: None,
             },
             true,
         );
@@ -897,10 +898,31 @@ mod instance_tests {
                 capture: CaptureControl::for_test(),
                 audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
                 settings_handle: SettingsHandle::load_from(dir.path()),
+                start_note: None,
             },
             false,
         );
         (dir, app)
+    }
+
+    #[test]
+    fn a_start_note_shows_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (noted, _) = UiApp::new(
+            UiConfig {
+                capture: CaptureControl::for_test(),
+                audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
+                settings_handle: SettingsHandle::load_from(dir.path()),
+                start_note: Some("saved monitor not connected; using Desk".to_owned()),
+            },
+            false,
+        );
+        assert_eq!(
+            noted.refusal_toast(),
+            Some("saved monitor not connected; using Desk")
+        );
+        let (_dir, plain) = app(&serde_json::json!({}));
+        assert_eq!(plain.refusal_toast(), None);
     }
 
     fn window_row(instances: serde_json::Value) -> serde_json::Value {

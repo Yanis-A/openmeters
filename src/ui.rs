@@ -25,4 +25,4 @@ pub mod theme;
 pub mod visuals;
 mod widgets;
 
-pub(crate) use app::{UiConfig, run};
+pub(crate) use app::{UiConfig, connected_monitors, monitor_absent_note, run};
