@@ -61,7 +61,7 @@ fn grid_handlers(layout_mode: bool) -> Option<Editing<VisualsMessage>> {
 }
 
 /// Where a kind stops gaining from extra width; the stretchy kinds never do.
-fn width_cap(kind: VisualKind) -> Option<WidthCap> {
+pub(super) fn width_cap(kind: VisualKind) -> Option<WidthCap> {
     match kind {
         VisualKind::Stereometer => Some(WidthCap::PerHeight(1.5)),
         // Loudness: 28 px of dB labels + 40 px of bars at its default 140 px basis + 72 px of value labels.

@@ -4,9 +4,9 @@
 
 use super::PendingWrite;
 use super::lossy;
-use super::schema::{BarAlignment, BarHeight, BarSettings};
+use super::schema::{BarAlignment, BarHeight, BarSettings, UiSettings};
 use super::visuals::VisualRow;
-use crate::domain::visuals::InstanceId;
+use crate::domain::visuals::{InstanceId, RowMode};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -147,6 +147,61 @@ impl Layout {
             row,
         }
     }
+}
+
+/// Where a layout is applied from, which decides the row it replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyTarget {
+    /// From the Layouts page: the row of the mode in use.
+    InUse,
+    /// From `--layout`: a layout made for one mode switches to it first.
+    Launch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    Done,
+    /// Everything applied but the saved monitor, which is not connected: the bar stays
+    /// on the settings' monitor.
+    MonitorAbsent,
+}
+
+/// Applies `layout` to `settings` and returns the mode whose row it replaced. In the bar,
+/// a placement also sets the bar's height, edge and monitor; `connected` names the
+/// monitors there are, as `bar.monitor` does. Writes no file.
+pub fn apply_layout(
+    settings: &mut UiSettings,
+    layout: &Layout,
+    target: ApplyTarget,
+    connected: &[String],
+) -> (RowMode, Applied) {
+    if target == ApplyTarget::Launch {
+        match layout.fits {
+            Fits::Bar => settings.bar.enabled = true,
+            Fits::Window => settings.bar.enabled = false,
+            Fits::Both => {}
+        }
+    }
+    let mode = settings.row_mode();
+    if is_reserved(&layout.name) {
+        // Exactly the old Reset: the row keeps one of each type with its settings.
+        settings.visuals.reset_row(mode);
+    } else {
+        settings.visuals.install_row(mode, &layout.row);
+    }
+    let mut applied = Applied::Done;
+    if mode == RowMode::Bar
+        && let Some(placement) = &layout.placement
+    {
+        let bar = &mut settings.bar;
+        bar.height = placement.height;
+        bar.alignment = placement.alignment;
+        match &placement.monitor {
+            Some(name) if !connected.contains(name) => applied = Applied::MonitorAbsent,
+            monitor => bar.monitor.clone_from(monitor),
+        }
+    }
+    (mode, applied)
 }
 
 /// Where a layout comes from: the program, or one of the user's files.
@@ -696,5 +751,258 @@ mod tests {
         assert_eq!(stem("lpt9 "), "_lpt9");
         assert_eq!(stem("COM10"), "COM10");
         assert_eq!(stem("Auxiliary"), "Auxiliary");
+    }
+
+    mod apply {
+        use super::*;
+        use crate::persistence::visuals::{PopoutWindowSettings, SpectrumSettings};
+        use std::collections::HashSet;
+
+        fn window_mode() -> UiSettings {
+            let mut settings = UiSettings::default();
+            settings.bar.enabled = false;
+            settings
+        }
+
+        fn connected(names: &[&str]) -> Vec<String> {
+            names.iter().map(|&name| name.to_owned()).collect()
+        }
+
+        /// What a row keeps of a layout: everything but the ids and whether a pop-out
+        /// window is open.
+        fn shape(row: &VisualRow) -> Vec<VisualInstance> {
+            let mut row = row.clone();
+            for instance in &mut row.instances {
+                instance.id = InstanceId(0);
+                instance.popout.popped_out = false;
+            }
+            row.instances
+        }
+
+        fn all_ids(settings: &UiSettings) -> Vec<InstanceId> {
+            let visuals = &settings.visuals;
+            let both = visuals
+                .window
+                .instances
+                .iter()
+                .chain(&visuals.bar.instances);
+            both.map(|instance| instance.id).collect()
+        }
+
+        #[test]
+        fn launch_switches_to_the_bar_for_a_bar_layout() {
+            let mut settings = window_mode();
+            let mut layout = bar_layout("Reel EDM");
+            layout.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+            let window_before = settings.visuals.window.clone();
+
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::Launch,
+                &connected(&["A"]),
+            );
+
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            let bar = &settings.bar;
+            assert!(bar.enabled);
+            assert_eq!(bar.height, BarHeight::must(100));
+            assert_eq!(bar.alignment, BarAlignment::Top);
+            assert_eq!(bar.monitor.as_deref(), Some("A"));
+            assert_eq!(shape(&settings.visuals.bar), shape(&layout.row));
+            assert_eq!(settings.visuals.window, window_before);
+        }
+
+        #[test]
+        fn in_use_never_switches_modes() {
+            let mut settings = window_mode();
+            let mut layout = bar_layout("Reel EDM");
+            layout.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+            let bar_before = settings.bar.clone();
+            let bar_row_before = settings.visuals.bar.clone();
+
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::InUse,
+                &connected(&["A"]),
+            );
+
+            assert_eq!(result, (RowMode::Window, Applied::Done));
+            assert_eq!(settings.row_mode(), RowMode::Window);
+            assert_eq!(shape(&settings.visuals.window), shape(&layout.row));
+            assert_eq!(settings.bar, bar_before);
+            assert_eq!(settings.visuals.bar, bar_row_before);
+        }
+
+        #[test]
+        fn launch_follows_fits_and_the_window_ignores_the_placement() {
+            // Fits only the window: the bar goes away and its placement stays as it was.
+            let mut settings = UiSettings::default();
+            let bar_before = BarSettings {
+                enabled: false,
+                ..settings.bar.clone()
+            };
+            let mut layout = bar_layout("Reel EDM");
+            layout.fits = Fits::Window;
+            let result = apply_layout(&mut settings, &layout, ApplyTarget::Launch, &[]);
+            assert_eq!(result, (RowMode::Window, Applied::Done));
+            assert_eq!(settings.bar, bar_before);
+            assert_eq!(shape(&settings.visuals.window), shape(&layout.row));
+
+            // Fits both: the mode in use stays, whichever it is.
+            layout.fits = Fits::Both;
+            let result = apply_layout(&mut settings, &layout, ApplyTarget::Launch, &[]);
+            assert_eq!(result, (RowMode::Window, Applied::Done));
+            assert_eq!(settings.bar, bar_before);
+            let mut settings = UiSettings::default();
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::Launch,
+                &connected(&["F24G3xTF"]),
+            );
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            assert_eq!(settings.bar.monitor.as_deref(), Some("F24G3xTF"));
+        }
+
+        #[test]
+        fn an_absent_monitor_keeps_the_settings_monitor() {
+            let mut settings = UiSettings::default();
+            settings.bar.monitor = Some("B".to_owned());
+            let mut layout = bar_layout("Reel EDM");
+            layout.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::Launch,
+                &connected(&["B"]),
+            );
+
+            assert_eq!(result, (RowMode::Bar, Applied::MonitorAbsent));
+            assert_eq!(settings.bar.monitor.as_deref(), Some("B"));
+            assert_eq!(settings.bar.height, BarHeight::must(100));
+            assert_eq!(settings.bar.alignment, BarAlignment::Top);
+            assert_eq!(shape(&settings.visuals.bar), shape(&layout.row));
+
+            // A placement without a monitor puts the bar on the default one.
+            layout.placement.as_mut().unwrap().monitor = None;
+            let result = apply_layout(&mut settings, &layout, ApplyTarget::InUse, &[]);
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            assert_eq!(settings.bar.monitor, None);
+        }
+
+        #[test]
+        fn ids_are_fresh_and_popouts_docked() {
+            let mut settings = UiSettings::default();
+            let old_next = settings.visuals.next_id;
+            let mut layout = bar_layout("Reel EDM");
+            // Ids the settings already use, and one twice, as a hand edit may leave.
+            for (instance, id) in layout.row.instances.iter_mut().zip([1, 7, 7]) {
+                instance.id = InstanceId(id);
+                instance.popout = PopoutWindowSettings {
+                    width: 640,
+                    height: 360,
+                    popped_out: true,
+                };
+            }
+
+            apply_layout(&mut settings, &layout, ApplyTarget::InUse, &[]);
+
+            let ids = all_ids(&settings);
+            assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+            let bar = &settings.visuals.bar.instances;
+            assert_eq!(bar.len(), layout.row.instances.len());
+            for instance in bar {
+                assert!(instance.id.0 >= old_next, "{:?}", instance.id);
+                assert!(instance.id.0 < settings.visuals.next_id);
+                assert!(!instance.popout.popped_out);
+                assert_eq!((instance.popout.width, instance.popout.height), (640, 360));
+            }
+        }
+
+        #[test]
+        fn instances_that_leave_feed_last_settings() {
+            let mut settings = UiSettings::default();
+            let tuned = VisualConfig::Spectrum(SpectrumSettings {
+                bar_count: 32,
+                ..Default::default()
+            });
+            assert_ne!(tuned, VisualConfig::default_for(VisualKind::Spectrum));
+            let spectrum = settings
+                .visuals
+                .bar
+                .instances
+                .iter_mut()
+                .find(|instance| instance.kind == VisualKind::Spectrum)
+                .unwrap();
+            spectrum.config = tuned;
+            let mut layout = bar_layout("Reel EDM");
+            layout
+                .row
+                .instances
+                .retain(|instance| instance.kind != VisualKind::Spectrum);
+
+            apply_layout(&mut settings, &layout, ApplyTarget::InUse, &[]);
+
+            assert!(
+                (settings.visuals.bar.instances.iter())
+                    .all(|instance| instance.kind != VisualKind::Spectrum)
+            );
+            let last = settings.visuals.last_settings.get(&VisualKind::Spectrum);
+            assert_eq!(last, Some(&tuned));
+            let base = settings
+                .visuals
+                .base_config(RowMode::Bar, VisualKind::Spectrum);
+            assert_eq!(base, tuned);
+        }
+
+        #[test]
+        fn the_default_layout_applies_as_reset() {
+            let default = Layout::default_layout();
+            let mut settings = UiSettings::default();
+            settings.bar.monitor = Some("B".to_owned());
+            settings.visuals.bar.instances.reverse();
+            settings.visuals.bar.instances[0].popout.popped_out = true;
+            let mut expected = settings.clone();
+            expected.visuals.reset_row(RowMode::Bar);
+
+            let result = apply_layout(
+                &mut settings,
+                &default,
+                ApplyTarget::Launch,
+                &connected(&["B"]),
+            );
+
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            assert_eq!(settings, expected);
+        }
+
+        #[test]
+        fn applying_writes_no_layout_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LayoutStore::new(dir.path());
+            store.save(&bar_layout("Reel EDM")).unwrap();
+            store.save(&bar_layout("Other")).unwrap();
+            let snapshot = || {
+                let files = files_in(&store.dir);
+                let times: Vec<_> = files
+                    .iter()
+                    .map(|path| fs::metadata(path).unwrap().modified().unwrap())
+                    .collect();
+                (files, times)
+            };
+            let before = snapshot();
+
+            let layout = store.find("reel edm").unwrap().layout;
+            let mut settings = window_mode();
+            for target in [ApplyTarget::InUse, ApplyTarget::Launch] {
+                apply_layout(&mut settings, &layout, target, &connected(&["F24G3xTF"]));
+            }
+
+            assert_eq!(snapshot(), before);
+            assert_eq!(files_in(dir.path()), std::slice::from_ref(&store.dir));
+        }
     }
 }

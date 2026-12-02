@@ -2911,4 +2911,116 @@ mod tests {
         assert!(ghost_title(wide, long).1);
         assert!(!ghost_title(ghost, long).1);
     }
+
+    mod exactness {
+        use super::*;
+        use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
+        use crate::persistence::layouts::{BarPlacement, Fits, Layout, LayoutName, LayoutStore};
+        use crate::persistence::settings::{
+            BarAlignment, BarHeight, VisualInstance, VisualRow, VisualSettings, WidthBasis,
+        };
+        use crate::visuals::registry::VisualManager;
+
+        const HEIGHT: f32 = 100.0;
+        const SCREEN: f32 = 1920.0;
+        /// What a bar in layout mode leaves at its right end for its chips.
+        const CHIPS: f32 = 99.0;
+
+        /// The row's shown blocks as the bar lays them out, `height` tall.
+        fn specs(row: &VisualRow, height: f32) -> Vec<(f32, f32, Option<f32>)> {
+            let mut manager = VisualManager::default();
+            manager.apply_row(row, None);
+            manager
+                .slots()
+                .filter(|slot| slot.enabled)
+                .map(|slot| {
+                    let cap = crate::ui::visuals::width_cap(slot.kind());
+                    let max = cap.map(|cap| cap.resolve(height));
+                    (slot.min_width, slot.width_basis.get(), max)
+                })
+                .collect()
+        }
+
+        fn solve(row: &VisualRow, available: f32) -> Vec<f32> {
+            solve_widths(specs(row, HEIGHT), available)
+        }
+
+        /// Spectrum, loudness (fixed width), spectrogram, stereometer (capped by height).
+        fn bar_row(bases: &[f32]) -> VisualRow {
+            let kinds = [
+                VisualKind::Spectrum,
+                VisualKind::Loudness,
+                VisualKind::Spectrogram,
+                VisualKind::Stereometer,
+            ];
+            let instances = kinds
+                .into_iter()
+                .zip(bases)
+                .zip(1..)
+                .map(|((kind, &basis), id)| VisualInstance {
+                    width: WidthBasis::new(basis),
+                    ..VisualInstance::new(InstanceId(id), kind)
+                })
+                .collect();
+            VisualRow { instances }
+        }
+
+        /// `row` saved as a layout, read back and installed in the bar.
+        fn round_trip(store: &LayoutStore, row: &VisualRow) -> VisualRow {
+            let layout = Layout {
+                name: LayoutName::new("Exact").unwrap(),
+                fits: Fits::Bar,
+                placement: Some(BarPlacement {
+                    height: BarHeight::must(HEIGHT as u32),
+                    alignment: BarAlignment::Bottom,
+                    monitor: None,
+                }),
+                row: row.clone(),
+            };
+            store.save(&layout).unwrap();
+            let loaded = store.find("Exact").unwrap().layout;
+            let mut visuals = VisualSettings::default();
+            visuals.install_row(RowMode::Bar, &loaded.row);
+            visuals.bar
+        }
+
+        /// Each block's right edge in physical pixels at `scale`.
+        fn physical_edges(widths: &[f32], scale: f32) -> Vec<i64> {
+            let edges = widths.iter().scan(0.0, |x, width| {
+                *x += width;
+                Some((*x * scale).round() as i64)
+            });
+            edges.collect()
+        }
+
+        #[test]
+        fn a_saved_bar_row_reapplies_to_the_pixel() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LayoutStore::new(dir.path());
+            let middle = |widths: &[f32]| widths[0] + widths[1];
+
+            // Arranged with the edge between the second and third blocks at 960.
+            let row = bar_row(&[820.0, 140.0, 810.0, 150.0]);
+            let widths = solve(&row, SCREEN);
+            assert!((middle(&widths) - 960.0).abs() <= 0.01, "{widths:?}");
+            let installed = round_trip(&store, &row);
+            assert_ne!(installed, row, "installed with fresh ids");
+            let again = solve(&installed, SCREEN);
+            assert_eq!(again, widths);
+            assert!((middle(&again) - 960.0).abs() <= 0.01, "{again:?}");
+
+            // Bases published by a drag in layout mode, where the row is short of the screen.
+            let dragged = bar_row(&solve(&row, SCREEN - CHIPS));
+            let installed = round_trip(&store, &dragged);
+            assert_eq!(solve(&installed, SCREEN), solve(&dragged, SCREEN));
+
+            // At 125 %, the same screen is 1536 logical pixels wide.
+            for row in [&row, &dragged] {
+                let before = physical_edges(&solve(row, 1536.0), 1.25);
+                let installed = round_trip(&store, row);
+                assert_eq!(physical_edges(&solve(&installed, 1536.0), 1.25), before);
+                assert_eq!(before.last(), Some(&1920));
+            }
+        }
+    }
 }

@@ -473,6 +473,32 @@ impl VisualSettings {
         Ok(())
     }
 
+    /// Replaces the row of `mode` with a copy of `row`, each instance with a fresh id and
+    /// docked. The instances that leave remember their settings for the next one of their
+    /// kind, as [`Self::remove`] does: per kind, the one [`Self::base_config`] used.
+    pub fn install_row(&mut self, mode: RowMode, row: &VisualRow) {
+        let old = std::mem::take(&mut self.row_mut(mode).instances);
+        let old = VisualRow { instances: old };
+        for &kind in VisualKind::ALL {
+            if let Some(left) = old.first_of(kind) {
+                self.last_settings.insert(kind, left.config);
+            }
+        }
+        let instances = row
+            .instances
+            .iter()
+            .map(|instance| VisualInstance {
+                id: self.new_id(),
+                popout: PopoutWindowSettings {
+                    popped_out: false,
+                    ..instance.popout
+                },
+                ..instance.clone()
+            })
+            .collect();
+        self.row_mut(mode).instances = instances;
+    }
+
     /// Back to the default layout: each type once, in default order and widths, docked.
     /// The first instance of each type stays, with its settings and pop-out size; copies go.
     /// A type the row lacks comes back from [`Self::base_config`].
