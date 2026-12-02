@@ -220,25 +220,55 @@ The launch exits with one of these codes:
 | 0 | applied and on screen |
 | 1 | bad command line |
 | 2 | unknown layout, with `unknown layout: "<name>"` on stderr |
-| 3 | no answer from the running instance |
+| 3 | no answer from the running instance, or the layout not on screen in time |
 | 4 | saved monitor not connected, applied on the settings' monitor |
 | 5 | failed to start |
 
+When the code arrives depends on whether Sightline is already running:
+
+- **No instance running.** The launched process is the app. Only a bad
+  command line (1) or an unknown name (2) returns at once, before any
+  window opens. Otherwise its exit code (0, or 5 if it fails to start)
+  arrives only when Sightline closes: do not wait for it.
+- **An instance running.** The launch hands the layout over and returns
+  0, 2, 3 or 4 within about 2.5 s. If that instance is closing, the
+  launch first waits up to 5 s for it to finish, so allow about 8 s in
+  all.
+
+Also:
+
 - Release builds use the Windows subsystem, so stderr reaches a caller
   only if it redirects it. The exit code is the contract.
-- A running instance has 2.5 s to answer. If one is closing, the launch
-  first waits up to 5 s for it to finish, so allow about 8 s in all.
 - A first launch whose saved monitor is not connected starts on the
   settings' monitor and shows a note. It is the running app, so it
   cannot return 4: if you need the code, call `--layout` again once the
   window is up.
+- Right after closing Sightline (for example with `WM_CLOSE`), wait for
+  its process to exit before launching it again, or retry once after a
+  3: until it is gone, a launch can still find the closing window and
+  answer 3.
+- A second handover that arrives before the first layout is on screen
+  makes the first launch exit 3. This is deliberate: that layout never
+  shows.
+- A bar with no monitor detected never reports on screen, so its launch
+  exits 3.
 - A bar behind a full-screen application reports "on screen" before it
   has its strip.
 
-For launchers such as VertiRec: to change the layout of a Sightline that
-is already running, call it with `--layout "<name>"` rather than adopting
-the running instance silently. The call is safe: it hands the layout
+#### For VertiRec
+
+VertiRec must call `--layout "<name>"` on a running instance to change
+its layout, rather than adopting the running instance silently. The call
+is safe: there is only ever one instance, and the call hands the layout
 over and exits with its code.
+
+The reliable recipe:
+
+1. If Sightline is not running, launch it with `--layout "<name>"` and
+   do not wait for it to exit. Treat an exit within about 1 s with code 1
+   or 2 as an error.
+2. Once its window is up, or whenever Sightline is already running, call
+   `--layout "<name>"` again and read 0, 2, 3 or 4.
 
 ## Settings
 
