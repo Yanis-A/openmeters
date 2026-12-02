@@ -9,9 +9,11 @@
 //! launch exits with the code then.
 #![allow(unsafe_code)]
 
+use super::{Message, RowEdit, UiApp};
 use crate::cli::LaunchCode;
-use crate::persistence::layouts::{Fits, Layout, LayoutStore};
+use crate::persistence::layouts::{Applied, ApplyTarget, Layout, LayoutStore, apply_outcome};
 use crate::single_instance::{COPYDATA_TAG, decode, reply};
+use iced::{Task, window};
 use std::sync::LazyLock;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -58,10 +60,6 @@ pub(super) fn install(main: isize, in_bar: bool) {
 }
 
 /// Tells the launch that handed a layout over with `event` that the layout is on screen.
-#[expect(
-    dead_code,
-    reason = "the app signals once it applies a handover (task 7)"
-)]
 pub(super) fn signal_on_screen(event: &str) {
     // SAFETY: opens the launch's event by name and closes the handle before returning;
     // it fails harmlessly once the launch stopped waiting and closed it.
@@ -96,22 +94,88 @@ fn receive(layout: String, event: String, in_bar: bool) -> LaunchCode {
 
 /// What the hook replies at once for the layout a launch names: `layout` is what the
 /// store found under that name, `in_bar` whether the main window is the bar, `connected`
-/// the monitors there are. As `apply_layout` does for a launch, a bar layout ends in the
-/// bar, a window layout in the window, and one for both in the mode in use; only in the
-/// bar does a saved monitor count.
+/// the monitors there are. The rule is `apply_layout`'s for a launch ([`apply_outcome`]):
+/// a bar layout ends in the bar, a window layout in the window, and one for both in the
+/// mode in use; only in the bar does a saved monitor count.
 fn answer(layout: Option<&Layout>, in_bar: bool, connected: &[String]) -> LaunchCode {
     let Some(layout) = layout else {
         return LaunchCode::UnknownLayout;
     };
-    let ends_in_bar = match layout.fits {
-        Fits::Bar => true,
-        Fits::Window => false,
-        Fits::Both => in_bar,
-    };
-    let monitor = layout.placement.as_ref().and_then(|p| p.monitor.as_ref());
-    match monitor {
-        Some(name) if ends_in_bar && !connected.contains(name) => LaunchCode::MonitorAbsent,
-        _ => LaunchCode::Applied,
+    match apply_outcome(layout, in_bar, ApplyTarget::Launch, connected) {
+        (_, Applied::MonitorAbsent) => LaunchCode::MonitorAbsent,
+        (_, Applied::Done) => LaunchCode::Applied,
+    }
+}
+
+/// A launch's event, waiting for the layout it handed over to be on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingHandover {
+    pub(super) event: String,
+    /// The bar that has its strip since the layout applied. A bar the layout opened or
+    /// moved is placed by the shell first; a window needs no placing.
+    pub(super) placed_bar: Option<window::Id>,
+}
+
+impl UiApp {
+    /// A launch handed over `handover`: VertiRec wins over whatever is under way. Layout
+    /// mode ends first (its gesture cancelled, the kind list closed, the undo history
+    /// cleared), a pending replace or delete is dismissed as a no, and the layout applies
+    /// as from a launch. The launch's event waits for [`UiApp::on_handover_frame`]. A
+    /// layout gone since the hook found it leaves the event unset, and the launch then
+    /// gives up waiting.
+    pub(super) fn apply_handover(&mut self, handover: Handover) -> Task<Message> {
+        let Handover { layout, event } = handover;
+        let Some(entry) = self.layouts.find(&layout) else {
+            tracing::warn!("[handover] {layout:?} is gone; {event} stays unset");
+            return Task::none();
+        };
+        if self.layout_mode {
+            self.set_layout_mode(false);
+        }
+        self.cancel_layout_confirm();
+        let bar_before = self.settings_handle.borrow().data.bar.clone();
+        let main_before = self.main_window.id();
+        let edit = RowEdit::Apply(Box::new(entry.layout), ApplyTarget::Launch);
+        let edit = self.edit_row(self.mode_in_use(), edit);
+        // Applied now, so the main window it leaves is known.
+        let applied = self.apply_settings_changes().unwrap_or_else(Task::none);
+        // A bar that stays as it was keeps its strip; any other waits for the shell's.
+        let unmoved = main_before == self.main_window.id()
+            && bar_before == self.settings_handle.borrow().data.bar;
+        let placed_bar = self.main_window.id().filter(|_| unmoved);
+        let pending = PendingHandover { event, placed_bar };
+        if let Some(earlier) = self.pending_handover.replace(pending) {
+            tracing::info!("[handover] {} gave way to a later layout", earlier.event);
+        }
+        Task::batch([edit, applied])
+    }
+
+    /// The bar `window` has its strip: the shell placed it.
+    pub(super) fn on_bar_placed(&mut self, window: window::Id) {
+        if Some(window) == self.main_window.id()
+            && let Some(pending) = &mut self.pending_handover
+        {
+            pending.placed_bar = Some(window);
+        }
+    }
+
+    /// A frame of `window` was drawn. The first of the main window, in its final place,
+    /// tells the waiting launch its layout is on screen and brings the window to the
+    /// front, as a plain second launch does.
+    pub(super) fn on_handover_frame(&mut self, window: window::Id) -> Task<Message> {
+        let main = self.main_window;
+        let on_screen = |pending: &mut PendingHandover| {
+            Some(window) == main.id() && (!main.is_bar() || pending.placed_bar == Some(window))
+        };
+        let Some(pending) = self.pending_handover.take_if(on_screen) else {
+            return Task::none();
+        };
+        tracing::info!(
+            "[handover] the layout is on screen; setting {}",
+            pending.event
+        );
+        (self.signal_on_screen)(&pending.event);
+        window::gain_focus(window)
     }
 }
 
@@ -160,7 +224,7 @@ unsafe extern "system" fn subclass(
 mod tests {
     use super::*;
     use crate::domain::visuals::{InstanceId, VisualKind};
-    use crate::persistence::layouts::{BarPlacement, LayoutName};
+    use crate::persistence::layouts::{BarPlacement, Fits, LayoutName};
     use crate::persistence::settings::{BarAlignment, BarHeight, VisualInstance, VisualRow};
 
     fn layout(fits: Fits, monitor: Option<&str>) -> Layout {

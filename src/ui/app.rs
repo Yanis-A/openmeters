@@ -277,6 +277,12 @@ struct UiApp {
     fl_theme: Option<crate::persistence::settings::ThemeFile>,
     #[cfg(windows)]
     fl_open: bool,
+    // A launch's handed-over layout, applied and waiting to be on screen (Windows).
+    #[cfg(windows)]
+    pending_handover: Option<handover::PendingHandover>,
+    // Sets a launch's event once its layout is on screen; tests record it instead.
+    #[cfg(windows)]
+    signal_on_screen: fn(&str),
 }
 
 impl UiApp {
@@ -340,6 +346,10 @@ impl UiApp {
             fl_theme: None,
             #[cfg(windows)]
             fl_open: false,
+            #[cfg(windows)]
+            pending_handover: None,
+            #[cfg(windows)]
+            signal_on_screen: handover::signal_on_screen,
         };
         if let Some(note) = start_note {
             app.show_note(note);
@@ -361,6 +371,11 @@ impl UiApp {
         subs.push(notifications(appbar::changes()).map(|()| Message::BarCovered));
         #[cfg(windows)]
         subs.push(Subscription::run_with((), handover::events).map(Message::LayoutHandedOver));
+        // The frames drawn while a handed-over layout waits to be on screen.
+        #[cfg(windows)]
+        if self.pending_handover.is_some() {
+            subs.push(event::listen_raw(message::redraw_events));
+        }
         #[cfg(windows)]
         subs.push(
             notifications(close_guard::close_requests())

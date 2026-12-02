@@ -87,6 +87,10 @@ pub(super) enum Message {
     // (Windows).
     #[cfg(windows)]
     LayoutHandedOver(super::handover::Handover),
+    // A frame of this window was drawn while a handed-over layout waits to be on screen
+    // (Windows).
+    #[cfg(windows)]
+    HandoverFrame(window::Id),
     // FL Studio's active theme changed, or Follow FL Studio just started (Windows).
     #[cfg(windows)]
     FlActiveTheme(crate::persistence::settings::ThemeFile),
@@ -144,6 +148,13 @@ pub(super) fn bar_drag_events(evt: Event, _: event::Status, _: window::Id) -> Op
         }
         _ => None,
     }
+}
+
+/// Each window's drawn frames, which `app_event` never sees.
+#[cfg(windows)]
+pub(super) fn redraw_events(event: Event, _: event::Status, window: window::Id) -> Option<Message> {
+    matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+        .then_some(Message::HandoverFrame(window))
 }
 
 pub(super) fn app_event(
@@ -225,6 +236,9 @@ pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
             | Message::Shortcut(..)
             | Message::ShortcutReleased(_)
     );
+    // A frame drawn wakes nothing either.
+    #[cfg(windows)]
+    let quiet = quiet || matches!(msg, Message::HandoverFrame(_));
     if !quiet {
         app.frames.borrow_mut().wake();
     }
@@ -390,11 +404,10 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         #[cfg(windows)]
         Message::BarCovered => app.sync_frame_pause(),
-        // Applying it, then setting `event`, comes with the app side of the handover.
         #[cfg(windows)]
-        Message::LayoutHandedOver(super::handover::Handover { layout, event }) => {
-            tracing::debug!("[handover] {layout:?} handed over; {event} waits for it");
-        }
+        Message::LayoutHandedOver(handover) => return app.apply_handover(handover),
+        #[cfg(windows)]
+        Message::HandoverFrame(window) => return app.on_handover_frame(window),
         #[cfg(windows)]
         Message::DisplayInterval(interval) => {
             app.frames.borrow_mut().set_display_interval(interval);
@@ -452,7 +465,10 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         // The bar is placed now, on the monitor whose refresh rate paces it.
         #[cfg(windows)]
-        Message::BarWindowOutput(window, _) => return app.query_display_interval(window),
+        Message::BarWindowOutput(window, _) => {
+            app.on_bar_placed(window);
+            return app.query_display_interval(window);
+        }
         Message::WindowClosed(window) => return app.on_window_closed(window),
         Message::Settings(window_id, settings_msg) => {
             if let Some((wid, panel)) = app.settings_window.as_mut()
@@ -3059,6 +3075,189 @@ mod instance_tests {
             let _ = update(&mut app, Message::Visuals(remove));
             let _ = update(&mut app, Message::ConfirmLayoutReplace);
             assert_eq!(app.layouts.find("A").unwrap().layout.row, asked);
+        }
+
+        // A launch with `--layout` handing its layout over to this instance.
+        #[cfg(windows)]
+        mod handover {
+            use super::*;
+            use crate::ui::app::handover::Handover;
+            use crate::ui::app::windowing::MainWindow;
+
+            const EVENT: &str = "Local\\SightlineMeters.Applied.1234.0";
+
+            thread_local! {
+                static SIGNALLED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            }
+
+            /// Records the events the app sets, in place of `SetEvent`.
+            fn record(event: &str) {
+                SIGNALLED.with_borrow_mut(|names| names.push(event.to_owned()));
+            }
+
+            fn signalled() -> Vec<String> {
+                SIGNALLED.with_borrow(Clone::clone)
+            }
+
+            fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
+                app.signal_on_screen = record;
+                let handover = Handover {
+                    layout: layout.to_owned(),
+                    event: EVENT.to_owned(),
+                };
+                update(app, Message::LayoutHandedOver(handover))
+            }
+
+            fn layout_kinds(layout: &Layout) -> Vec<VisualKind> {
+                layout.row.instances.iter().map(|i| i.kind).collect()
+            }
+
+            /// How many window actions, such as a focus, `task` holds.
+            fn window_actions(task: Task<Message>) -> usize {
+                use iced::futures::{StreamExt, executor::block_on};
+                let actions: Vec<_> = iced_runtime::task::into_stream(task)
+                    .map_or_default(|stream| block_on(stream.collect()));
+                let is_window = |action: &&iced_runtime::Action<Message>| {
+                    matches!(action, iced_runtime::Action::Window(_))
+                };
+                actions.iter().filter(is_window).count()
+            }
+
+            #[test]
+            fn a_handover_mid_gesture_leaves_layout_mode_first() {
+                let (_dir, mut app) = app(&four_blocks());
+                let layout = two_kinds("Two");
+                app.layouts.save(&layout).unwrap();
+                let _ = update(&mut app, Message::ToggleLayoutMode);
+                let remove = VisualsMessage::RemoveRequested(InstanceId(2));
+                let _ = update(&mut app, Message::Visuals(remove));
+                assert_eq!(app.layout_history.len(), 1);
+                app.add_list_open = true;
+                app.adding = Some(VisualKind::Spectrum);
+
+                let _ = hand_over(&mut app, "two");
+
+                assert!(!app.layout_mode);
+                assert!(app.layout_history.is_empty());
+                assert!(!app.add_list_open);
+                assert_eq!(app.adding, None);
+                assert_eq!(kinds(&app), layout_kinds(&layout));
+            }
+
+            #[test]
+            fn a_handover_dismisses_a_pending_confirm() {
+                let (_dir, mut app) = app(&four_blocks());
+                save(&mut app, "A");
+                let path = file_of(&app, "A");
+                let bytes = std::fs::read(&path).unwrap();
+                drop_first_last(&mut app);
+                save(&mut app, "A");
+                assert!(matches!(
+                    app.layout_confirm,
+                    Some(LayoutConfirm::Replace(_))
+                ));
+
+                let _ = hand_over(&mut app, "A");
+
+                assert_eq!(app.layout_confirm, None);
+                let _ = update(&mut app, Message::ConfirmLayoutReplace);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+
+            #[test]
+            fn the_event_is_signalled_after_the_next_frame() {
+                let (_dir, mut app) = app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let main = app.main_window.id().expect("a main window");
+
+                let _ = hand_over(&mut app, "Two");
+                assert!(signalled().is_empty(), "not before a frame");
+                // Another window's frame is not the row's.
+                let _ = update(&mut app, Message::HandoverFrame(window::Id::unique()));
+                assert!(signalled().is_empty());
+
+                let task = update(&mut app, Message::HandoverFrame(main));
+                assert_eq!(signalled(), [EVENT]);
+                assert!(app.pending_handover.is_none());
+                assert_eq!(
+                    window_actions(task),
+                    1,
+                    "the main window comes to the front"
+                );
+                let _ = update(&mut app, Message::HandoverFrame(main));
+                assert_eq!(signalled(), [EVENT], "once");
+            }
+
+            #[test]
+            fn a_vanished_layout_is_never_signalled() {
+                let (_dir, mut app) = app(&four_blocks());
+                let before = current_row(&app);
+                let _ = hand_over(&mut app, "Gone");
+                assert!(app.pending_handover.is_none());
+                let main = app.main_window.id().unwrap();
+                let _ = update(&mut app, Message::HandoverFrame(main));
+                assert!(signalled().is_empty());
+                assert_eq!(current_row(&app), before);
+            }
+
+            #[test]
+            fn a_bar_layout_handed_to_a_window_switches_to_the_bar() {
+                let (_dir, mut app) = app(&four_blocks());
+                let added = BarOutputEvent::Added;
+                let _ = update(&mut app, Message::BarOutput(1, Some("Desk".into()), added));
+                let mut layout = two_kinds("Bar only");
+                layout.fits = Fits::Bar;
+                layout.placement = Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Top,
+                    monitor: None,
+                });
+                app.layouts.save(&layout).unwrap();
+                let window = app.main_window.id().unwrap();
+
+                let _ = hand_over(&mut app, "Bar only");
+
+                assert_eq!(app.mode_in_use(), RowMode::Bar);
+                assert_eq!(kinds(&app), layout_kinds(&layout));
+                let MainWindow::Bar(Some(bar)) = app.main_window else {
+                    panic!("the bar opens in place of the window");
+                };
+                assert_ne!(bar, window);
+                // Not on screen until the shell gives the new bar its strip.
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert!(signalled().is_empty());
+                let _ = update(&mut app, Message::BarWindowOutput(bar, Some(1)));
+                assert!(signalled().is_empty(), "placed, not drawn yet");
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert_eq!(signalled(), [EVENT]);
+            }
+
+            #[test]
+            fn a_bar_that_moves_is_on_screen_once_placed_again() {
+                let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
+                let bar = window::Id::unique();
+                app.main_window = MainWindow::Bar(Some(bar));
+                let mut layout = two_kinds("Top");
+                layout.placement = Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Top,
+                    monitor: None,
+                });
+                app.layouts.save(&layout).unwrap();
+                app.layouts.save(&two_kinds("Same place")).unwrap();
+
+                let _ = hand_over(&mut app, "Top");
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert!(signalled().is_empty(), "the bar moves first");
+                let _ = update(&mut app, Message::BarWindowOutput(bar, None));
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert_eq!(signalled(), [EVENT]);
+
+                // A layout that leaves the bar where it is needs only a frame.
+                let _ = hand_over(&mut app, "Same place");
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert_eq!(signalled(), [EVENT, EVENT]);
+            }
         }
     }
 }

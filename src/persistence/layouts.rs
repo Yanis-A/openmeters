@@ -179,6 +179,37 @@ pub fn monitor_absent_note(settings: &UiSettings) -> String {
     format!("saved monitor not connected; using {monitor}")
 }
 
+/// What [`apply_layout`] does with `layout` from `target`, `bar_in_use` telling whether
+/// the bar is the mode in use: the mode whose row it replaces, and whether the saved
+/// monitor is not connected. From a launch, a layout made for one mode switches to it;
+/// only in the bar does a saved monitor count. A handover answers the launch from this,
+/// so the code it exits with is what applying does.
+pub fn apply_outcome(
+    layout: &Layout,
+    bar_in_use: bool,
+    target: ApplyTarget,
+    connected: &[String],
+) -> (RowMode, Applied) {
+    let in_bar = match (target, layout.fits) {
+        (ApplyTarget::Launch, Fits::Bar) => true,
+        (ApplyTarget::Launch, Fits::Window) => false,
+        (ApplyTarget::Launch, Fits::Both) | (ApplyTarget::InUse, _) => bar_in_use,
+    };
+    let monitor = (layout.placement.as_ref()).and_then(|placement| placement.monitor.as_ref());
+    let absent = in_bar && monitor.is_some_and(|name| !connected.contains(name));
+    let mode = if in_bar {
+        RowMode::Bar
+    } else {
+        RowMode::Window
+    };
+    let applied = if absent {
+        Applied::MonitorAbsent
+    } else {
+        Applied::Done
+    };
+    (mode, applied)
+}
+
 /// Applies `layout` to `settings` and returns the mode whose row it replaced. In the bar,
 /// a placement also sets the bar's height, edge and monitor; `connected` names the
 /// monitors there are, as `bar.monitor` does. Writes no file.
@@ -188,30 +219,23 @@ pub fn apply_layout(
     target: ApplyTarget,
     connected: &[String],
 ) -> (RowMode, Applied) {
-    if target == ApplyTarget::Launch {
-        match layout.fits {
-            Fits::Bar => settings.bar.enabled = true,
-            Fits::Window => settings.bar.enabled = false,
-            Fits::Both => {}
-        }
-    }
-    let mode = settings.row_mode();
+    let (mode, applied) = apply_outcome(layout, settings.bar.enabled, target, connected);
+    settings.bar.enabled = mode == RowMode::Bar;
     if is_reserved(&layout.name) {
         // Exactly the old Reset: the row keeps one of each type with its settings.
         settings.visuals.reset_row(mode);
     } else {
         settings.visuals.install_row(mode, &layout.row);
     }
-    let mut applied = Applied::Done;
     if mode == RowMode::Bar
         && let Some(placement) = &layout.placement
     {
         let bar = &mut settings.bar;
         bar.height = placement.height;
         bar.alignment = placement.alignment;
-        match &placement.monitor {
-            Some(name) if !connected.contains(name) => applied = Applied::MonitorAbsent,
-            monitor => bar.monitor.clone_from(monitor),
+        // An absent monitor leaves the bar on the settings' own.
+        if applied == Applied::Done {
+            bar.monitor.clone_from(&placement.monitor);
         }
     }
     (mode, applied)
@@ -919,6 +943,45 @@ mod tests {
             let result = apply_layout(&mut settings, &layout, ApplyTarget::InUse, &[]);
             assert_eq!(result, (RowMode::Bar, Applied::Done));
             assert_eq!(settings.bar.monitor, None);
+        }
+
+        #[test]
+        fn the_outcome_foretells_what_applying_does() {
+            use ApplyTarget::{InUse, Launch};
+            let monitors = connected(&["A"]);
+            let mut placed = bar_layout("Reel EDM");
+            placed.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+            let mut away = bar_layout("Reel EDM");
+            away.placement.as_mut().unwrap().monitor = Some("Away".to_owned());
+            let mut unplaced = bar_layout("Reel EDM");
+            unplaced.placement = None;
+            for mut layout in [placed, away, unplaced] {
+                for fits in [Fits::Bar, Fits::Window, Fits::Both] {
+                    layout.fits = fits;
+                    for target in [InUse, Launch] {
+                        for start in [bar_mode(), window_mode()] {
+                            let foretold =
+                                apply_outcome(&layout, start.bar.enabled, target, &monitors);
+                            let mut settings = start;
+                            let applied = apply_layout(&mut settings, &layout, target, &monitors);
+                            assert_eq!(foretold, applied, "{fits:?} {target:?}");
+                        }
+                    }
+                }
+            }
+
+            // Only in the bar does a monitor that is not connected count.
+            let mut away = bar_layout("Reel EDM");
+            away.placement.as_mut().unwrap().monitor = Some("Away".to_owned());
+            let absent = (RowMode::Bar, Applied::MonitorAbsent);
+            assert_eq!(apply_outcome(&away, false, Launch, &monitors), absent);
+            away.fits = Fits::Both;
+            let in_window = (RowMode::Window, Applied::Done);
+            assert_eq!(apply_outcome(&away, false, Launch, &monitors), in_window);
+            assert_eq!(apply_outcome(&away, true, Launch, &monitors), absent);
+            away.fits = Fits::Window;
+            assert_eq!(apply_outcome(&away, true, Launch, &monitors), in_window);
+            assert_eq!(apply_outcome(&away, true, InUse, &monitors), absent);
         }
 
         #[test]

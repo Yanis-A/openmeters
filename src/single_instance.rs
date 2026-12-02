@@ -239,9 +239,9 @@ pub fn hand_over(layout: &str) -> LaunchCode {
             break;
         }
     }
-    let waits = matches!(sent, Ok(code) if code != LaunchCode::UnknownLayout as isize);
     // SAFETY: waits on our own handle to the event.
-    let signalled = waits && unsafe { WaitForSingleObject(event, left_ms()) } == WAIT_OBJECT_0;
+    let signalled =
+        waits_for_screen(sent) && unsafe { WaitForSingleObject(event, left_ms()) } == WAIT_OBJECT_0;
     // SAFETY: the handle is ours and not used again.
     let _ = unsafe { CloseHandle(event) };
     let code = answer_to_code(sent, signalled);
@@ -316,6 +316,15 @@ fn reply_code(raw: usize) -> Option<isize> {
     (raw & !0xFF == REPLY_TAG).then_some(raw & 0xFF)
 }
 
+/// Whether the launch waits for the layout on screen after the hook's reply (`Err` when
+/// no hook answered): only after 0 and 4, which the instance reports so. Any other reply
+/// exits at once.
+fn waits_for_screen(sent: Result<isize, ()>) -> bool {
+    const APPLIED: isize = LaunchCode::Applied as isize;
+    const ABSENT: isize = LaunchCode::MonitorAbsent as isize;
+    matches!(sent, Ok(APPLIED | ABSENT))
+}
+
 /// The code a handover ends with: what the instance's hook replied (`Err` when no hook
 /// answered in time), and whether the instance then reported the layout on screen.
 pub fn answer_to_code(sent: Result<isize, ()>, signalled: bool) -> LaunchCode {
@@ -382,6 +391,17 @@ mod tests {
         assert_eq!(answer_to_code(Err(()), false), NoAnswer);
         // A reply no hook gives.
         assert_eq!(answer_to_code(Ok(7), true), NoAnswer);
+    }
+
+    #[test]
+    fn only_codes_that_report_on_screen_are_waited_for() {
+        assert!(waits_for_screen(Ok(0)));
+        assert!(waits_for_screen(Ok(4)));
+        assert!(!waits_for_screen(Ok(2)));
+        // A reply no hook gives exits at once, as no answer.
+        assert!(!waits_for_screen(Ok(3)));
+        assert!(!waits_for_screen(Ok(7)));
+        assert!(!waits_for_screen(Err(())));
     }
 
     #[test]
