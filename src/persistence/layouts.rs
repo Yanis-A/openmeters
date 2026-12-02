@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -242,7 +243,7 @@ impl LayoutStore {
         let existing = self.own().into_iter().find(|file| file.key == key);
         let (path, outcome) = match existing {
             Some(file) => (file.path, SaveOutcome::Replaced),
-            None => (self.free_path(&layout.name), SaveOutcome::Created),
+            None => (self.free_path(&layout.name)?, SaveOutcome::Created),
         };
         let json =
             serde_json::to_string_pretty(layout).map_err(|err| LayoutError::Io(err.to_string()))?;
@@ -252,7 +253,8 @@ impl LayoutStore {
         Ok(outcome)
     }
 
-    /// Deletes every file holding `name`, so no older copy takes its place.
+    /// Deletes every file holding `name`, so no older copy takes its place. Every file
+    /// is tried; the first error is returned.
     pub fn delete(&self, name: &LayoutName) -> Result<(), LayoutError> {
         if is_reserved(name) {
             return Err(LayoutError::Reserved);
@@ -263,10 +265,14 @@ impl LayoutStore {
         if files.is_empty() {
             return Err(LayoutError::NotFound);
         }
+        let mut result = Ok(());
         for file in files {
-            fs::remove_file(&file.path).map_err(|err| LayoutError::Io(err.to_string()))?;
+            if let Err(err) = fs::remove_file(&file.path) {
+                warn!("[layouts] cannot delete {}: {err}", file.path.display());
+                result = result.and(Err(LayoutError::Io(err.to_string())));
+            }
         }
-        Ok(())
+        result
     }
 
     /// The user's layouts sorted by key, one per name: the newest file wins.
@@ -300,7 +306,7 @@ impl LayoutStore {
     fn read_own(&self) -> Vec<OwnFile> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Vec::new(),
             Err(err) => {
                 warn!("[layouts] cannot read {}: {err}", self.dir.display());
                 return Vec::new();
@@ -318,6 +324,10 @@ impl LayoutStore {
             let scope = format!("{LAYOUTS_DIR}/{}", entry.file_name().to_string_lossy());
             let read = fs::read(&path).map_err(|err| err.to_string());
             match read.and_then(|raw| Layout::from_json_lossy(&raw, &scope)) {
+                // Would list a second Default that can be neither applied nor deleted.
+                Ok(layout) if is_reserved(&layout.name) => {
+                    warn!("[layouts] skipping {}: reserved name", path.display());
+                }
                 Ok(layout) => files.push(OwnFile {
                     key: layout.name.key(),
                     layout,
@@ -330,14 +340,21 @@ impl LayoutStore {
         files
     }
 
-    /// A path for a new layout called `name` that no file takes yet.
-    fn free_path(&self, name: &LayoutName) -> PathBuf {
+    /// A path for a new layout called `name` that no file takes yet. Only a path known
+    /// to be missing is free: any other error may hide a file, so it is returned.
+    fn free_path(&self, name: &LayoutName) -> Result<PathBuf, LayoutError> {
         let stem = file_stem(name);
-        std::iter::once(stem.clone())
+        let candidates = std::iter::once(stem.clone())
             .chain((2_u64..).map(|n| format!("{stem} ({n})")))
-            .map(|stem| self.dir.join(format!("{stem}.json")))
-            .find(|path| fs::symlink_metadata(path).is_err())
-            .expect("numbered file names are unbounded")
+            .map(|stem| self.dir.join(format!("{stem}.json")));
+        for path in candidates {
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(path),
+                Err(err) => return Err(LayoutError::Io(err.to_string())),
+            }
+        }
+        unreachable!("numbered file names are unbounded")
     }
 }
 
@@ -522,6 +539,27 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].source, LayoutSource::BuiltIn);
         assert_eq!(fs::read(&bad).unwrap(), b"{not json");
+    }
+
+    #[test]
+    fn an_own_file_named_default_is_skipped_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let row = json!({"instances": [{"id": 1, "kind": "spectrum", "enabled": true}]});
+        let path = write_layout(
+            &store,
+            "mine.json",
+            &json!({"name": " DEFAULT ", "fits": "bar", "row": row}),
+        );
+        let bytes = fs::read(&path).unwrap();
+
+        let list = store.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].source, LayoutSource::BuiltIn);
+        assert_eq!(store.find("default").unwrap().source, LayoutSource::BuiltIn);
+        let default = LayoutName::new("Default").unwrap();
+        assert_eq!(store.delete(&default), Err(LayoutError::Reserved));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
