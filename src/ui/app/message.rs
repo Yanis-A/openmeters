@@ -83,6 +83,10 @@ pub(super) enum Message {
     // A full-screen application covered or uncovered the bar (Windows).
     #[cfg(windows)]
     BarCovered,
+    // A launch with `--layout` handed this layout over, to apply and report on screen
+    // (Windows).
+    #[cfg(windows)]
+    LayoutHandedOver(super::handover::Handover),
     // FL Studio's active theme changed, or Follow FL Studio just started (Windows).
     #[cfg(windows)]
     FlActiveTheme(crate::persistence::settings::ThemeFile),
@@ -386,6 +390,11 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         #[cfg(windows)]
         Message::BarCovered => app.sync_frame_pause(),
+        // Applying it, then setting `event`, comes with the app side of the handover.
+        #[cfg(windows)]
+        Message::LayoutHandedOver(super::handover::Handover { layout, event }) => {
+            tracing::debug!("[handover] {layout:?} handed over; {event} waits for it");
+        }
         #[cfg(windows)]
         Message::DisplayInterval(interval) => {
             app.frames.borrow_mut().set_display_interval(interval);

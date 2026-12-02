@@ -241,6 +241,7 @@ pub(super) fn open_main_window(
         window::run(id, |handle| {
             if let Some(hwnd) = hwnd(handle) {
                 super::close_guard::install(hwnd);
+                super::handover::install(hwnd, false);
             }
         })
         .discard(),
@@ -274,6 +275,7 @@ fn open_appbar_window(settings: &UiSettings) -> (MainWindow, Task<Message>) {
         window::run(id, move |handle| {
             hwnd(handle).and_then(|hwnd| {
                 super::close_guard::install(hwnd);
+                super::handover::install(hwnd, true);
                 super::appbar::attach(hwnd, monitor, edge, height)
             })
         })

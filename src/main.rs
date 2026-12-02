@@ -59,10 +59,19 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    // Held until the end, after the settings are saved.
+    // Held until the end, after the settings are saved. Another instance is brought to the
+    // front; a layout asked for is handed over to it.
     #[cfg(windows)]
     let Some(_instance) = single_instance::claim() else {
-        return ExitCode::SUCCESS;
+        let Some((name, _)) = &launch else {
+            return ExitCode::SUCCESS;
+        };
+        let code = single_instance::hand_over(name);
+        // The layout's file went since it was looked up.
+        if code == LaunchCode::UnknownLayout {
+            eprintln!("{}", cli::unknown_layout_message(name));
+        }
+        return code.into();
     };
 
     let settings_handle = SettingsHandle::load_and_watch();

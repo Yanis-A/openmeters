@@ -15,6 +15,8 @@ mod fl_sample;
 mod fl_theme;
 #[cfg(windows)]
 mod grab;
+#[cfg(windows)]
+mod handover;
 mod message;
 #[cfg(windows)]
 mod monitors;
@@ -357,6 +359,8 @@ impl UiApp {
         subs.push(Subscription::run_with((), monitors::events));
         #[cfg(windows)]
         subs.push(notifications(appbar::changes()).map(|()| Message::BarCovered));
+        #[cfg(windows)]
+        subs.push(Subscription::run_with((), handover::events).map(Message::LayoutHandedOver));
         #[cfg(windows)]
         subs.push(
             notifications(close_guard::close_requests())
