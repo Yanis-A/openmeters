@@ -5,7 +5,9 @@ use crate::domain::visuals::{InstanceId, VisualKind};
 use crate::persistence::settings::{SettingsHandle, VisualRow};
 use crate::ui::config::instance_names;
 use crate::ui::theme;
-use crate::ui::widgets::pane_grid::{self, Content as PaneContent, Editing, Pane, WidthCap};
+use crate::ui::widgets::pane_grid::{
+    self, Content as PaneContent, Editing, FullRow, Pane, WidthCap,
+};
 use crate::visuals::registry::{VisualContent, VisualSlot};
 use iced::advanced::text::Renderer as TextRenderer;
 use iced::widget::text::Wrapping;
@@ -50,13 +52,15 @@ pub enum VisualsMessage {
 }
 
 /// What the grid may do: outside layout mode it has no strips, no drag and no dividers.
-fn grid_handlers(layout_mode: bool) -> Option<Editing<VisualsMessage>> {
+/// In a bar, `full_row` is the row it becomes once layout mode ends.
+fn grid_handlers(layout_mode: bool, full_row: Option<FullRow>) -> Option<Editing<VisualsMessage>> {
     layout_mode.then_some(Editing {
         on_drop: VisualsMessage::PaneDropped,
         on_resize: VisualsMessage::PaneResized,
         on_duplicate: VisualsMessage::DuplicateRequested,
         on_settings: VisualsMessage::OpenSettings,
         on_remove: VisualsMessage::RemoveRequested,
+        full_row,
     })
 }
 
@@ -219,12 +223,14 @@ impl VisualsPage {
 
     /// The row; only in layout mode do its blocks get a strip, a grip and dividers, and
     /// does a kind chip being carried (`adding`) show where it would land. The strips start
-    /// `strip_top` px below the row's top edge.
+    /// `strip_top` px below the row's top edge. In a bar, `full_row` is the row it becomes
+    /// once layout mode ends, where the divider labels say an edge will be.
     pub fn view(
         &self,
         layout_mode: bool,
         adding: Option<VisualKind>,
         strip_top: f32,
+        full_row: Option<FullRow>,
     ) -> Element<'_, VisualsMessage> {
         let adding = adding.filter(|_| layout_mode);
         if self.panes.is_empty() {
@@ -253,7 +259,7 @@ impl VisualsPage {
                 .title(name.unwrap_or_else(|| visual.kind().label().to_owned()));
                 (visual.id, content)
             },
-            grid_handlers(layout_mode),
+            grid_handlers(layout_mode, full_row),
             VisualsMessage::PaneHovered,
         )
         .on_context(VisualsMessage::SettingsRequested)
@@ -297,7 +303,7 @@ impl VisualsPage {
     /// Whether the row would get its layout-mode handlers for `layout_mode`.
     #[cfg(test)]
     pub(in crate::ui) fn grid_is_editable(layout_mode: bool) -> bool {
-        grid_handlers(layout_mode).is_some()
+        grid_handlers(layout_mode, None).is_some()
     }
 
     /// What the grid publishes when block `from`'s grip is pressed and dragged through
@@ -310,7 +316,7 @@ impl VisualsPage {
         path: &[f32],
     ) -> Vec<VisualsMessage> {
         use pane_grid::GridDriver;
-        let handlers = grid_handlers(true);
+        let handlers = grid_handlers(true, None);
         let mut grid = GridDriver::new(ids, widths, 100.0, handlers, VisualsMessage::PaneHovered);
         grid.press(grid.grip(from));
         for &x in path {
@@ -330,7 +336,7 @@ impl VisualsPage {
         path: &[(f32, f32)],
     ) -> Vec<VisualsMessage> {
         use pane_grid::GridDriver;
-        let handlers = grid_handlers(true);
+        let handlers = grid_handlers(true, None);
         let mut grid = GridDriver::new(ids, widths, 100.0, handlers, VisualsMessage::PaneHovered)
             .with_incoming(move |at| carried_kind(kind, at));
         for &(x, y) in path {
@@ -386,7 +392,7 @@ mod tests {
 
     #[test]
     fn the_strip_settings_button_opens_the_page_not_the_menu() {
-        let editing = grid_handlers(true).expect("layout mode has handlers");
+        let editing = grid_handlers(true, None).expect("layout mode has handlers");
         let message = (editing.on_settings)(InstanceId(3));
         assert!(matches!(
             message,

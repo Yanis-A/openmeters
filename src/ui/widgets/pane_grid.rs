@@ -93,7 +93,7 @@ impl ResizeState {
         true
     }
 
-    /// The share label shown while the divider is dragged.
+    /// The resized pair's shares, shown while the divider is dragged.
     fn share(&self) -> Option<String> {
         let (l, r) = self.pair;
         let (&left, &right) = (self.current.get(l)?, self.current.get(r)?);
@@ -166,6 +166,18 @@ pub struct Editing<Message> {
     pub on_duplicate: fn(Pane) -> Message,
     pub on_settings: fn(Pane) -> Message,
     pub on_remove: fn(Pane) -> Message,
+    /// In a bar, the row it becomes once layout mode ends: the divider label then also
+    /// shows where the edge will be there. In a window, none.
+    pub full_row: Option<FullRow>,
+}
+
+/// The row a bar shows once layout mode ends, from the narrower one being arranged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FullRow {
+    /// How much wider it is: the room layout mode's chips take at its right end.
+    pub reserve: f32,
+    /// Physical pixels per logical pixel on the bar's monitor.
+    pub scale: f32,
 }
 
 impl<Message> Clone for Editing<Message> {
@@ -636,6 +648,23 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         let pair = widths.get(l)? + widths.get(r)?;
         let range = split_range(limits[l], limits[r], pair);
         (range.1 - range.0 >= MIN_DIVIDER_TRAVEL).then_some(((l, r), range))
+    }
+
+    /// The label shown while `resizing` a row `row` px wide and tall. In a bar, it ends with
+    /// where the divider will be once layout mode ends, in physical pixels from the bar's
+    /// left: the widths, taken as bases, solved at the full row's width.
+    fn share_label(&self, resizing: &ResizeState, row: Size) -> Option<String> {
+        let share = resizing.share()?;
+        let Some(full_row) = self.editing.as_ref().and_then(|editing| editing.full_row) else {
+            return Some(share);
+        };
+        let specs = (self.width_specs(row.height))
+            .zip(&resizing.current)
+            .map(|((min, _, max), &width)| (min, width, max));
+        let widths = solve_widths(specs, row.width + full_row.reserve);
+        let edge: f32 = widths.iter().take(resizing.divider + 1).sum();
+        let x = (edge * full_row.scale).round().max(0.0) as u32;
+        Some(format!("{share} · x {x}"))
     }
 
     fn resize_message(&self, widths: &[f32]) -> Option<Message> {
@@ -1412,7 +1441,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             fill_bordered_rect(renderer, handle, color, radius, false);
         }
         if let Some(r) = resizing
-            && let Some(share) = r.share()
+            && let Some(share) = self.share_label(r, grid.size())
             && let Some(child) = bounds.get(r.divider)
         {
             // Above the strips' labels.
@@ -1711,7 +1740,8 @@ impl<Message: 'static> GridDriver<Message> {
 
     /// The share label shown while a divider is dragged.
     pub(crate) fn share(&self) -> Option<String> {
-        self.interaction.resizing()?.share()
+        let row = Layout::new(&self.node).bounds().size();
+        self.grid.share_label(self.interaction.resizing()?, row)
     }
 
     /// Everything published so far.
@@ -2038,6 +2068,7 @@ mod tests {
             on_duplicate: |_| Test::Other,
             on_settings: |_| Test::Other,
             on_remove: |_| Test::Other,
+            full_row: None,
         }
     }
 
@@ -2785,6 +2816,55 @@ mod tests {
         grid.press(grid.divider(0));
         grid.move_to(Point::new(146.0, 60.0));
         assert_eq!(grid.share().as_deref(), Some("25 % · 25 %"));
+    }
+
+    #[test]
+    fn the_bar_label_shows_the_final_edge_in_pixels() {
+        // Spectrum, loudness, spectrogram: the loudness meter keeps its 140 px, so the edge
+        // after it does not move in proportion to the row once the chips' room comes back.
+        let limits = [STRETCHY, LOUDNESS, STRETCHY];
+        let reserve = 99.0;
+        let drag = |widths: &[f32], full_row: Option<FullRow>, left: f32| {
+            let mut grid = GridDriver::new(
+                &PANES[..3],
+                widths,
+                100.0,
+                Some(Editing {
+                    full_row,
+                    ..editing()
+                }),
+                |_| Test::Hovered,
+            )
+            .with_limits(&limits);
+            grid.shift(true);
+            let at = grid.divider(1);
+            grid.press(at);
+            grid.move_to(Point::new(at.x + left - widths[0], at.y));
+            grid.share().expect("a share label")
+        };
+
+        // 1920 px at 100 %, 1821 px while arranging: 774.4 px and 140 px of 1821 are
+        // 820 px and 140 px of 1920, an edge at 960 (in proportion it would be at 964).
+        let full_row = FullRow {
+            reserve,
+            scale: 1.0,
+        };
+        let row = [700.0, 140.0, 981.0];
+        assert_eq!(drag(&row, Some(full_row), 774.4), "43 % · 50 % · x 960");
+
+        // 1920 px at 125 % are 1536 logical px, 1437 px while arranging: 583.47 px of the
+        // 1297 px the stretchy blocks share are 628 px of 1396, an edge at 768 px, 960
+        // physical.
+        let full_row = FullRow {
+            reserve,
+            scale: 1.25,
+        };
+        let row = [500.0, 140.0, 797.0];
+        assert_eq!(drag(&row, Some(full_row), 583.47), "41 % · 50 % · x 960");
+
+        // In a window, the label is unchanged.
+        let row = [700.0, 140.0, 981.0];
+        assert_eq!(drag(&row, None, 774.4), "43 % · 50 %");
     }
 
     #[test]

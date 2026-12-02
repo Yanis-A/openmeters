@@ -552,6 +552,16 @@ impl UiApp {
         .map(Message::DisplayInterval)
     }
 
+    /// Reads the main window's scale factor: a bar's labels give positions in its
+    /// monitor's physical pixels.
+    #[cfg(windows)]
+    pub(super) fn query_scale_factor(&self, id: window::Id) -> Task<Message> {
+        if Some(id) != self.main_window.id() {
+            return Task::none();
+        }
+        window::scale_factor(id).map(move |scale| Message::WindowRescaled(id, scale))
+    }
+
     /// Opens the right-click menu for instance `id`, on the window that shows it.
     #[cfg(windows)]
     pub(super) fn show_context_menu(&mut self, id: InstanceId) -> Task<Message> {

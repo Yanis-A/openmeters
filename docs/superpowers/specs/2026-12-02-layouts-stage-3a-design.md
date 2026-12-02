@@ -166,7 +166,9 @@ plumbing that 3b builds on.
      that carries data (`WM_COPYDATA`), waiting at most 2.5 s (`SendMessageTimeout`,
      abort if hung);
   3. the instance's message hook checks the name (2 if the file vanished in between)
-     and the monitor (4 if absent) on the spot, then hands the layout to the app;
+     and the monitor (4 if absent) on the spot, then hands the layout to the app. The
+     hook's immediate reply is tagged `0x534C_0000 | code`, so that another window with
+     the same title, such as the context menu, cannot pass for the instance;
   4. **code 0 means "on screen"**, not merely "accepted" (the user's definition: 0 =
      applied). The hook runs on the UI thread and cannot wait for the app to apply the
      row, so the reply is deferred: the launch waits, within the same 2.5 s, for the

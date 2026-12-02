@@ -42,6 +42,7 @@ use crate::ui::visuals::{self, VisualsPage};
 use crate::ui::widgets::{
     fill,
     frame_clock::{FrameCoordinator, frame_clock, frame_watchdog},
+    pane_grid::FullRow,
     scroll_glow::ScrollGlow,
 };
 use crate::util::Notifier;
@@ -247,6 +248,8 @@ struct UiApp {
     // The main row can be dragged and resized only while this is on.
     layout_mode: bool,
     main_window: MainWindow,
+    // The main window's scale factor: physical pixels per logical pixel on its monitor.
+    main_scale: f32,
     bar_outputs: BarOutputs,
     use_layershell: bool,
     settings_window: Option<(window::Id, ActiveSettings)>,
@@ -326,6 +329,7 @@ impl UiApp {
             rendering_paused: false,
             layout_mode: false,
             main_window,
+            main_scale: 1.0,
             bar_outputs: BarOutputs::default(),
             use_layershell,
             settings_window: None,
@@ -929,6 +933,15 @@ impl UiApp {
         }
     }
 
+    /// In layout mode in a bar, the row the bar shows once layout mode ends: as wide as the
+    /// window, where the one being arranged ends `row_reserve` px short, at the bar's scale.
+    fn full_row(&self) -> Option<FullRow> {
+        (self.layout_mode && self.main_window.is_bar()).then(|| FullRow {
+            reserve: self.row_reserve(),
+            scale: self.main_scale,
+        })
+    }
+
     /// The row, ending `row_reserve` px short of the window's right end. Always wrapped,
     /// so the row keeps its widget state as layout mode comes and goes.
     fn reserved_row<'a, M: 'a, R: iced::advanced::Renderer + 'a>(
@@ -945,7 +958,12 @@ impl UiApp {
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
         let visuals_view = self
             .visuals_page
-            .view(self.layout_mode, self.adding, self.strip_top())
+            .view(
+                self.layout_mode,
+                self.adding,
+                self.strip_top(),
+                self.full_row(),
+            )
             .map(Message::Visuals);
         let visuals_view = self.reserved_row(visuals_view);
 

@@ -100,6 +100,8 @@ pub(super) enum Message {
     Quit,
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
+    // A window's scale factor, on its opening or when it changed.
+    WindowRescaled(window::Id, f32),
     #[cfg_attr(not(windows), allow(dead_code))]
     WindowMoved(window::Id),
     Settings(window::Id, SettingsMessage),
@@ -190,6 +192,9 @@ pub(super) fn app_event(
             Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window_id)),
             Event::Window(window::Event::Resized(size)) => {
                 Some(Message::WindowResized(window_id, size))
+            }
+            Event::Window(window::Event::Rescaled(scale)) => {
+                Some(Message::WindowRescaled(window_id, scale))
             }
             // Another monitor may refresh at another rate.
             Event::Window(window::Event::Moved(_) | window::Event::Opened { .. })
@@ -427,7 +432,9 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             app.frames.borrow_mut().set_display_interval(interval);
         }
         #[cfg(windows)]
-        Message::WindowMoved(id) => return app.query_display_interval(id),
+        Message::WindowMoved(id) => {
+            return Task::batch([app.query_display_interval(id), app.query_scale_factor(id)]);
+        }
         // The refresh rate may have changed with them.
         #[cfg(windows)]
         Message::DisplaysChanged => {
@@ -493,6 +500,11 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         Message::SettingsScrolled(event) => app.settings_scroll.update(event),
         Message::WindowResized(id, size) => return app.handle_window_resize(id, size),
+        Message::WindowRescaled(id, scale)
+            if Some(id) == app.main_window.id() && scale.is_finite() && scale > 0.0 =>
+        {
+            app.main_scale = scale;
+        }
         #[cfg(not(windows))]
         Message::WindowMoved(_) => {}
         _ => {}
@@ -2600,6 +2612,46 @@ mod instance_tests {
         let _ = update(&mut app, Message::ToggleLayoutMode);
         assert_eq!(app.row_reserve(), 0.0);
         assert_eq!(row_width(&app, 1000.0), 1000.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bar_tells_its_row_the_full_width_and_its_monitor_scale() {
+        use crate::ui::app::windowing::MainWindow;
+        use crate::ui::widgets::pane_grid::FullRow;
+        let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
+        let bar = window::Id::unique();
+        app.main_window = MainWindow::Bar(Some(bar));
+        let reserve = crate::ui::visuals::bar_chips_reserve();
+        assert_eq!(
+            app.full_row(),
+            None,
+            "outside layout mode nothing is arranged"
+        );
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert_eq!(
+            app.full_row(),
+            Some(FullRow {
+                reserve,
+                scale: 1.0
+            })
+        );
+        let _ = update(&mut app, Message::WindowRescaled(bar, 1.25));
+        // Another window's scale is not the bar's.
+        let other = window::Id::unique();
+        let _ = update(&mut app, Message::WindowRescaled(other, 2.0));
+        assert_eq!(
+            app.full_row(),
+            Some(FullRow {
+                reserve,
+                scale: 1.25
+            })
+        );
+
+        // A window's row is the one it keeps.
+        let (_dir2, mut app) = self::app(&four_blocks());
+        let _ = update(&mut app, Message::ToggleLayoutMode);
+        assert_eq!(app.full_row(), None);
     }
 
     #[cfg(windows)]

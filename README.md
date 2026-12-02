@@ -195,6 +195,51 @@ lists every shortcut and mouse gesture.
 | --- | --- |
 | double click | Reset integrated LUFS and its loudness range. |
 
+### Launching with a layout
+
+Save a layout from **Settings → Layouts**, then start Sightline with it:
+
+```
+sightline-meters.exe --layout "Reel EDM"
+sightline-meters.exe "--layout=Reel EDM"
+```
+
+`--layout "<name>"` and `--layout=<name>` are the same; quote a name
+with spaces. The name is matched without regard to case. Your own
+layouts live in `%APPDATA%\Sightline Meters\layouts\`, one JSON file
+each; **Default** is built in.
+
+Only one Sightline runs at a time. If one is already running, a launch
+with `--layout` hands the layout over to it and exits, so there is never
+a second bar.
+
+The launch exits with one of these codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | applied and on screen |
+| 1 | bad command line |
+| 2 | unknown layout, with `unknown layout: "<name>"` on stderr |
+| 3 | no answer from the running instance |
+| 4 | saved monitor not connected, applied on the settings' monitor |
+| 5 | failed to start |
+
+- Release builds use the Windows subsystem, so stderr reaches a caller
+  only if it redirects it. The exit code is the contract.
+- A running instance has 2.5 s to answer. If one is closing, the launch
+  first waits up to 5 s for it to finish, so allow about 8 s in all.
+- A first launch whose saved monitor is not connected starts on the
+  settings' monitor and shows a note. It is the running app, so it
+  cannot return 4: if you need the code, call `--layout` again once the
+  window is up.
+- A bar behind a full-screen application reports "on screen" before it
+  has its strip.
+
+For launchers such as VertiRec: to change the layout of a Sightline that
+is already running, call it with `--layout "<name>"` rather than adopting
+the running instance silently. The call is safe: it hands the layout
+over and exits with its code.
+
 ## Settings
 
 Everything is set in the settings window (`ctrl+shift+h`, or **Settings…**
