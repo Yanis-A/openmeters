@@ -150,11 +150,23 @@ pub(super) fn bar_drag_events(evt: Event, _: event::Status, _: window::Id) -> Op
     }
 }
 
-/// Each window's drawn frames, which `app_event` never sees.
+/// The windows that drew a frame, which `app_event` never sees.
 #[cfg(windows)]
-pub(super) fn redraw_events(event: Event, _: event::Status, window: window::Id) -> Option<Message> {
-    matches!(event, Event::Window(window::Event::RedrawRequested(_)))
-        .then_some(Message::HandoverFrame(window))
+pub(super) fn redraw_events(
+    event: Event,
+    _: event::Status,
+    window: window::Id,
+) -> Option<window::Id> {
+    matches!(event, Event::Window(window::Event::RedrawRequested(_))).then_some(window)
+}
+
+/// A frame of `window` when it is the main window `main`, the one a handover waits on;
+/// other windows' frames never turn into messages.
+#[cfg(windows)]
+pub(super) fn main_window_frame(
+    (main, window): (Option<window::Id>, window::Id),
+) -> Option<Message> {
+    (main == Some(window)).then_some(Message::HandoverFrame(window))
 }
 
 pub(super) fn app_event(
@@ -405,9 +417,11 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         #[cfg(windows)]
         Message::BarCovered => app.sync_frame_pause(),
         #[cfg(windows)]
-        Message::LayoutHandedOver(handover) => return app.apply_handover(handover),
+        Message::LayoutHandedOver(handover) => {
+            return app.apply_handover(handover, Instant::now());
+        }
         #[cfg(windows)]
-        Message::HandoverFrame(window) => return app.on_handover_frame(window),
+        Message::HandoverFrame(window) => return app.on_handover_frame(window, Instant::now()),
         #[cfg(windows)]
         Message::DisplayInterval(interval) => {
             app.frames.borrow_mut().set_display_interval(interval);
@@ -3099,8 +3113,15 @@ mod instance_tests {
                 SIGNALLED.with_borrow(Clone::clone)
             }
 
-            fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
+            /// The `app` fixture, recording the events it sets from an empty record.
+            fn handover_app(settings: &serde_json::Value) -> (tempfile::TempDir, UiApp) {
+                SIGNALLED.with_borrow_mut(Vec::clear);
+                let (dir, mut app) = app(settings);
                 app.signal_on_screen = record;
+                (dir, app)
+            }
+
+            fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
                 let handover = Handover {
                     layout: layout.to_owned(),
                     event: EVENT.to_owned(),
@@ -3125,7 +3146,7 @@ mod instance_tests {
 
             #[test]
             fn a_handover_mid_gesture_leaves_layout_mode_first() {
-                let (_dir, mut app) = app(&four_blocks());
+                let (_dir, mut app) = handover_app(&four_blocks());
                 let layout = two_kinds("Two");
                 app.layouts.save(&layout).unwrap();
                 let _ = update(&mut app, Message::ToggleLayoutMode);
@@ -3146,7 +3167,7 @@ mod instance_tests {
 
             #[test]
             fn a_handover_dismisses_a_pending_confirm() {
-                let (_dir, mut app) = app(&four_blocks());
+                let (_dir, mut app) = handover_app(&four_blocks());
                 save(&mut app, "A");
                 let path = file_of(&app, "A");
                 let bytes = std::fs::read(&path).unwrap();
@@ -3166,7 +3187,7 @@ mod instance_tests {
 
             #[test]
             fn the_event_is_signalled_after_the_next_frame() {
-                let (_dir, mut app) = app(&four_blocks());
+                let (_dir, mut app) = handover_app(&four_blocks());
                 app.layouts.save(&two_kinds("Two")).unwrap();
                 let main = app.main_window.id().expect("a main window");
 
@@ -3190,7 +3211,7 @@ mod instance_tests {
 
             #[test]
             fn a_vanished_layout_is_never_signalled() {
-                let (_dir, mut app) = app(&four_blocks());
+                let (_dir, mut app) = handover_app(&four_blocks());
                 let before = current_row(&app);
                 let _ = hand_over(&mut app, "Gone");
                 assert!(app.pending_handover.is_none());
@@ -3202,7 +3223,7 @@ mod instance_tests {
 
             #[test]
             fn a_bar_layout_handed_to_a_window_switches_to_the_bar() {
-                let (_dir, mut app) = app(&four_blocks());
+                let (_dir, mut app) = handover_app(&four_blocks());
                 let added = BarOutputEvent::Added;
                 let _ = update(&mut app, Message::BarOutput(1, Some("Desk".into()), added));
                 let mut layout = two_kinds("Bar only");
@@ -3234,7 +3255,7 @@ mod instance_tests {
 
             #[test]
             fn a_bar_that_moves_is_on_screen_once_placed_again() {
-                let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
+                let (_dir, mut app) = handover_app(&serde_json::json!({"bar": {"enabled": true}}));
                 let bar = window::Id::unique();
                 app.main_window = MainWindow::Bar(Some(bar));
                 let mut layout = two_kinds("Top");
@@ -3257,6 +3278,96 @@ mod instance_tests {
                 let _ = hand_over(&mut app, "Same place");
                 let _ = update(&mut app, Message::HandoverFrame(bar));
                 assert_eq!(signalled(), [EVENT, EVENT]);
+            }
+
+            #[test]
+            fn a_window_layout_handed_to_a_bar_signals_on_the_new_window() {
+                let (_dir, mut app) = handover_app(&serde_json::json!({"bar": {"enabled": true}}));
+                let bar = window::Id::unique();
+                app.main_window = MainWindow::Bar(Some(bar));
+                let mut layout = two_kinds("Desk");
+                layout.fits = Fits::Window;
+                app.layouts.save(&layout).unwrap();
+
+                let _ = hand_over(&mut app, "Desk");
+
+                assert_eq!(app.mode_in_use(), RowMode::Window);
+                let MainWindow::Window(window) = app.main_window else {
+                    panic!("the window opens in place of the bar");
+                };
+                assert_ne!(window, bar);
+                // The old bar, still closing, is not the layout on screen.
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert!(signalled().is_empty());
+                let _ = update(&mut app, Message::HandoverFrame(window));
+                assert_eq!(signalled(), [EVENT]);
+            }
+
+            #[test]
+            fn only_the_main_window_s_frames_are_listened_to() {
+                let (main, other) = (window::Id::unique(), window::Id::unique());
+                let frame = main_window_frame((Some(main), main));
+                assert!(matches!(frame, Some(Message::HandoverFrame(id)) if id == main));
+                assert!(main_window_frame((Some(main), other)).is_none());
+                assert!(main_window_frame((None, other)).is_none());
+            }
+
+            #[test]
+            fn the_instance_waits_as_long_as_the_launch() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let before = Instant::now();
+                let _ = hand_over(&mut app, "Two");
+                let after = Instant::now();
+                let deadline = app.pending_handover.as_ref().unwrap().deadline;
+                let budget = crate::single_instance::HANDOVER_WAIT;
+                assert!(before + budget <= deadline && deadline <= after + budget);
+            }
+
+            #[test]
+            fn a_pending_handover_expires_without_any_frame() {
+                // A minimized window draws no frame: only the timer ends the wait.
+                let (_dir, mut app) = handover_app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let idle = app.subscription().units();
+
+                let _ = hand_over(&mut app, "Two");
+                let deadline = app.pending_handover.as_ref().unwrap().deadline;
+                assert_eq!(
+                    app.subscription().units(),
+                    idle + 2,
+                    "the frames and the deadline"
+                );
+                // The timer's tick before the deadline keeps it.
+                let _ = update(&mut app, Message::Refresh);
+                app.expire_handover(deadline - Duration::from_millis(1));
+                assert!(app.pending_handover.is_some());
+
+                app.expire_handover(deadline);
+                assert!(app.pending_handover.is_none());
+                // And through the timer's own tick, once the deadline is reached.
+                let _ = hand_over(&mut app, "Two");
+                app.pending_handover.as_mut().unwrap().deadline = Instant::now();
+                let _ = update(&mut app, Message::Refresh);
+                assert!(app.pending_handover.is_none());
+                assert_eq!(app.subscription().units(), idle, "the listener stops");
+                let main = app.main_window.id().unwrap();
+                let _ = update(&mut app, Message::HandoverFrame(main));
+                assert!(signalled().is_empty());
+            }
+
+            #[test]
+            fn a_frame_past_the_deadline_signals_nothing() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let main = app.main_window.id().unwrap();
+                let _ = hand_over(&mut app, "Two");
+                let deadline = app.pending_handover.as_ref().unwrap().deadline;
+
+                let _ = app.on_handover_frame(main, deadline);
+
+                assert!(signalled().is_empty());
+                assert!(app.pending_handover.is_none());
             }
         }
     }

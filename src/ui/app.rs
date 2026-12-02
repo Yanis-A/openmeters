@@ -371,10 +371,15 @@ impl UiApp {
         subs.push(notifications(appbar::changes()).map(|()| Message::BarCovered));
         #[cfg(windows)]
         subs.push(Subscription::run_with((), handover::events).map(Message::LayoutHandedOver));
-        // The frames drawn while a handed-over layout waits to be on screen.
+        // While a handed-over layout waits to be on screen: the main window's frames, and
+        // the moment the launch stops waiting, whether frames come or not.
         #[cfg(windows)]
-        if self.pending_handover.is_some() {
-            subs.push(event::listen_raw(message::redraw_events));
+        if let Some(pending) = &self.pending_handover {
+            let frames = event::listen_raw(message::redraw_events)
+                .with(self.main_window.id())
+                .filter_map(message::main_window_frame);
+            let deadline = Subscription::run_with(pending.deadline, toast_timer);
+            subs.extend([frames, deadline.map(|()| Message::Refresh)]);
         }
         #[cfg(windows)]
         subs.push(
@@ -489,6 +494,8 @@ impl UiApp {
         self.exit_warning_until.take_if(|deadline| now >= *deadline);
         self.layout_hint_until.take_if(|deadline| now >= *deadline);
         self.refusal_toast.take_if(|(_, deadline)| now >= *deadline);
+        #[cfg(windows)]
+        self.expire_handover(now);
     }
 
     /// The one path every edit of a row takes: a drop, a resize, a duplicate, a removal, an

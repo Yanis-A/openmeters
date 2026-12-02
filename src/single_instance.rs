@@ -38,7 +38,8 @@ use windows::core::{BOOL, HSTRING, PWSTR, w};
 /// How long a launch waits for an instance that has no window, as one closing.
 const EXIT_WAIT_MS: u32 = 5000;
 /// How long a handover waits for the instance's answer, then for the layout on screen.
-const HANDOVER_WAIT: Duration = Duration::from_millis(2500);
+/// The instance stops waiting for the screen after as long.
+pub(crate) const HANDOVER_WAIT: Duration = Duration::from_millis(2500);
 /// Numbers this process's handovers, for their event names.
 static HANDOVER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -179,8 +180,8 @@ fn image_of(pid: u32) -> Option<PathBuf> {
 /// [`HANDOVER_WAIT`].
 ///
 /// The instance answers at once with a code ([`reply`]), then sets the named event the
-/// payload carries once the layout is on screen; the launch waits for it in the time
-/// left.
+/// payload carries once the layout is on screen. After a 0 or a 4 the launch brings the
+/// instance to the front and waits for the event in the time left.
 pub fn hand_over(layout: &str) -> LaunchCode {
     let started = Instant::now();
     let left_ms = || {
@@ -239,9 +240,14 @@ pub fn hand_over(layout: &str) -> LaunchCode {
             break;
         }
     }
+    let waits = waits_for_screen(sent);
+    // Brought to the front as a plain second launch does, before the wait: a minimized
+    // window draws no frame, so it could never report the layout on screen.
+    if waits {
+        activate_other();
+    }
     // SAFETY: waits on our own handle to the event.
-    let signalled =
-        waits_for_screen(sent) && unsafe { WaitForSingleObject(event, left_ms()) } == WAIT_OBJECT_0;
+    let signalled = waits && unsafe { WaitForSingleObject(event, left_ms()) } == WAIT_OBJECT_0;
     // SAFETY: the handle is ours and not used again.
     let _ = unsafe { CloseHandle(event) };
     let code = answer_to_code(sent, signalled);

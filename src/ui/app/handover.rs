@@ -12,9 +12,10 @@
 use super::{Message, RowEdit, UiApp};
 use crate::cli::LaunchCode;
 use crate::persistence::layouts::{Applied, ApplyTarget, Layout, LayoutStore, apply_outcome};
-use crate::single_instance::{COPYDATA_TAG, decode, reply};
+use crate::single_instance::{COPYDATA_TAG, HANDOVER_WAIT, decode, reply};
 use iced::{Task, window};
 use std::sync::LazyLock;
+use std::time::Instant;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
@@ -114,6 +115,10 @@ pub(super) struct PendingHandover {
     /// The bar that has its strip since the layout applied. A bar the layout opened or
     /// moved is placed by the shell first; a window needs no placing.
     pub(super) placed_bar: Option<window::Id>,
+    /// When the launch stops waiting ([`HANDOVER_WAIT`] after the layout applied), and
+    /// with it the instance: a window that draws no frame, as a minimized one, would
+    /// otherwise keep every window redrawing for good.
+    pub(super) deadline: Instant,
 }
 
 impl UiApp {
@@ -122,8 +127,12 @@ impl UiApp {
     /// cleared), a pending replace or delete is dismissed as a no, and the layout applies
     /// as from a launch. The launch's event waits for [`UiApp::on_handover_frame`]. A
     /// layout gone since the hook found it leaves the event unset, and the launch then
-    /// gives up waiting.
-    pub(super) fn apply_handover(&mut self, handover: Handover) -> Task<Message> {
+    /// gives up waiting. `received` is when it arrived.
+    pub(super) fn apply_handover(
+        &mut self,
+        handover: Handover,
+        received: Instant,
+    ) -> Task<Message> {
         let Handover { layout, event } = handover;
         let Some(entry) = self.layouts.find(&layout) else {
             tracing::warn!("[handover] {layout:?} is gone; {event} stays unset");
@@ -143,7 +152,13 @@ impl UiApp {
         let unmoved = main_before == self.main_window.id()
             && bar_before == self.settings_handle.borrow().data.bar;
         let placed_bar = self.main_window.id().filter(|_| unmoved);
-        let pending = PendingHandover { event, placed_bar };
+        let pending = PendingHandover {
+            event,
+            placed_bar,
+            deadline: received + HANDOVER_WAIT,
+        };
+        // Deliberately left unset: the earlier layout never shows, so its launch times
+        // out (exit 3).
         if let Some(earlier) = self.pending_handover.replace(pending) {
             tracing::info!("[handover] {} gave way to a later layout", earlier.event);
         }
@@ -159,10 +174,20 @@ impl UiApp {
         }
     }
 
-    /// A frame of `window` was drawn. The first of the main window, in its final place,
-    /// tells the waiting launch its layout is on screen and brings the window to the
-    /// front, as a plain second launch does.
-    pub(super) fn on_handover_frame(&mut self, window: window::Id) -> Task<Message> {
+    /// Forgets a handover the launch stopped waiting for by `now`, which also stops
+    /// listening to the frames.
+    pub(super) fn expire_handover(&mut self, now: Instant) {
+        if let Some(pending) = self.pending_handover.take_if(|p| now >= p.deadline) {
+            tracing::info!("[handover] {} was not on screen in time", pending.event);
+        }
+    }
+
+    /// A frame of `window` was drawn at `now`. The first of the main window, in its final
+    /// place and in time, tells the waiting launch its layout is on screen. It also gives
+    /// the window the focus: the launch brought the instance to the front, but after a
+    /// mode switch the window it raised may be the one that closed.
+    pub(super) fn on_handover_frame(&mut self, window: window::Id, now: Instant) -> Task<Message> {
+        self.expire_handover(now);
         let main = self.main_window;
         let on_screen = |pending: &mut PendingHandover| {
             Some(window) == main.id() && (!main.is_bar() || pending.placed_bar == Some(window))
