@@ -4,6 +4,11 @@
 mod document;
 #[cfg(windows)]
 pub mod flstudio;
+#[allow(
+    dead_code,
+    reason = "the app applies, saves and deletes layouts from Task 3, and --layout looks them up from Task 5"
+)]
+pub mod layouts;
 mod lossy;
 mod palette;
 mod recipe;

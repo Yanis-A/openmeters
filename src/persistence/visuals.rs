@@ -206,7 +206,7 @@ impl VisualRow {
         self.instances.insert(slot, block);
     }
 
-    fn from_value_lossy(value: Value, scope: &str) -> Option<Self> {
+    pub(crate) fn from_value_lossy(value: Value, scope: &str) -> Option<Self> {
         let empty = Self {
             instances: Vec::new(),
         };
