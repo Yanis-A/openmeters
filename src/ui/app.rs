@@ -384,7 +384,7 @@ impl UiApp {
     }
 
     /// Development builds only: `OPENMETERS_SETTINGS_PAGE` (general, audio, bar,
-    /// appearance, or a visual's name) opens the settings window on that page at
+    /// appearance, layouts, or a visual's name) opens the settings window on that page at
     /// start, and `menu` the right-click menu, to look at them without driving the mouse.
     fn preview_settings_page(&mut self) -> Task<Message> {
         #[cfg(debug_assertions)]
@@ -410,6 +410,7 @@ impl UiApp {
                 "audio" => Some(ConfigTab::Audio),
                 "bar" => Some(ConfigTab::Bar),
                 "appearance" => Some(ConfigTab::Appearance),
+                "layouts" => Some(ConfigTab::Layouts),
                 other => VisualKind::ALL
                     .iter()
                     .find(|kind| kind.label().to_lowercase().starts_with(other))
@@ -567,9 +568,7 @@ impl UiApp {
             Ok(None) => Task::none(),
             Err(refusal) => {
                 match refusal_text(refusal) {
-                    Some(text) => {
-                        self.refusal_toast = Some((text, Instant::now() + TOAST_DISPLAY_DURATION));
-                    }
+                    Some(text) => self.show_note(text),
                     None => tracing::warn!("[ui] row edit {refusal:?}: the instance is gone"),
                 }
                 Task::none()
@@ -701,9 +700,14 @@ impl UiApp {
         self.write_layout(&layout);
     }
 
+    /// Saves `layout` to its file, then lists the layouts again; once saved, the page's
+    /// name field empties.
     fn write_layout(&mut self, layout: &Layout) {
         let note = match self.layouts.save(layout) {
-            Ok(_) => format!("saved layout \"{}\"", layout.name),
+            Ok(_) => {
+                self.config_page.clear_layout_name();
+                format!("saved layout \"{}\"", layout.name)
+            }
             Err(err) => {
                 tracing::warn!(
                     "[ui] cannot save layout {:?}: {err:?}",
@@ -713,6 +717,21 @@ impl UiApp {
             }
         };
         self.show_note(note);
+        self.refresh_layouts();
+    }
+
+    /// Reads the layouts again for the Layouts page.
+    fn refresh_layouts(&mut self) {
+        self.config_page.set_layouts(self.layouts.list());
+    }
+
+    /// The pending replace or delete, as the Layouts page asks it.
+    fn layout_prompt(&self) -> Option<crate::ui::config::LayoutPrompt<'_>> {
+        use crate::ui::config::LayoutPrompt;
+        Some(match self.layout_confirm.as_ref()? {
+            LayoutConfirm::Replace(layout) => LayoutPrompt::Replace(layout.name.as_str()),
+            LayoutConfirm::Delete(name) => LayoutPrompt::Delete(name.as_str()),
+        })
     }
 
     /// The yes to a pending replace: saves the layout as it was when Save was pressed.
@@ -758,6 +777,7 @@ impl UiApp {
             }
         };
         self.show_note(note);
+        self.refresh_layouts();
     }
 
     /// The no to a pending replace or delete, which then writes nothing.
@@ -795,6 +815,10 @@ impl UiApp {
         self.config_window = Some(id);
         let mode = self.mode_in_use();
         self.config_page.set_edited_mode(mode);
+        // Reopened on the Layouts page: its list is read again.
+        if self.config_page.tab() == crate::ui::config::ConfigTab::Layouts {
+            self.refresh_layouts();
+        }
         // Reopened on a visual's page: that page needs its panel again.
         self.sync_visual_page(id);
         task

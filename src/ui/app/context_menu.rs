@@ -38,6 +38,8 @@ pub(super) enum MenuChoice {
     PopOut,
     ResetLayout,
     EditLayout,
+    // Opens the Layouts page with its name field focused.
+    SaveLayout,
     Shortcuts,
     Quit,
 }
@@ -145,6 +147,7 @@ fn lines(state: &MenuState) -> Vec<Line> {
         Item(PopOut, format!("{pop} {visual}"), Mark::None, "Ctrl+Space"),
         Item(EditLayout, edit.into(), Mark::None, "Ctrl+L"),
         Item(ResetLayout, "Reset layout".into(), Mark::None, ""),
+        Item(SaveLayout, "Save current layout as…".into(), Mark::None, ""),
         Separator,
         Item(Shortcuts, "Shortcuts and gestures…".into(), Mark::None, ""),
         Separator,
@@ -468,6 +471,7 @@ mod tests {
             "Duplicate",
             "Remove",
             "Add a visual",
+            "Save current layout as…",
         ] {
             assert!(
                 labels.iter().any(|(_, l)| l == label),

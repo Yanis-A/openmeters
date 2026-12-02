@@ -276,10 +276,6 @@ impl LayoutStore {
     }
 
     /// Default first, then the user's layouts by name.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layouts page lists them from Task 4")
-    )]
     pub fn list(&self) -> Vec<LayoutEntry> {
         let own = self.own().into_iter().map(OwnFile::into_entry);
         std::iter::once(LayoutEntry::built_in())

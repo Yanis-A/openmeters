@@ -360,6 +360,9 @@ impl UiApp {
         }
         let panel = |app: &Self| app.settings_window.as_ref().map(|(_, panel)| panel.id());
         let shown = panel(self);
+        if tab == ConfigTab::Layouts {
+            self.refresh_layouts();
+        }
         self.config_page.set_tab(tab);
         self.sync_visual_page(config);
         // Another visual's page opens at its top, where what tells copies apart is set,
@@ -675,6 +678,11 @@ impl UiApp {
             EditLayout => self.set_layout_mode(!self.layout_mode),
             // Applies the built-in Default layout, which is exactly a reset.
             ResetLayout => return self.edit_row(self.mode_in_use(), RowEdit::Reset),
+            // Once the window is open and shown, the name field takes the typing.
+            SaveLayout => {
+                let focus = iced::widget::operation::focus(crate::ui::config::LAYOUT_NAME_INPUT);
+                return self.show_tab(ConfigTab::Layouts).chain(focus);
+            }
             Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),
         }

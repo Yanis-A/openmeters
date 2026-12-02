@@ -51,35 +51,11 @@ pub(super) enum Message {
     // The Layouts page: a layout by name applied to the mode in use, the row of the mode
     // in use saved under a name, a layout deleted, and the yes or no to a replace or a
     // delete.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layouts page sends it from Task 4")
-    )]
     ApplyLayout(String),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layouts page sends it from Task 4")
-    )]
     SaveLayout(String),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layouts page sends it from Task 4")
-    )]
     DeleteLayout(String),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layouts page sends it from Task 4")
-    )]
     ConfirmLayoutReplace,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layouts page sends it from Task 4")
-    )]
     ConfirmLayoutDelete,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layouts page sends it from Task 4")
-    )]
     CancelLayoutConfirm,
     PopOutOrDock(window::Id),
     BarResizeStart,
@@ -277,6 +253,25 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         // applies the built-in Default layout, which is exactly a reset.
         Message::Config(ConfigMessage::ResetLayout) => {
             return app.edit_row(app.mode_in_use(), RowEdit::Reset);
+        }
+        // The Layouts page's buttons, which the app carries out.
+        Message::Config(ConfigMessage::ApplyLayout(name)) => {
+            return handle(app, Message::ApplyLayout(name));
+        }
+        Message::Config(ConfigMessage::SaveLayout(name)) => {
+            return handle(app, Message::SaveLayout(name));
+        }
+        Message::Config(ConfigMessage::DeleteLayout(name)) => {
+            return handle(app, Message::DeleteLayout(name));
+        }
+        Message::Config(ConfigMessage::ConfirmLayoutReplace) => {
+            return handle(app, Message::ConfirmLayoutReplace);
+        }
+        Message::Config(ConfigMessage::ConfirmLayoutDelete) => {
+            return handle(app, Message::ConfirmLayoutDelete);
+        }
+        Message::Config(ConfigMessage::CancelLayoutConfirm) => {
+            return handle(app, Message::CancelLayoutConfirm);
         }
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(id)) => {
@@ -498,7 +493,11 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                         Message::SettingsScrolled,
                     )
                 }
-                None => app.config_page.page(bar_outputs).map(Message::Config),
+                None => {
+                    let prompt = app.layout_prompt();
+                    let page = app.config_page.page(bar_outputs, prompt);
+                    page.map(Message::Config)
+                }
             };
             page(row![sidebar, content]).into()
         }
@@ -2889,9 +2888,97 @@ mod instance_tests {
             let remove = VisualsMessage::RemoveRequested(InstanceId(3));
             let _ = update(&mut app, Message::Visuals(remove));
             let _ = update(&mut app, Message::UndoLayout);
+            let _ = update(&mut app, Message::ApplyLayout("A".to_owned()));
             app.settings_handle.flush();
 
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        /// The names the Layouts page lists, in the store's order.
+        fn listed(app: &UiApp) -> Vec<String> {
+            let entries = app.config_page.listed_layouts();
+            entries.iter().map(|e| e.layout.name.to_string()).collect()
+        }
+
+        #[test]
+        fn the_page_lists_the_layouts_again_after_a_save_or_a_delete() {
+            let (_dir, mut app) = app(&four_blocks());
+            app.layouts.save(&two_kinds("Two")).unwrap();
+            assert!(listed(&app).is_empty(), "read only when the page opens");
+            let _ = app.show_tab(ConfigTab::Layouts);
+            assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
+            assert_eq!(listed(&app), ["Default", "Two"]);
+
+            let typed = ConfigMessage::LayoutNameInput("A".to_owned());
+            let _ = update(&mut app, Message::Config(typed));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::SaveLayout("A".into())),
+            );
+            assert_eq!(listed(&app), ["Default", "A", "Two"]);
+            assert_eq!(
+                app.config_page.layout_name(),
+                "",
+                "the field empties once saved"
+            );
+
+            // A replace waits for its yes, and the name stays typed until then.
+            let typed = ConfigMessage::LayoutNameInput("a".to_owned());
+            let _ = update(&mut app, Message::Config(typed));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::SaveLayout("a".into())),
+            );
+            assert!(matches!(
+                app.layout_confirm,
+                Some(LayoutConfirm::Replace(_))
+            ));
+            assert_eq!(app.config_page.layout_name(), "a");
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::ConfirmLayoutReplace),
+            );
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.config_page.layout_name(), "");
+
+            let delete = ConfigMessage::DeleteLayout("Two".to_owned());
+            let _ = update(&mut app, Message::Config(delete));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::CancelLayoutConfirm),
+            );
+            assert_eq!(app.layout_confirm, None);
+            let delete = ConfigMessage::DeleteLayout("Two".to_owned());
+            let _ = update(&mut app, Message::Config(delete));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::ConfirmLayoutDelete),
+            );
+            // The replace kept the name as typed then.
+            assert_eq!(listed(&app), ["Default", "a"]);
+
+            // Apply, from the page.
+            let apply = ConfigMessage::ApplyLayout("Default".to_owned());
+            drop_first_last(&mut app);
+            let _ = update(&mut app, Message::Config(apply));
+            assert_eq!(row_ids(&app).len(), VisualKind::ALL.len());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_menu_entry_opens_the_layouts_page() {
+            use crate::ui::app::context_menu::MenuChoice;
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = app.on_menu_choice(InstanceId(1), MenuChoice::SaveLayout);
+            assert!(app.config_window.is_some());
+            assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
+            assert_eq!(listed(&app).first().map(String::as_str), Some("Default"));
+
+            // With the settings already open: the page, and its name field focused.
+            let _ = app.show_tab(ConfigTab::General);
+            let task = app.on_menu_choice(InstanceId(1), MenuChoice::SaveLayout);
+            assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
+            assert_eq!(widget_operations(task), 1, "the name field takes the focus");
         }
 
         #[test]
