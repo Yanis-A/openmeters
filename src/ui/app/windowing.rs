@@ -689,7 +689,7 @@ impl UiApp {
             }),
             EditLayout => self.set_layout_mode(!self.layout_mode),
             // Applies the built-in Default layout, which is exactly a reset.
-            ResetLayout => return self.edit_row(self.mode_in_use(), RowEdit::Reset),
+            ResetLayout => return self.reset_layout(),
             // Once the window is open and shown, the name field takes the typing.
             SaveLayout => {
                 let focus = iced::widget::operation::focus(crate::ui::config::LAYOUT_NAME_INPUT);

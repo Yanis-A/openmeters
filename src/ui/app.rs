@@ -28,7 +28,7 @@ use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::layouts::{
     Applied, ApplyTarget, BarPlacement, Fits, Layout, LayoutEntry, LayoutError, LayoutName,
-    LayoutSource, LayoutStore, apply_layout, is_reserved, monitor_absent_note,
+    LayoutSource, LayoutStore, apply_layout, default_layout, is_reserved, monitor_absent_note,
 };
 use crate::persistence::settings::{
     BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
@@ -85,11 +85,9 @@ enum RowEdit {
     Add(VisualKind, Option<usize>),
     /// Shows or hides an instance (the settings' Enabled switches); never undone.
     SetEnabled(InstanceId, bool),
-    /// Back to the default layout: what applying the built-in Default does, and what the
-    /// settings' "Reset layout" and the menu's entry send.
-    Reset,
     /// A layout in place of the row `apply_layout` picks for `ApplyTarget`: the mode in
-    /// use, or for a launch the mode the layout was made for.
+    /// use, or for a launch the mode the layout was made for. A reset is this edit with the
+    /// built-in Default ([`UiApp::reset_layout`]).
     Apply(Box<Layout>, ApplyTarget),
     /// The layout of a row as it was before a layout change, put back by an undo.
     Restore(VisualRow),
@@ -514,7 +512,8 @@ impl UiApp {
     }
 
     /// The one path every edit of a row takes: a drop, a resize, a duplicate, a removal, an
-    /// addition, a switch shown or hidden, a reset, a layout applied or an undo. It writes
+    /// addition, a switch shown or hidden, a layout applied (a reset is the built-in Default
+    /// applied) or an undo. It writes
     /// the settings once; when `mode` is the mode in use the change reaches the visuals and
     /// the windows like any settings change, and the other row's leaves the screen alone. A
     /// layout applies to the row `apply_layout` picks instead of `mode`'s. A refused edit
@@ -561,10 +560,6 @@ impl UiApp {
                 RowEdit::Add(kind, at) => s.visuals.add(mode, kind, at).map(|_| None),
                 RowEdit::SetEnabled(id, enabled) => {
                     s.visuals.set_enabled(mode, id, enabled).map(|()| None)
-                }
-                RowEdit::Reset => {
-                    s.visuals.reset_row(mode);
-                    Ok(None)
                 }
                 RowEdit::Apply(layout, target) => {
                     let rows = [RowMode::Window, RowMode::Bar].map(|m| s.visuals.row(m).clone());
@@ -695,6 +690,15 @@ impl UiApp {
         };
         let mode = self.mode_in_use();
         let edit = RowEdit::Apply(Box::new(entry.layout), ApplyTarget::InUse);
+        self.edit_row(mode, edit)
+    }
+
+    /// Back to the default layout: the built-in Default applied to the mode in use, even
+    /// when an own layout of that name shadows it. What the settings' "Reset layout" and the
+    /// menu's entry do.
+    fn reset_layout(&mut self) -> Task<Message> {
+        let mode = self.mode_in_use();
+        let edit = RowEdit::Apply(Box::new(default_layout()), ApplyTarget::InUse);
         self.edit_row(mode, edit)
     }
 

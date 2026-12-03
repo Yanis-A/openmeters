@@ -63,7 +63,6 @@ pub fn is_reserved(name: &LayoutName) -> bool {
 }
 
 /// The built-in Default layout.
-#[allow(dead_code, reason = "Reset moves onto it in the next task")]
 pub fn default_layout() -> Layout {
     let default = builtin::all().iter().find(|l| l.name.key() == DEFAULT_KEY);
     default.expect("the embedded Default layout reads").clone()
@@ -264,12 +263,12 @@ pub fn apply_layout(
 ) -> (RowMode, Applied) {
     let (mode, applied) = apply_outcome(layout, settings.bar.enabled, target, connected);
     settings.bar.enabled = mode == RowMode::Bar;
-    if layout.named.is_some() && layout.name.key() == DEFAULT_KEY {
-        // Exactly the old Reset: the row keeps one of each type with its settings.
-        settings.visuals.reset_row(mode);
-    } else {
-        settings.visuals.install_row(mode, &layout.row);
-    }
+    // Worked out before `install_row` empties the row it inherits from.
+    let row = match &layout.named {
+        Some(named) => settings.visuals.inherit_row(mode, &layout.row, &named.0),
+        None => layout.row.clone(),
+    };
+    settings.visuals.install_row(mode, &row);
     if mode == RowMode::Bar
         && let Some(placement) = &layout.placement
     {
@@ -955,6 +954,7 @@ mod tests {
     mod apply {
         use super::*;
         use crate::persistence::visuals::{PopoutWindowSettings, SpectrumSettings};
+        use crate::visuals::options::StereometerScale;
         use std::collections::HashSet;
 
         /// Bar mode, with a bar height no layout here uses, so a copied one shows.
@@ -1211,25 +1211,344 @@ mod tests {
             assert_eq!(base, tuned);
         }
 
+        /// The window row of `settings` as `apply_layout` leaves it for `layout`.
+        fn applied_window(settings: &mut UiSettings, layout: &Layout) -> VisualRow {
+            let result = apply_layout(settings, layout, ApplyTarget::InUse, &[]);
+            assert_eq!(result, (RowMode::Window, Applied::Done));
+            settings.visuals.window.clone()
+        }
+
+        fn config_of(row: &VisualRow, kind: VisualKind) -> VisualConfig {
+            row.first_of(kind).unwrap().config
+        }
+
         #[test]
-        fn the_default_layout_applies_as_reset() {
-            let default = default_layout();
-            let mut settings = UiSettings::default();
-            settings.bar.monitor = Some("B".to_owned());
-            settings.visuals.bar.instances.reverse();
-            settings.visuals.bar.instances[0].popout.popped_out = true;
-            let mut expected = settings.clone();
-            expected.visuals.reset_row(RowMode::Bar);
+        fn default_keeps_each_type_once_with_its_settings() {
+            let mut settings = window_mode();
+            let bar_before = settings.visuals.bar.clone();
+            let row = &mut settings.visuals.window;
+            row.instances.reverse();
+            row.instances.retain(|i| i.kind != VisualKind::Waveform);
+            let spectrum = row
+                .instances
+                .iter_mut()
+                .find(|i| i.kind == VisualKind::Spectrum)
+                .unwrap();
+            spectrum.enabled = false;
+            spectrum.width = WidthBasis::new(300.0);
+            spectrum.popout = PopoutWindowSettings {
+                width: 640,
+                height: 360,
+                popped_out: true,
+            };
+            let tuned = StereometerSettings {
+                mode: StereometerMode::DotCloud,
+                ..Default::default()
+            };
+            let copy = VisualInstance {
+                config: VisualConfig::Stereometer(tuned),
+                ..VisualInstance::new(InstanceId(50), VisualKind::Stereometer)
+            };
+            row.instances.insert(0, copy);
+            let next = settings.visuals.next_id;
 
-            let result = apply_layout(
-                &mut settings,
-                &default,
-                ApplyTarget::Launch,
-                &connected(&["B"]),
+            let row = applied_window(&mut settings, &default_layout());
+
+            let kinds: Vec<_> = row.instances.iter().map(|i| i.kind).collect();
+            assert_eq!(kinds, DEFAULT_ORDER);
+            assert!(row.instances.iter().all(|i| i.enabled && i.width.is_none()));
+            let spectrum = row.first_of(VisualKind::Spectrum).unwrap();
+            let popout = spectrum.popout;
+            assert_eq!(
+                (popout.width, popout.height, popout.popped_out),
+                (640, 360, false)
             );
+            // The copy was the first instance of its type, so its settings carry over.
+            let stereometer = config_of(&row, VisualKind::Stereometer);
+            assert_eq!(stereometer, VisualConfig::Stereometer(tuned));
+            let waveform = config_of(&row, VisualKind::Waveform);
+            assert_eq!(waveform, VisualConfig::default_for(VisualKind::Waveform));
+            assert!(row.instances.iter().all(|i| i.id.0 >= next));
+            assert_eq!(settings.visuals.bar, bar_before);
+        }
 
-            assert_eq!(result, (RowMode::Bar, Applied::Done));
-            assert_eq!(settings, expected);
+        #[test]
+        fn default_brings_a_removed_type_back_with_its_settings() {
+            let mut settings = window_mode();
+            let tuned = StereometerSettings {
+                mode: StereometerMode::DotCloud,
+                ..Default::default()
+            };
+            let visuals = &mut settings.visuals;
+            let stereometer = (visuals.window.instances.iter_mut())
+                .find(|i| i.kind == VisualKind::Stereometer)
+                .unwrap();
+            stereometer.config = VisualConfig::Stereometer(tuned);
+            let id = stereometer.id;
+            visuals.remove(RowMode::Window, id).unwrap();
+
+            let row = applied_window(&mut settings, &default_layout());
+
+            let back = row.first_of(VisualKind::Stereometer).unwrap();
+            assert_ne!(back.id, id);
+            assert_eq!(back.config, VisualConfig::Stereometer(tuned));
+            // A type never seen starts from the defaults.
+            let mut fresh = window_mode();
+            let instances = &mut fresh.visuals.window.instances;
+            instances.retain(|i| i.kind != VisualKind::Loudness);
+            let row = applied_window(&mut fresh, &default_layout());
+            let loudness = config_of(&row, VisualKind::Loudness);
+            assert_eq!(loudness, VisualConfig::default_for(VisualKind::Loudness));
+        }
+
+        #[test]
+        fn default_mirrored_is_default_reversed() {
+            let mirrored = (builtin::all().iter())
+                .find(|layout| layout.name.key() == "default mirrored")
+                .unwrap();
+            let tuned = |settings: &mut UiSettings| {
+                let row = &mut settings.visuals.window;
+                row.instances.reverse();
+                let first = row.instances.first_mut().unwrap();
+                first.config = VisualConfig::Stereometer(StereometerSettings {
+                    mode: StereometerMode::DotCloud,
+                    ..Default::default()
+                });
+                first.kind = VisualKind::Stereometer;
+            };
+            let (mut one, mut two) = (window_mode(), window_mode());
+            tuned(&mut one);
+            tuned(&mut two);
+
+            let plain = applied_window(&mut one, &default_layout());
+            let reversed = applied_window(&mut two, mirrored);
+
+            let kinds = |row: &VisualRow| row.instances.iter().map(|i| i.kind).collect::<Vec<_>>();
+            let mut backwards = kinds(&reversed);
+            backwards.reverse();
+            assert_eq!(kinds(&plain), backwards);
+            for &kind in VisualKind::ALL {
+                assert_eq!(config_of(&plain, kind), config_of(&reversed, kind));
+            }
+        }
+
+        #[test]
+        fn a_partial_built_in_inherits_from_one_source_per_type() {
+            let template_popout = PopoutWindowSettings {
+                width: 500,
+                height: 300,
+                popped_out: true,
+            };
+            let source_popout = PopoutWindowSettings {
+                width: 640,
+                height: 360,
+                popped_out: true,
+            };
+            let instance = |id, kind, enabled, config| VisualInstance {
+                enabled,
+                config,
+                popout: source_popout,
+                ..VisualInstance::new(InstanceId(id), kind)
+            };
+            let template_instance = |kind| VisualInstance {
+                popout: template_popout,
+                ..VisualInstance::new(InstanceId(0), kind)
+            };
+            let template = VisualRow {
+                instances: vec![
+                    template_instance(VisualKind::Stereometer),
+                    template_instance(VisualKind::Stereometer),
+                    template_instance(VisualKind::Spectrum),
+                ],
+            };
+            let named = |value: Value| value.as_object().unwrap().clone();
+            let layout = Layout {
+                name: LayoutName::new("Partial").unwrap(),
+                fits: Fits::Both,
+                placement: None,
+                category: Some(Category::Overview),
+                named: Some(NamedFields(vec![
+                    named(json!({"mode": "dot_cloud"})),
+                    named(json!({})),
+                    named(json!({"bar_count": 32})),
+                ])),
+                row: template,
+            };
+            let stereo = |flip, scale, mode| StereometerSettings {
+                flip,
+                scale,
+                mode,
+                ..Default::default()
+            };
+            let source = stereo(
+                false,
+                StereometerScale::Scaled,
+                StereometerMode::DotCloudBands,
+            );
+            let tuned_spectrum = SpectrumSettings {
+                show_grid: false,
+                bar_count: 48,
+                ..Default::default()
+            };
+            let spectrum = |enabled| {
+                let config = VisualConfig::Spectrum(tuned_spectrum);
+                instance(9, VisualKind::Spectrum, enabled, config)
+            };
+            let stereometer = |id, enabled, settings| {
+                let config = VisualConfig::Stereometer(settings);
+                instance(id, VisualKind::Stereometer, enabled, config)
+            };
+
+            // The expected stereometer settings and pop-out size for each source.
+            let linear = stereo(
+                true,
+                StereometerScale::Linear,
+                StereometerMode::DotCloudBands,
+            );
+            let cases: [(&str, Vec<VisualInstance>, Option<_>, _, _); 4] = [
+                (
+                    "the first shown one",
+                    vec![
+                        stereometer(20, false, linear),
+                        stereometer(21, true, source),
+                        spectrum(true),
+                    ],
+                    None,
+                    source,
+                    source_popout,
+                ),
+                (
+                    "only a hidden one",
+                    vec![
+                        stereometer(20, false, linear),
+                        instance(
+                            8,
+                            VisualKind::Loudness,
+                            true,
+                            VisualConfig::default_for(VisualKind::Loudness),
+                        ),
+                        spectrum(true),
+                    ],
+                    None,
+                    linear,
+                    source_popout,
+                ),
+                (
+                    "a removed one",
+                    vec![
+                        instance(
+                            8,
+                            VisualKind::Loudness,
+                            true,
+                            VisualConfig::default_for(VisualKind::Loudness),
+                        ),
+                        spectrum(true),
+                    ],
+                    Some(VisualConfig::Stereometer(source)),
+                    source,
+                    template_popout,
+                ),
+                (
+                    "nothing known",
+                    vec![instance(
+                        8,
+                        VisualKind::Loudness,
+                        true,
+                        VisualConfig::default_for(VisualKind::Loudness),
+                    )],
+                    None,
+                    StereometerSettings::default(),
+                    template_popout,
+                ),
+            ];
+            // For case 2, the hidden stereometer is the only one: fix the setup above.
+            for (case, instances, last, inherited, popout) in cases {
+                let mut settings = window_mode();
+                settings.visuals.window.instances = instances;
+                settings.visuals.last_settings.clear();
+                if let Some(last) = last {
+                    settings
+                        .visuals
+                        .last_settings
+                        .insert(VisualKind::Stereometer, last);
+                }
+                let has_spectrum = settings.visuals.window.first_of(VisualKind::Spectrum);
+                let inherited_spectrum = match has_spectrum {
+                    Some(_) => tuned_spectrum,
+                    None => SpectrumSettings::default(),
+                };
+
+                let row = applied_window(&mut settings, &layout);
+
+                assert_eq!(row.instances.len(), 3, "{case}");
+                let [zero, one, two] = &row.instances[..] else {
+                    unreachable!()
+                };
+                let dot_cloud = StereometerSettings {
+                    mode: StereometerMode::DotCloud,
+                    ..inherited
+                };
+                assert_eq!(zero.config, VisualConfig::Stereometer(dot_cloud), "{case}");
+                assert_eq!(one.config, VisualConfig::Stereometer(inherited), "{case}");
+                let spectrum = SpectrumSettings {
+                    bar_count: 32,
+                    ..inherited_spectrum
+                };
+                assert_eq!(two.config, VisualConfig::Spectrum(spectrum), "{case}");
+                for shown in [zero, one] {
+                    let size = (shown.popout.width, shown.popout.height);
+                    assert_eq!(size, (popout.width, popout.height), "{case}");
+                    assert!(!shown.popout.popped_out, "{case}");
+                }
+            }
+        }
+
+        #[test]
+        fn an_invalid_named_field_keeps_the_inherited_value() {
+            let mut settings = window_mode();
+            let tuned = SpectrumSettings {
+                bar_count: 48,
+                ..Default::default()
+            };
+            let spectrum = (settings.visuals.window.instances.iter_mut())
+                .find(|i| i.kind == VisualKind::Spectrum)
+                .unwrap();
+            spectrum.config = VisualConfig::Spectrum(tuned);
+            let layout = Layout {
+                name: LayoutName::new("Partial").unwrap(),
+                fits: Fits::Both,
+                placement: None,
+                category: Some(Category::Overview),
+                named: Some(NamedFields(vec![
+                    json!({"bar_count": "lots"}).as_object().unwrap().clone(),
+                ])),
+                row: VisualRow {
+                    instances: vec![VisualInstance::new(InstanceId(0), VisualKind::Spectrum)],
+                },
+            };
+
+            let row = applied_window(&mut settings, &layout);
+
+            assert_eq!(
+                config_of(&row, VisualKind::Spectrum),
+                VisualConfig::Spectrum(tuned)
+            );
+        }
+
+        #[test]
+        fn every_named_field_of_a_built_in_takes_effect() {
+            for layout in builtin::all() {
+                let named = layout.named.as_ref().expect("a built-in names its fields");
+                assert_eq!(named.0.len(), layout.row.instances.len(), "{}", layout.name);
+                for (instance, fields) in layout.row.instances.iter().zip(&named.0) {
+                    let base = VisualConfig::default_for(instance.kind);
+                    let config = base.with_fields(fields, "test");
+                    let value = serde_json::to_value(config).unwrap();
+                    for (key, expected) in fields {
+                        assert_eq!(&value[key], expected, "{} {key}", layout.name);
+                    }
+                }
+            }
         }
 
         #[test]

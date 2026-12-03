@@ -287,7 +287,7 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         // The screen's layout, like the menu's: the mode in use, not the row edited. It
         // applies the built-in Default layout, which is exactly a reset.
         Message::Config(ConfigMessage::ResetLayout) => {
-            return app.edit_row(app.mode_in_use(), RowEdit::Reset);
+            return app.reset_layout();
         }
         // The Layouts page's buttons, which the app carries out.
         Message::Config(ConfigMessage::ApplyLayout(name)) => {
@@ -2795,13 +2795,35 @@ mod instance_tests {
             }
 
             let _ = update(&mut applied, Message::ApplyLayout("Default".to_owned()));
-            let _ = reset.edit_row(RowMode::Window, RowEdit::Reset);
+            let _ = update(&mut reset, Message::Config(ConfigMessage::ResetLayout));
 
             assert_eq!(current_row(&applied), current_row(&reset));
             assert_eq!(
                 applied.settings_handle.borrow().data,
                 reset.settings_handle.borrow().data
             );
+        }
+
+        #[test]
+        fn reset_uses_the_built_in_even_when_shadowed() {
+            use crate::domain::visuals::DEFAULT_ORDER;
+            let (dir, mut app) = app(&four_blocks());
+            // `save` refuses the name, so the file goes straight into the folder.
+            let folder = dir.path().join("layouts");
+            std::fs::create_dir_all(&folder).unwrap();
+            let own = serde_json::to_string_pretty(&two_kinds("Default")).unwrap();
+            std::fs::write(folder.join("Default.json"), own).unwrap();
+            let kinds = |app: &UiApp| {
+                let settings = app.settings_handle.borrow();
+                let row = settings.data.current_row();
+                row.instances.iter().map(|i| i.kind).collect::<Vec<_>>()
+            };
+
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+            assert_eq!(kinds(&app), DEFAULT_ORDER);
+
+            let _ = update(&mut app, Message::ApplyLayout("Default".to_owned()));
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
         }
 
         #[test]
@@ -2840,7 +2862,7 @@ mod instance_tests {
             assert_eq!(bar.monitor, None);
 
             // A monitor chosen in the settings is named.
-            let _ = app.edit_row(RowMode::Bar, RowEdit::Reset);
+            let _ = app.reset_layout();
             app.settings_handle
                 .edit(|s| s.bar.monitor = Some("Desk".to_owned()));
             let _ = update(&mut app, Message::ApplyLayout("Away".to_owned()));
