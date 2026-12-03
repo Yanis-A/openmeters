@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{RowEdit, TOAST_DISPLAY_DURATION, UiApp, windowing::AppWindow};
+use super::{RowEdit, TOAST_DISPLAY_DURATION, UiApp, dice_roll, windowing::AppWindow};
 use crate::ui::config::{ConfigMessage, ConfigTab};
 use crate::ui::outputs::BarOutputEvent;
 use crate::ui::settings::SettingsMessage;
@@ -57,6 +57,12 @@ pub(super) enum Message {
     ConfirmLayoutReplace,
     ConfirmLayoutDelete,
     CancelLayoutConfirm,
+    // A ready-made layout picked at random for the mode in use, and the row the last
+    // layout applied or restored replaced put back.
+    #[cfg_attr(not(test), allow(dead_code, reason = "sent by the menu next"))]
+    RandomLayout,
+    #[cfg_attr(not(test), allow(dead_code, reason = "sent by the menu next"))]
+    RestorePreviousLayout,
     PopOutOrDock(window::Id),
     BarResizeStart,
     BarResizeMove(iced::Point),
@@ -408,6 +414,8 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::ConfirmLayoutReplace => app.confirm_layout_replace(),
         Message::ConfirmLayoutDelete => app.confirm_layout_delete(),
         Message::CancelLayoutConfirm => app.cancel_layout_confirm(),
+        Message::RandomLayout => return app.roll_dice(dice_roll()),
+        Message::RestorePreviousLayout => return app.restore_previous(),
         Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -3113,6 +3121,198 @@ mod instance_tests {
             assert_eq!(app.layouts.find("A").unwrap().layout.row, asked);
         }
 
+        /// Bar mode, 80 px along the top on the default monitor, with a tuned row of four.
+        fn tuned_bar() -> serde_json::Value {
+            serde_json::json!({
+                "bar": {"enabled": true, "height": 80, "alignment": "top"},
+                "visuals": {"bar": {"instances": [
+                    {"id": 1, "kind": "spectrum", "width": 300.0, "config": {"bar_count": 32}},
+                    {"id": 2, "kind": "waveform", "enabled": false},
+                    {"id": 3, "kind": "oscilloscope", "width": 150.0},
+                    {"id": 4, "kind": "spectrogram"},
+                ]}},
+            })
+        }
+
+        /// What a row keeps of a layout: all but the ids and whether a pop-out is open.
+        fn shape(row: &VisualRow) -> Vec<VisualInstance> {
+            let mut row = row.clone();
+            for instance in &mut row.instances {
+                instance.id = InstanceId(0);
+                instance.popout.popped_out = false;
+            }
+            row.instances
+        }
+
+        fn bar_shape(app: &UiApp) -> Vec<VisualInstance> {
+            shape(&app.settings_handle.borrow().data.visuals.bar)
+        }
+
+        fn placement(app: &UiApp) -> (u32, BarAlignment, Option<String>) {
+            let bar = &app.settings_handle.borrow().data.bar;
+            (bar.height.get(), bar.alignment, bar.monitor.clone())
+        }
+
+        fn shown(app: &UiApp, mode: RowMode) -> Option<&str> {
+            app.shown_in(mode).map(LayoutName::as_str)
+        }
+
+        /// One way a layout gets applied.
+        type ApplySource = fn(&mut UiApp);
+
+        #[test]
+        fn restore_previous_undoes_each_apply_source() {
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut sources: Vec<(&str, ApplySource)> = vec![
+                ("the page", |app| {
+                    let apply = ConfigMessage::ApplyLayout("Default mirrored".to_owned());
+                    let _ = update(app, Message::Config(apply));
+                }),
+                ("the dice", |app| {
+                    let _ = update(app, Message::RandomLayout);
+                }),
+                ("reset", |app| {
+                    let _ = update(app, Message::Config(ConfigMessage::ResetLayout));
+                }),
+                ("an own layout", |app| {
+                    let mut layout = two_kinds("Placed");
+                    layout.fits = Fits::Bar;
+                    layout.placement = Some(BarPlacement {
+                        height: BarHeight::must(120),
+                        alignment: BarAlignment::Bottom,
+                        monitor: None,
+                    });
+                    app.layouts.save(&layout).unwrap();
+                    let _ = update(app, Message::ApplyLayout("Placed".to_owned()));
+                    assert_eq!(placement(app), (120, BarAlignment::Bottom, None));
+                }),
+            ];
+            #[cfg(windows)]
+            sources.push(("a handover", |app| {
+                let _ = handover::hand_over(app, "Default mirrored");
+            }));
+
+            for (source, apply) in sources {
+                let (_dir, mut app) = app(&tuned_bar());
+                let start = (bar_shape(&app), placement(&app));
+                assert_eq!(start.1, (80, BarAlignment::Top, None));
+                assert!(!app.can_restore_layout(), "{source}");
+
+                apply(&mut app);
+                assert_ne!(bar_shape(&app), start.0, "{source}");
+                assert!(app.can_restore_layout(), "{source}");
+                let _ = update(&mut app, Message::RestorePreviousLayout);
+
+                assert_eq!(app.mode_in_use(), RowMode::Bar, "{source}");
+                assert_eq!((bar_shape(&app), placement(&app)), start, "{source}");
+            }
+        }
+
+        #[test]
+        fn restoring_twice_toggles() {
+            let (_dir, mut app) = app(&tuned_bar());
+            let _ = update(
+                &mut app,
+                Message::ApplyLayout("Default mirrored".to_owned()),
+            );
+            let mirrored = bar_shape(&app);
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default mirrored"));
+
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+            assert_ne!(bar_shape(&app), mirrored);
+            assert_eq!(shown(&app, RowMode::Bar), None);
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+
+            assert_eq!(bar_shape(&app), mirrored);
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default mirrored"));
+        }
+
+        #[test]
+        fn nothing_to_restore_changes_nothing() {
+            let (_dir, mut app) = app(&tuned_bar());
+            assert!(!app.can_restore_layout());
+            let before = app.settings_handle.writes();
+            let row = current_row(&app);
+
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+
+            assert_eq!(app.settings_handle.writes(), before);
+            assert_eq!(current_row(&app), row);
+        }
+
+        #[test]
+        fn restore_never_switches_mode() {
+            use crate::persistence::layouts::ApplyTarget;
+            let (_dir, mut app) = app(&four_blocks());
+            assert_eq!(app.mode_in_use(), RowMode::Window);
+            let bar_before = (bar_shape(&app), placement(&app));
+            let mut layout = two_kinds("Bar only");
+            layout.fits = Fits::Bar;
+            layout.placement = Some(BarPlacement {
+                height: BarHeight::must(120),
+                alignment: BarAlignment::Top,
+                monitor: None,
+            });
+            assert_ne!(bar_before.1, (120, BarAlignment::Top, None));
+
+            let edit = RowEdit::Apply(Box::new(layout), ApplyTarget::Launch);
+            let _ = app.edit_row(RowMode::Window, edit);
+            assert_eq!(app.mode_in_use(), RowMode::Bar);
+            app.settings_handle.edit(|s| s.bar.enabled = false);
+            let window_row = app.settings_handle.borrow().data.visuals.window.clone();
+
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+
+            assert_eq!(app.mode_in_use(), RowMode::Window);
+            assert_eq!((bar_shape(&app), placement(&app)), bar_before);
+            assert_eq!(app.settings_handle.borrow().data.visuals.window, window_row);
+        }
+
+        #[test]
+        fn the_shown_layout_is_forgotten_by_any_other_edit() {
+            use crate::persistence::settings::SpectrumSettings;
+            let (_dir, mut app) = app(&tuned_bar());
+            assert_eq!(shown(&app, RowMode::Bar), None);
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default"));
+            assert_eq!(shown(&app, RowMode::Window), None);
+
+            let first = InstanceId(row_ids(&app)[0]);
+            let remove = VisualsMessage::RemoveRequested(first);
+            let _ = update(&mut app, Message::Visuals(remove));
+            assert_eq!(shown(&app, RowMode::Bar), None);
+
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default"));
+            app.settings_handle.edit(|s| {
+                let spectrum = (s.visuals.bar.instances.iter_mut())
+                    .find(|i| i.kind == VisualKind::Spectrum)
+                    .unwrap();
+                spectrum.config = VisualConfig::Spectrum(SpectrumSettings {
+                    bar_count: 7,
+                    ..Default::default()
+                });
+            });
+            assert_eq!(shown(&app, RowMode::Bar), None);
+        }
+
+        #[test]
+        fn the_dice_alternates_between_the_starter_built_ins() {
+            let (_dir, mut app) = app(&tuned_bar());
+            app.layouts.save(&two_kinds("Mine")).unwrap();
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+
+            let mut names = Vec::new();
+            for roll in 0..6 {
+                let _ = app.roll_dice(roll);
+                names.push(shown(&app, RowMode::Bar).unwrap().to_owned());
+                assert_ne!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            }
+
+            let expected = ["Default mirrored", "Default"].repeat(3);
+            assert_eq!(names, expected);
+        }
+
         // A launch with `--layout` handing its layout over to this instance.
         #[cfg(windows)]
         mod handover {
@@ -3143,7 +3343,7 @@ mod instance_tests {
                 (dir, app)
             }
 
-            fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
+            pub(super) fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
                 let handover = Handover {
                     layout: layout.to_owned(),
                     event: EVENT.to_owned(),

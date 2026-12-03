@@ -237,8 +237,8 @@ pub fn apply_outcome(
         (ApplyTarget::Launch, Fits::Window) => false,
         (ApplyTarget::Launch, Fits::Both) | (ApplyTarget::InUse, _) => bar_in_use,
     };
-    let monitor = (layout.placement.as_ref()).and_then(|placement| placement.monitor.as_ref());
-    let absent = in_bar && monitor.is_some_and(|name| !connected.contains(name));
+    let placement = layout.placement.as_ref();
+    let absent = in_bar && placement.is_some_and(|placement| monitor_absent(placement, connected));
     let mode = if in_bar {
         RowMode::Bar
     } else {
@@ -272,15 +272,93 @@ pub fn apply_layout(
     if mode == RowMode::Bar
         && let Some(placement) = &layout.placement
     {
-        let bar = &mut settings.bar;
-        bar.height = placement.height;
-        bar.alignment = placement.alignment;
-        // An absent monitor leaves the bar on the settings' own.
-        if applied == Applied::Done {
-            bar.monitor.clone_from(&placement.monitor);
-        }
+        let placed = place_bar(&mut settings.bar, placement, connected);
+        debug_assert_eq!(placed, applied, "apply_outcome foretells the placing");
     }
     (mode, applied)
+}
+
+/// Whether `placement` names a monitor that is not connected.
+fn monitor_absent(placement: &BarPlacement, connected: &[String]) -> bool {
+    (placement.monitor.as_ref()).is_some_and(|name| !connected.contains(name))
+}
+
+/// Gives the bar `placement`'s height and edge, and its monitor when that one is
+/// connected: an absent monitor leaves the bar on the settings' own.
+fn place_bar(bar: &mut BarSettings, placement: &BarPlacement, connected: &[String]) -> Applied {
+    bar.height = placement.height;
+    bar.alignment = placement.alignment;
+    if monitor_absent(placement, connected) {
+        return Applied::MonitorAbsent;
+    }
+    bar.monitor.clone_from(&placement.monitor);
+    Applied::Done
+}
+
+/// The row of one mode as it was, with the bar's placement for the bar: what a layout
+/// replaced, which "Restore previous layout" puts back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowSnapshot {
+    pub mode: RowMode,
+    pub row: VisualRow,
+    pub placement: Option<BarPlacement>,
+}
+
+impl RowSnapshot {
+    /// The row of `mode` in `settings`, with the bar's height, edge and monitor when `mode`
+    /// is the bar.
+    pub fn take(settings: &UiSettings, mode: RowMode) -> Self {
+        let placement = (mode == RowMode::Bar).then(|| {
+            let bar = &settings.bar;
+            BarPlacement {
+                height: bar.height,
+                alignment: bar.alignment,
+                monitor: bar.monitor.clone(),
+            }
+        });
+        Self {
+            mode,
+            row: settings.visuals.row(mode).clone(),
+            placement,
+        }
+    }
+
+    /// Puts the row back as a layout is applied: fresh ids, docked, and the instances that
+    /// leave feed `last_settings`. For the bar, its placement too, a monitor that is not
+    /// in `connected` left as [`apply_layout`] leaves it. Whether the bar is on stays as it
+    /// is: a restore never switches modes.
+    pub fn restore(&self, settings: &mut UiSettings, connected: &[String]) -> Applied {
+        settings.visuals.install_row(self.mode, &self.row);
+        match (self.mode, &self.placement) {
+            (RowMode::Bar, Some(placement)) => place_bar(&mut settings.bar, placement, connected),
+            _ => Applied::Done,
+        }
+    }
+}
+
+/// The dice's pick among `entries` for the row of `mode`: a built-in that suits `mode`,
+/// other than the one `shown` names unless it is the only one; the user's own layouts
+/// never. `roll` chooses among them, in list order. `None` when no built-in suits `mode`.
+pub fn dice<'a>(
+    entries: &'a [LayoutEntry],
+    mode: RowMode,
+    shown: Option<&LayoutName>,
+    roll: u64,
+) -> Option<&'a LayoutEntry> {
+    let fitting: Vec<_> = (entries.iter())
+        .filter(|entry| entry.source == LayoutSource::BuiltIn && entry.layout.fits.suits(mode))
+        .collect();
+    let shown = shown.map(LayoutName::key);
+    let others: Vec<_> = (fitting.iter().copied())
+        .filter(|entry| Some(entry.layout.name.key()) != shown)
+        .collect();
+    let candidates = if others.is_empty() { fitting } else { others };
+    if candidates.is_empty() {
+        return None;
+    }
+    // Less than the count, so it fits a usize.
+    let at = (roll % candidates.len() as u64) as usize;
+    Some(candidates[at])
 }
 
 /// Where a layout comes from: the program, or one of the user's files.
@@ -1461,7 +1539,6 @@ mod tests {
                     template_popout,
                 ),
             ];
-            // For case 2, the hidden stereometer is the only one: fix the setup above.
             for (case, instances, last, inherited, popout) in cases {
                 let mut settings = window_mode();
                 settings.visuals.window.instances = instances;
@@ -1575,6 +1652,122 @@ mod tests {
 
             assert_eq!(snapshot(), before);
             assert_eq!(files_in(dir.path()), std::slice::from_ref(&store.dir));
+        }
+
+        fn placement_of(settings: &UiSettings) -> (BarHeight, BarAlignment, Option<String>) {
+            let bar = &settings.bar;
+            (bar.height, bar.alignment, bar.monitor.clone())
+        }
+
+        #[test]
+        fn a_snapshot_restores_row_and_placement() {
+            let mut settings = bar_mode();
+            settings.bar.monitor = Some("A".to_owned());
+            let row = &mut settings.visuals.bar;
+            row.instances.reverse();
+            row.instances[0].width = WidthBasis::new(250.0);
+            row.instances[1].enabled = false;
+            let row_before = shape(&settings.visuals.bar);
+            let placed_before = placement_of(&settings);
+            let snapshot = RowSnapshot::take(&settings, RowMode::Bar);
+            assert_eq!(snapshot.mode, RowMode::Bar);
+            let window = RowSnapshot::take(&settings, RowMode::Window);
+            assert_eq!(window.placement, None);
+
+            let layout = bar_layout("Reel EDM");
+            let monitors = connected(&["A", "F24G3xTF"]);
+            apply_layout(&mut settings, &layout, ApplyTarget::InUse, &monitors);
+            assert_ne!(placement_of(&settings), placed_before);
+            assert_ne!(shape(&settings.visuals.bar), row_before);
+            settings.bar.enabled = false;
+            let window_row = settings.visuals.window.clone();
+
+            let restored = snapshot.restore(&mut settings, &monitors);
+
+            assert_eq!(restored, Applied::Done);
+            assert_eq!(shape(&settings.visuals.bar), row_before);
+            assert_eq!(placement_of(&settings), placed_before);
+            assert!(!settings.bar.enabled, "the switch is not the snapshot's");
+            assert_eq!(settings.visuals.window, window_row);
+
+            // The saved monitor gone: the bar stays on the settings' own.
+            settings.bar.enabled = true;
+            apply_layout(&mut settings, &layout, ApplyTarget::InUse, &monitors);
+            let elsewhere = connected(&["F24G3xTF"]);
+            let restored = snapshot.restore(&mut settings, &elsewhere);
+            assert_eq!(restored, Applied::MonitorAbsent);
+            assert_eq!(settings.bar.monitor.as_deref(), Some("F24G3xTF"));
+            let (height, alignment, _) = placed_before;
+            assert_eq!(settings.bar.height, height);
+            assert_eq!(settings.bar.alignment, alignment);
+            assert_eq!(shape(&settings.visuals.bar), row_before);
+            assert!(settings.bar.enabled);
+        }
+    }
+
+    mod dice {
+        use super::*;
+
+        fn entry(name: &str, fits: Fits, source: LayoutSource) -> LayoutEntry {
+            let layout = Layout {
+                fits,
+                ..bar_layout(name)
+            };
+            LayoutEntry { layout, source }
+        }
+
+        fn built_in(name: &str, fits: Fits) -> LayoutEntry {
+            entry(name, fits, LayoutSource::BuiltIn)
+        }
+
+        fn picked(
+            entries: &[LayoutEntry],
+            mode: RowMode,
+            shown: Option<&str>,
+            roll: u64,
+        ) -> Option<String> {
+            let shown = shown.map(|name| LayoutName::new(name).unwrap());
+            let entry = super::super::dice(entries, mode, shown.as_ref(), roll)?;
+            Some(entry.layout.name.to_string())
+        }
+
+        #[test]
+        fn the_dice_picks_a_fitting_built_in_never_the_one_shown() {
+            let own = LayoutSource::Own(PathBuf::from("d.json"));
+            let entries = [
+                built_in("A", Fits::Both),
+                built_in("B", Fits::Bar),
+                built_in("C", Fits::Window),
+                entry("D", Fits::Both, own),
+            ];
+            for roll in 0..10 {
+                let got = picked(&entries, RowMode::Bar, Some(" a "), roll);
+                assert_eq!(got.as_deref(), Some("B"), "{roll}");
+            }
+            let first = picked(&entries, RowMode::Bar, None, 0);
+            let second = picked(&entries, RowMode::Bar, None, 1);
+            assert_eq!(first.as_deref(), Some("A"));
+            assert_eq!(second.as_deref(), Some("B"));
+            for roll in 0..10 {
+                for shown in [None, Some("A"), Some("B"), Some("D")] {
+                    for mode in [RowMode::Bar, RowMode::Window] {
+                        let got = picked(&entries, mode, shown, roll);
+                        assert_ne!(got.as_deref(), Some("D"));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_dice_with_one_fitting_built_in_applies_it() {
+            let entries = [built_in("A", Fits::Bar), built_in("C", Fits::Window)];
+            let got = picked(&entries, RowMode::Bar, Some("A"), 7);
+            assert_eq!(got.as_deref(), Some("A"));
+
+            let own = LayoutSource::Own(PathBuf::from("d.json"));
+            let entries = [built_in("C", Fits::Window), entry("D", Fits::Both, own)];
+            assert_eq!(picked(&entries, RowMode::Bar, None, 0), None);
+            assert_eq!(picked(&[], RowMode::Window, None, 3), None);
         }
     }
 }

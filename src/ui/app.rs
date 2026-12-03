@@ -28,7 +28,8 @@ use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::layouts::{
     Applied, ApplyTarget, BarPlacement, Fits, Layout, LayoutEntry, LayoutError, LayoutName,
-    LayoutSource, LayoutStore, apply_layout, default_layout, is_reserved, monitor_absent_note,
+    LayoutSource, LayoutStore, RowSnapshot, apply_layout, apply_outcome, default_layout, dice,
+    is_reserved, monitor_absent_note,
 };
 use crate::persistence::settings::{
     BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
@@ -91,6 +92,31 @@ enum RowEdit {
     Apply(Box<Layout>, ApplyTarget),
     /// The layout of a row as it was before a layout change, put back by an undo.
     Restore(VisualRow),
+    /// What the last layout applied or restored replaced, put back by "Restore previous
+    /// layout" in the row of its own mode.
+    RestorePrevious(Box<PreviousLayout>),
+}
+
+/// What the last layout applied or restored replaced, and the layout that row showed.
+#[derive(Debug, Clone, PartialEq)]
+struct PreviousLayout {
+    snapshot: RowSnapshot,
+    shown: Option<LayoutName>,
+}
+
+/// The layout last applied or restored, the mode whose row it went to, and that row as it
+/// left it: the layout shows as long as the row is still that.
+#[derive(Debug, Clone, PartialEq)]
+struct ShownLayout {
+    name: LayoutName,
+    mode: RowMode,
+    row: VisualRow,
+}
+
+/// A fresh roll for the dice.
+fn dice_roll() -> u64 {
+    use std::hash::BuildHasher;
+    std::hash::RandomState::new().hash_one(Instant::now())
 }
 
 /// A layout action on the Layouts page that waits for the user's yes.
@@ -280,6 +306,10 @@ struct UiApp {
     layouts: LayoutStore,
     // A replace or a delete of a layout waiting for the user's yes.
     layout_confirm: Option<LayoutConfirm>,
+    // What the last layout applied or restored replaced, for "Restore previous layout".
+    previous_layout: Option<PreviousLayout>,
+    // The layout last applied or restored, while its row stays as it left it.
+    shown_layout: Option<ShownLayout>,
     held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
     // The right-click menu's window and what it shows (Windows).
     #[cfg(windows)]
@@ -352,6 +382,8 @@ impl UiApp {
             layout_history: Vec::new(),
             layouts,
             layout_confirm: None,
+            previous_layout: None,
+            shown_layout: None,
             held_shortcut: None,
             #[cfg(windows)]
             menu: None,
@@ -513,24 +545,26 @@ impl UiApp {
 
     /// The one path every edit of a row takes: a drop, a resize, a duplicate, a removal, an
     /// addition, a switch shown or hidden, a layout applied (a reset is the built-in Default
-    /// applied) or an undo. It writes
-    /// the settings once; when `mode` is the mode in use the change reaches the visuals and
-    /// the windows like any settings change, and the other row's leaves the screen alone. A
-    /// layout applies to the row `apply_layout` picks instead of `mode`'s. A refused edit
-    /// changes nothing and says why. Only a copy opens its page; a new visual starts from
-    /// known settings. In layout mode a layout change that took effect is remembered for
-    /// [`UiApp::undo_layout`].
+    /// applied), the previous layout restored or an undo. It writes the settings once; when
+    /// `mode` is the mode in use the change reaches the visuals and the windows like any
+    /// settings change, and the other row's leaves the screen alone. A layout applies to
+    /// the row `apply_layout` picks instead of `mode`'s. A refused edit changes nothing and
+    /// says why. Only a copy opens its page; a new visual starts from known settings. In
+    /// layout mode a layout change that took effect is remembered for
+    /// [`UiApp::undo_layout`]. A layout applied or restored remembers the row it replaced,
+    /// for [`UiApp::restore_previous`], and shows as the layout of its row.
     fn edit_row(&mut self, mode: RowMode, edit: RowEdit) -> Task<Message> {
         let page = &self.visuals_page;
         let mut before = self.settings_handle.borrow().data.visuals.row(mode).clone();
         // An undo is no change to undo, and an undo leaves switches as they are.
         let layout_change = !matches!(edit, RowEdit::Restore(_) | RowEdit::SetEnabled(..));
         let connected = match edit {
-            RowEdit::Apply(..) => connected_monitors(),
+            RowEdit::Apply(..) | RowEdit::RestorePrevious(_) => connected_monitors(),
             _ => Vec::new(),
         };
-        // A layout replaces the row of the mode it picks, which a launch may switch to.
-        let mut replaced = None;
+        // A layout replaces the row of the mode it picks, which a launch may switch to: the
+        // row as it was, and the layout that row shows once replaced, if any.
+        let mut replaced: Option<(RowSnapshot, Option<LayoutName>)> = None;
         let mut applied = Applied::Done;
         let mut outcome = Ok(None);
         self.settings_handle.edit(|s| {
@@ -562,11 +596,17 @@ impl UiApp {
                     s.visuals.set_enabled(mode, id, enabled).map(|()| None)
                 }
                 RowEdit::Apply(layout, target) => {
-                    let rows = [RowMode::Window, RowMode::Bar].map(|m| s.visuals.row(m).clone());
-                    let (to, result) = apply_layout(s, &layout, target, &connected);
-                    let [window, bar] = rows;
-                    replaced = Some((to, if to == RowMode::Bar { bar } else { window }));
-                    applied = result;
+                    let (to, _) = apply_outcome(&layout, s.bar.enabled, target, &connected);
+                    let snapshot = RowSnapshot::take(s, to);
+                    (_, applied) = apply_layout(s, &layout, target, &connected);
+                    replaced = Some((snapshot, Some(layout.name)));
+                    Ok(None)
+                }
+                RowEdit::RestorePrevious(previous) => {
+                    let PreviousLayout { snapshot, shown } = *previous;
+                    let replacing = RowSnapshot::take(s, snapshot.mode);
+                    applied = snapshot.restore(s, &connected);
+                    replaced = Some((replacing, shown));
                     Ok(None)
                 }
                 RowEdit::Restore(stored) => {
@@ -577,8 +617,10 @@ impl UiApp {
             };
         });
         let mode = match replaced {
-            Some((to, row)) => {
-                before = row;
+            Some((snapshot, name)) => {
+                let to = snapshot.mode;
+                before = snapshot.row.clone();
+                self.remember_replaced(snapshot, name);
                 to
             }
             None => mode,
@@ -699,6 +741,65 @@ impl UiApp {
     fn reset_layout(&mut self) -> Task<Message> {
         let mode = self.mode_in_use();
         let edit = RowEdit::Apply(Box::new(default_layout()), ApplyTarget::InUse);
+        self.edit_row(mode, edit)
+    }
+
+    /// After a layout applied or restored: `snapshot` is the row it replaced, kept for
+    /// "Restore previous layout" with the name of the layout that row showed, and `name`
+    /// the layout the row of `snapshot.mode` shows now, if any.
+    fn remember_replaced(&mut self, snapshot: RowSnapshot, name: Option<LayoutName>) {
+        let shown = (self.shown_layout.take())
+            .filter(|shown| shown.mode == snapshot.mode && shown.row == snapshot.row)
+            .map(|shown| shown.name);
+        let mode = snapshot.mode;
+        let row = self.settings_handle.borrow().data.visuals.row(mode).clone();
+        self.shown_layout = name.map(|name| ShownLayout { name, mode, row });
+        self.previous_layout = Some(PreviousLayout { snapshot, shown });
+    }
+
+    /// The layout the row of `mode` shows: the one last applied or restored there, as long
+    /// as the row is still as it left it. Any other edit of the row forgets it, and so does
+    /// a restart.
+    fn shown_in(&self, mode: RowMode) -> Option<&LayoutName> {
+        let shown = self
+            .shown_layout
+            .as_ref()
+            .filter(|shown| shown.mode == mode)?;
+        let unchanged = self.settings_handle.borrow().data.visuals.row(mode) == &shown.row;
+        unchanged.then_some(&shown.name)
+    }
+
+    /// Whether "Restore previous layout" has a row to put back.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the menu calls it next"))]
+    fn can_restore_layout(&self) -> bool {
+        self.previous_layout.is_some()
+    }
+
+    /// "Restore previous layout": puts back the row the last layout applied or restored
+    /// replaced, in its own mode, without switching modes; restoring again goes back. With
+    /// nothing to restore nothing happens.
+    fn restore_previous(&mut self) -> Task<Message> {
+        let Some(previous) = self.previous_layout.take() else {
+            return Task::none();
+        };
+        let mode = previous.snapshot.mode;
+        self.edit_row(mode, RowEdit::RestorePrevious(Box::new(previous)))
+    }
+
+    /// "Random layout": a ready-made layout that suits the mode in use, other than the one
+    /// it shows, applied to it; `roll` picks it.
+    fn roll_dice(&mut self, roll: u64) -> Task<Message> {
+        let mode = self.mode_in_use();
+        let entries = self.layouts.list();
+        let Some(entry) = dice(&entries, mode, self.shown_in(mode), roll) else {
+            let row = match mode {
+                RowMode::Bar => "the bar",
+                RowMode::Window => "the window",
+            };
+            self.show_note(format!("no ready-made layout fits {row}"));
+            return Task::none();
+        };
+        let edit = RowEdit::Apply(Box::new(entry.layout.clone()), ApplyTarget::InUse);
         self.edit_row(mode, edit)
     }
 
