@@ -136,10 +136,26 @@ enum Line {
     Separator,
 }
 
+/// The Layouts page: Back, the tools that act on layouts, then the groups.
 fn layouts_lines(state: &MenuState) -> Vec<Line> {
-    use Line::{Item, Separator};
+    use Line::{Greyed, Item, Separator};
+    use MenuChoice::*;
     let mut lines = vec![
-        Item(MenuChoice::Back, "‹ Back".into(), Mark::None, ""),
+        Item(Back, "‹ Back".into(), Mark::None, ""),
+        Separator,
+        Item(RandomLayout, "Random layout".into(), Mark::None, ""),
+        if state.can_restore {
+            Item(
+                RestorePrevious,
+                "Restore previous layout".into(),
+                Mark::None,
+                "",
+            )
+        } else {
+            Greyed("Restore previous layout".into())
+        },
+        Item(ResetLayout, "Reset layout".into(), Mark::None, ""),
+        Item(SaveLayout, "Save current layout as…".into(), Mark::None, ""),
         Separator,
     ];
     for (group, names) in &state.layouts {
@@ -166,7 +182,7 @@ fn layouts_lines(state: &MenuState) -> Vec<Line> {
 }
 
 fn lines(state: &MenuState) -> Vec<Line> {
-    use Line::{Greyed, Item, Separator};
+    use Line::{Item, Separator};
     use MenuChoice::*;
     if state.page == MenuPage::Layouts {
         return layouts_lines(state);
@@ -224,19 +240,6 @@ fn lines(state: &MenuState) -> Vec<Line> {
         Item(PopOut, format!("{pop} {visual}"), Mark::None, "Ctrl+Space"),
         Item(EditLayout, edit.into(), Mark::None, "Ctrl+L"),
         Item(LayoutsPage, "Layouts ›".into(), Mark::None, ""),
-        Item(RandomLayout, "Random layout".into(), Mark::None, ""),
-        if state.can_restore {
-            Item(
-                RestorePrevious,
-                "Restore previous layout".into(),
-                Mark::None,
-                "",
-            )
-        } else {
-            Greyed("Restore previous layout".into())
-        },
-        Item(ResetLayout, "Reset layout".into(), Mark::None, ""),
-        Item(SaveLayout, "Save current layout as…".into(), Mark::None, ""),
         Separator,
         Item(Shortcuts, "Shortcuts and gestures…".into(), Mark::None, ""),
         Separator,
@@ -598,7 +601,7 @@ mod tests {
             "Duplicate",
             "Remove",
             "Add a visual",
-            "Save current layout as…",
+            "Layouts ›",
         ] {
             assert!(
                 labels.iter().any(|(_, l)| l == label),
@@ -646,29 +649,40 @@ mod tests {
     }
 
     #[test]
-    fn the_layout_entries_come_in_order() {
-        let with = state(false);
-        let labels: Vec<_> = entries(&with).into_iter().map(|(_, l)| l).collect();
-        let order = [
-            "Edit layout",
-            "Layouts ›",
+    fn the_layout_tools_live_on_the_layouts_page() {
+        const TOOLS: [&str; 4] = [
             "Random layout",
             "Restore previous layout",
             "Reset layout",
             "Save current layout as…",
         ];
-        let at = |label: &str| labels.iter().position(|l| l == label).expect(label);
-        let positions: Vec<_> = order.iter().map(|l| at(l)).collect();
-        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{labels:?}");
-        assert!(greyed(&with).is_empty());
+        let labels = |state: &MenuState| -> Vec<String> {
+            entries(state).into_iter().map(|(_, l)| l).collect()
+        };
+        // The main page keeps Edit layout and the way to the page, nothing more.
+        let main = labels(&state(false));
+        let at = |label: &str| main.iter().position(|l| l == label).expect(label);
+        assert_eq!(at("Edit layout") + 1, at("Layouts ›"), "{main:?}");
+        for tool in TOOLS {
+            assert!(!main.iter().any(|l| l == tool), "{tool}: {main:?}");
+        }
 
-        let without = MenuState {
-            can_restore: false,
+        // The page: Back, the tools in order, then the groups.
+        let page = |can_restore| MenuState {
+            page: MenuPage::Layouts,
+            can_restore,
             ..state(false)
         };
-        let labels: Vec<_> = entries(&without).into_iter().map(|(_, l)| l).collect();
-        assert!(!labels.iter().any(|l| l == "Restore previous layout"));
-        assert_eq!(greyed(&without), ["Restore previous layout"]);
+        let with = page(true);
+        assert_eq!(
+            labels(&with)[..5],
+            ["‹ Back", TOOLS[0], TOOLS[1], TOOLS[2], TOOLS[3]]
+        );
+        assert!(greyed(&with).is_empty());
+
+        let without = page(false);
+        assert!(!labels(&without).iter().any(|l| l == TOOLS[1]));
+        assert_eq!(greyed(&without), [TOOLS[1]]);
         assert_eq!(size(&without), size(&with));
     }
 
@@ -692,6 +706,10 @@ mod tests {
             choices(&open),
             [
                 MenuChoice::Back,
+                MenuChoice::RandomLayout,
+                MenuChoice::RestorePrevious,
+                MenuChoice::ResetLayout,
+                MenuChoice::SaveLayout,
                 MenuChoice::LayoutGroup(LayoutGroup::Mine),
                 MenuChoice::LayoutGroup(overview),
                 MenuChoice::ApplyLayout("Default".into()),
@@ -700,9 +718,9 @@ mod tests {
         );
         let labels: Vec<_> = entries(&open).into_iter().map(|(_, l)| l).collect();
         assert_eq!(labels[0], "‹ Back");
-        assert_eq!(labels[1], "My layouts");
+        assert_eq!(labels[5], "My layouts");
         let closed = page(None);
-        assert_eq!(choices(&closed).len(), 3);
+        assert_eq!(choices(&closed).len(), 7);
         assert_eq!(size(&open).height - size(&closed).height, 2.0 * ROW_HEIGHT);
         // A flipped menu keeps its rows top-down.
         let flipped = MenuState {

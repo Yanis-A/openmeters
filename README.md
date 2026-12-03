@@ -63,8 +63,9 @@ On top of OpenMeters:
   its strip back if Explorer restarts.
 - **A right-click menu** with every action and its shortcut, opened at
   the pointer: the visual's settings, settings, bar mode, always on top,
-  pause, pop out, the layouts (a page of them, a random one, the
-  previous one back), reset layout, shortcuts, quit.
+  pause, pop out, edit layout, the Layouts page (ready-made and saved
+  layouts, a random one, the previous one back, reset, save), shortcuts,
+  quit.
 - **Alt + drag** moves or resizes borderless windows; **Always on top**
   keeps the meters above other windows.
 - **One settings window** with a sidebar (General, Audio, Bar,
@@ -169,7 +170,7 @@ lists every shortcut and mouse gesture.
 
 | Shortcut | Action |
 | --- | --- |
-| right click on a visual | Open the menu: the visual's settings, settings, bar mode, always on top, pause, pop out, the layouts (a page of them, a random one, the previous one back), reset layout, quit. |
+| right click on a visual | Open the menu: the visual's settings, settings, bar mode, always on top, pause, pop out, edit layout, the Layouts page (layouts, random, previous, reset, save), shortcuts, quit. |
 | `ctrl+shift+h` | Open or close the settings; while they are open, drag visuals to rearrange them. |
 | `p` | Pause or resume the meters. |
 | `ctrl+space` | Pop out the hovered visual, or dock the focused pop-out. |
@@ -202,7 +203,9 @@ A layout is a row of visuals saved by name. A layout saved from the bar
 also keeps the bar's height, edge and monitor. Ready-made layouts come
 with Sightline; your own are the ones you save.
 
-- **Layouts ›** in the right-click menu opens a page of layouts in
+- **Layouts ›** in the right-click menu opens a page with the layout
+  tools at the top (**Random layout**, **Restore previous layout**,
+  **Reset layout**, **Save current layout as…**), then the layouts in
   groups, one group open at a time. It lists only the layouts that fit
   the mode in use.
 - **Random layout** applies a ready-made layout that fits the mode in
