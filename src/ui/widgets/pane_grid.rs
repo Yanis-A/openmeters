@@ -2992,7 +2992,8 @@ mod tests {
 
         const HEIGHT: f32 = 100.0;
         const SCREEN: f32 = 1920.0;
-        /// What a bar in layout mode leaves at its right end for its chips.
+        /// What a bar in layout mode used to leave at its right end for its chips, before
+        /// they lay over the row: layouts saved then carry bases from that shorter row.
         const CHIPS: f32 = 99.0;
 
         /// The row's shown blocks as the bar lays them out, `height` tall.
@@ -3078,7 +3079,7 @@ mod tests {
             assert_eq!(again, widths);
             assert!((middle(&again) - 960.0).abs() <= 0.01, "{again:?}");
 
-            // Bases published by a drag in layout mode, where the row is short of the screen.
+            // Bases published by a drag in layout mode when the row was short of the screen.
             let dragged = bar_row(&solve(&row, SCREEN - CHIPS));
             let installed = round_trip(&store, &dragged);
             assert_eq!(solve(&installed, SCREEN), solve(&dragged, SCREEN));

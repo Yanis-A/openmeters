@@ -972,9 +972,11 @@ impl UiApp {
     }
 
     /// Layout mode's chips: the kinds when listed, "+ Add" and "Done". Bottom right, over
-    /// the last block, clear of the blocks' title strips along the top, so the row keeps
-    /// the width it has once layout mode ends. A bar gets small chips, clear of its resize
-    /// handle (see `bar_chips_inset`).
+    /// the last block, so the row keeps the width it has once layout mode ends. A bar gets
+    /// small chips, clear of its resize handle (see `bar_chips_inset`). From 48 px up they
+    /// stay below the blocks' title strips; a lower bar has no room for both, and a narrow
+    /// last block may lose its small buttons under them, which its right-click menu
+    /// repeats (duplicate, settings, remove).
     fn layout_chips(&self) -> Option<Element<'_, Message>> {
         if !self.layout_mode {
             return None;
