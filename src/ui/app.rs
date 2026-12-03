@@ -35,7 +35,7 @@ use crate::persistence::settings::{
     BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
     WidthBasis, clamp_bar_height,
 };
-use crate::ui::config::ConfigPage;
+use crate::ui::config::{ConfigPage, MonitorWidth};
 use crate::ui::outputs::BarOutputs;
 use crate::ui::settings::ActiveSettings;
 use crate::ui::theme;
@@ -133,6 +133,15 @@ enum LayoutConfirm {
 pub(crate) fn connected_monitors() -> Vec<String> {
     #[cfg(windows)]
     return monitors::connected_names();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// The connected monitors' names and widths, for the Layouts page's sketches; none are
+/// known outside Windows.
+fn connected_monitor_widths() -> Vec<MonitorWidth> {
+    #[cfg(windows)]
+    return monitors::widths();
     #[cfg(not(windows))]
     Vec::new()
 }
@@ -872,9 +881,11 @@ impl UiApp {
         self.refresh_layouts();
     }
 
-    /// Reads the layouts again for the Layouts page.
+    /// Reads the layouts again for the Layouts page, with the monitors its sketches are
+    /// drawn for.
     fn refresh_layouts(&mut self) {
-        self.config_page.set_layouts(self.layouts.list());
+        let monitors = connected_monitor_widths();
+        self.config_page.set_layouts(self.layouts.list(), monitors);
     }
 
     /// The pending replace or delete, as the Layouts page asks it.

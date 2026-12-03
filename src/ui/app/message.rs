@@ -59,9 +59,7 @@ pub(super) enum Message {
     CancelLayoutConfirm,
     // A ready-made layout picked at random for the mode in use, and the row the last
     // layout applied or restored replaced put back.
-    #[cfg_attr(not(test), allow(dead_code, reason = "sent by the menu next"))]
     RandomLayout,
-    #[cfg_attr(not(test), allow(dead_code, reason = "sent by the menu next"))]
     RestorePreviousLayout,
     PopOutOrDock(window::Id),
     BarResizeStart,
@@ -319,6 +317,12 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::Config(ConfigMessage::CancelLayoutConfirm) => {
             return handle(app, Message::CancelLayoutConfirm);
         }
+        Message::Config(ConfigMessage::RandomLayout) => {
+            return handle(app, Message::RandomLayout);
+        }
+        Message::Config(ConfigMessage::RestorePreviousLayout) => {
+            return handle(app, Message::RestorePreviousLayout);
+        }
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(id)) => {
             #[cfg(windows)]
@@ -559,7 +563,8 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                 }
                 None => {
                     let prompt = app.layout_prompt();
-                    let page = app.config_page.page(bar_outputs, prompt);
+                    let can_restore = app.can_restore_layout();
+                    let page = app.config_page.page(bar_outputs, prompt, can_restore);
                     page.map(Message::Config)
                 }
             };
@@ -3347,6 +3352,21 @@ mod instance_tests {
 
             assert_eq!(bar_shape(&app), mirrored);
             assert_eq!(shown(&app, RowMode::Bar), Some("Default mirrored"));
+        }
+
+        #[test]
+        fn the_page_buttons_roll_and_restore() {
+            let (_dir, mut app) = app(&tuned_bar());
+            let start = (bar_shape(&app), placement(&app));
+            assert_eq!(shown(&app, RowMode::Bar), None);
+
+            let _ = update(&mut app, Message::Config(ConfigMessage::RandomLayout));
+            assert!(app.shown_in(RowMode::Bar).is_some());
+            assert_ne!(bar_shape(&app), start.0);
+
+            let restore = ConfigMessage::RestorePreviousLayout;
+            let _ = update(&mut app, Message::Config(restore));
+            assert_eq!((bar_shape(&app), placement(&app)), start);
         }
 
         #[test]

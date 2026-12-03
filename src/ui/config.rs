@@ -4,24 +4,25 @@
 use crate::domain::routing::{CaptureMode, StreamIdentity};
 use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::infra::capture::{CaptureControl, CaptureView};
-use crate::persistence::layouts::{Fits, LayoutEntry, LayoutName, LayoutSource};
+use crate::persistence::layouts::{Fits, LayoutEntry, LayoutName, LayoutSource, grouped};
 use crate::persistence::settings::{
     BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName, ThemeRecipe, ThemeStyle,
-    VisualFrameRate, VisualRow, clamp_bar_height,
+    UiSettings, VisualFrameRate, VisualRow, clamp_bar_height,
 };
 use crate::ui::outputs::{BarMonitorOption, BarOutputs};
 use crate::ui::theme;
+use crate::ui::visuals::{schematic_blocks, short_label};
 use crate::ui::widgets::palette_editor::{PaletteChange, PaletteEditor, PaletteEvent};
 use crate::ui::widgets::scroll_glow::{ScrollEvent, ScrollGlow};
 use crate::ui::widgets::{
     Disclosure, SliderRange, action_button, card, chip, page_body, pick, split, toggle,
 };
 use iced::alignment::Vertical;
-use iced::widget::text::IntoFragment;
+use iced::widget::text::{IntoFragment, Wrapping};
 use iced::widget::{
     Column, Space, Text, button, column, container, pick_list, row, text, text_input,
 };
-use iced::{Color, Element, Length};
+use iced::{Color, Element, Length, Size};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -54,12 +55,73 @@ fn page_entries(has_bar: bool) -> Vec<(&'static str, ConfigTab)> {
     entries
 }
 
-/// The layouts as the page lists them: those that fit `mode` first, otherwise in the
-/// store's order.
-fn layouts_in_order(entries: &[LayoutEntry], mode: RowMode) -> Vec<&LayoutEntry> {
-    let mut ordered: Vec<_> = entries.iter().collect();
-    ordered.sort_by_key(|entry| !entry.layout.fits.suits(mode));
-    ordered
+/// A connected monitor, as the Layouts page's sketches need it: its width in physical
+/// pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct MonitorWidth {
+    pub name: String,
+    pub primary: bool,
+    pub width: u32,
+}
+
+/// The largest a layout's sketch is drawn.
+const SCHEMATIC_MAX: Size = Size::new(240.0, 72.0);
+/// The lowest a sketch is drawn, so a label fits in a thin bar's blocks.
+const SCHEMATIC_MIN_HEIGHT: f32 = 14.0;
+/// A bar's width when no monitor is known.
+const FALLBACK_BAR_WIDTH: u32 = 1920;
+
+/// What the layouts' sketches show, in pixels: in bar mode the bar, as wide as its monitor
+/// (else the primary, else 1920 px); in window mode the main window.
+fn schematic_frame(data: &UiSettings, monitors: &[MonitorWidth]) -> Size {
+    match data.row_mode() {
+        RowMode::Window => {
+            let window = data.main_window;
+            Size::new(window.width as f32, window.height as f32)
+        }
+        RowMode::Bar => {
+            let named = (data.bar.monitor.as_deref())
+                .and_then(|name| monitors.iter().find(|monitor| monitor.name == name));
+            let monitor = named.or_else(|| monitors.iter().find(|monitor| monitor.primary));
+            let width = monitor.map_or(FALLBACK_BAR_WIDTH, |monitor| monitor.width);
+            Size::new(width as f32, data.bar.height.get() as f32)
+        }
+    }
+}
+
+/// The size of the sketch of a `frame`: scaled to fit `SCHEMATIC_MAX`, keeping its
+/// proportions, and no lower than `SCHEMATIC_MIN_HEIGHT`.
+fn schematic_size(frame: Size) -> Size {
+    let (width, height) = (frame.width.max(1.0), frame.height.max(1.0));
+    let size = if width * SCHEMATIC_MAX.height >= height * SCHEMATIC_MAX.width {
+        Size::new(SCHEMATIC_MAX.width, SCHEMATIC_MAX.width * height / width)
+    } else {
+        Size::new(SCHEMATIC_MAX.height * width / height, SCHEMATIC_MAX.height)
+    };
+    Size::new(size.width, size.height.max(SCHEMATIC_MIN_HEIGHT))
+}
+
+/// A small sketch of `row` in a `frame`: one labelled block per shown visual, as wide as
+/// the grid would make it, scaled down with the frame.
+fn layout_schematic<'a>(row: &VisualRow, frame: Size) -> Element<'a, ConfigMessage> {
+    let size = schematic_size(frame);
+    let scale = size.width / frame.width.max(1.0);
+    let blocks = schematic_blocks(row, frame)
+        .into_iter()
+        .map(|(kind, width)| {
+            let label = text(short_label(kind))
+                .size(theme::SMALL_TEXT_SIZE)
+                .wrapping(Wrapping::None);
+            container(label)
+                .width(Length::Fixed(width * scale))
+                .height(Length::Fixed(size.height))
+                .padding([0, 3])
+                .align_y(Vertical::Center)
+                .clip(true)
+                .style(theme::chip)
+                .into()
+        });
+    iced::widget::Row::with_children(blocks).into()
 }
 
 /// Whether "Save current layout as…" can save `name`: not when it is blank.
@@ -188,6 +250,9 @@ pub enum ConfigMessage {
     RenameLayout(String),
     ConfirmRename(String),
     CancelRename,
+    // The Layouts page's dice and "Restore previous layout", which the app carries out.
+    RandomLayout,
+    RestorePreviousLayout,
     Scrolled(ScrollEvent),
 }
 
@@ -211,8 +276,9 @@ pub struct ConfigPage {
     theme_choices: Vec<ThemeChoice>,
     save_theme_name: String,
     // The layouts as the store last listed them: read when the Layouts page opens and
-    // after each save or delete.
+    // after each save or delete, with the monitors their sketches are drawn for.
     layouts: Vec<LayoutEntry>,
+    monitors: Vec<MonitorWidth>,
     save_layout_name: String,
     // The old name of the layout being renamed, while the name field holds its new one.
     renaming: Option<String>,
@@ -241,6 +307,7 @@ impl ConfigPage {
             theme_choices,
             save_theme_name: String::new(),
             layouts: Vec::new(),
+            monitors: Vec::new(),
             save_layout_name: String::new(),
             renaming: None,
             window_themes: theme::window_themes(theme::BG_BASE),
@@ -389,7 +456,9 @@ impl ConfigPage {
             | ConfigMessage::ConfirmLayoutDelete
             | ConfigMessage::CancelLayoutConfirm
             | ConfigMessage::RenameLayout(_)
-            | ConfigMessage::ConfirmRename(_) => {}
+            | ConfigMessage::ConfirmRename(_)
+            | ConfigMessage::RandomLayout
+            | ConfigMessage::RestorePreviousLayout => {}
             ConfigMessage::LayoutNameInput(name) => self.save_layout_name = name,
             ConfigMessage::CancelRename => self.finish_rename(),
             ConfigMessage::TabSelected(tab) => self.set_tab(tab),
@@ -411,9 +480,15 @@ impl ConfigPage {
         self.tab
     }
 
-    /// The layouts the Layouts page lists, as the store gives them.
-    pub(in crate::ui) fn set_layouts(&mut self, layouts: Vec<LayoutEntry>) {
+    /// The layouts the Layouts page lists, as the store gives them, and the connected
+    /// monitors, whose widths a bar's sketches follow.
+    pub(in crate::ui) fn set_layouts(
+        &mut self,
+        layouts: Vec<LayoutEntry>,
+        monitors: Vec<MonitorWidth>,
+    ) {
         self.layouts = layouts;
+        self.monitors = monitors;
     }
 
     #[cfg(test)]
@@ -556,11 +631,13 @@ impl ConfigPage {
     }
 
     /// The selected page, unless it is a visual's, which the app draws.
-    /// `prompt` is a layout action waiting for a yes, which the Layouts page shows.
+    /// `prompt` is a layout action waiting for a yes, which the Layouts page shows;
+    /// `can_restore` says whether it has a previous layout to restore.
     pub(in crate::ui) fn page<'a>(
         &'a self,
         bar_outputs: Option<&BarOutputs>,
         prompt: Option<LayoutPrompt<'a>>,
+        can_restore: bool,
     ) -> Element<'a, ConfigMessage> {
         let (title, subtitle) = match self.tab {
             ConfigTab::General => (
@@ -598,7 +675,7 @@ impl ConfigPage {
                 None => card("Bar Mode", note("Bar mode is not available here.")).into(),
             },
             ConfigTab::Appearance => self.render_appearance_card().into(),
-            ConfigTab::Layouts => self.render_layouts_card(prompt).into(),
+            ConfigTab::Layouts => self.render_layouts_card(prompt, can_restore).into(),
             ConfigTab::Visual(_) => column![].into(),
         };
         let content =
@@ -812,14 +889,26 @@ impl ConfigPage {
         card("Appearance", body())
     }
 
-    /// The layouts, each with Apply and, for the user's own, Delete; under them the name
-    /// field and "Save current layout as…". A pending delete asks in its layout's line, a
-    /// pending replace under the field.
+    /// "Random layout" and "Restore previous layout" (greyed without `can_restore`), then
+    /// the layouts under their groups, each with its sketch, Apply and, for the user's own,
+    /// Rename and Delete; under them the name field and "Save current layout as…". A
+    /// pending delete asks in its layout's line, a pending replace under the field.
     fn render_layouts_card<'a>(
         &'a self,
         prompt: Option<LayoutPrompt<'a>>,
+        can_restore: bool,
     ) -> container::Container<'a, ConfigMessage> {
-        let mode = self.settings.borrow().data.row_mode();
+        let settings = self.settings.borrow();
+        let mode = settings.data.row_mode();
+        // From the settings at each view, so a mode switch shows at once.
+        let frame = schematic_frame(&settings.data, &self.monitors);
+        drop(settings);
+        let restore = can_restore.then_some(ConfigMessage::RestorePreviousLayout);
+        let actions = row![
+            action_button("Random layout", Some(ConfigMessage::RandomLayout)),
+            action_button("Restore previous layout", restore),
+        ]
+        .spacing(theme::CONTROL_GAP);
         let deleting = match prompt {
             Some(LayoutPrompt::Delete(name)) => Some(name),
             _ => None,
@@ -827,37 +916,14 @@ impl ConfigPage {
         let is_deleting = |entry: &LayoutEntry| {
             deleting.is_some_and(|name| name.to_lowercase() == entry.layout.name.key())
         };
-        let ordered = layouts_in_order(&self.layouts, mode);
         // A delete whose layout this list does not hold asks under the list instead.
-        let unlisted = deleting.filter(|_| !ordered.iter().any(|entry| is_deleting(entry)));
+        let unlisted = deleting.filter(|_| !self.layouts.iter().any(is_deleting));
         let mut list = column![].spacing(2);
-        for (index, entry) in ordered.into_iter().enumerate() {
-            let name = entry.layout.name.as_str();
-            let mut line = row![
-                text(name).size(theme::BODY_TEXT_SIZE).width(Length::Fill),
-                chip(fits_mark(entry.layout.fits)),
-            ]
-            .spacing(theme::CONTROL_GAP)
-            .align_y(Vertical::Center);
-            if is_deleting(entry) {
-                line = line.push(delete_confirm(name));
-            } else {
-                let apply = ConfigMessage::ApplyLayout(name.to_owned());
-                line = line.push(action_button("Apply", Some(apply)).padding([4, 8]));
-                if matches!(entry.source, LayoutSource::Own(_)) {
-                    let delete = ConfigMessage::DeleteLayout(name.to_owned());
-                    let rename = ConfigMessage::RenameLayout(name.to_owned());
-                    line = line.push(action_button("Rename", Some(rename)).padding([4, 8]));
-                    line = line.push(action_button("Delete", Some(delete)).padding([4, 8]));
-                }
+        for (group, entries) in grouped(&self.layouts, mode) {
+            list = list.push(group_heading(group.label()));
+            for (index, entry) in entries.into_iter().enumerate() {
+                list = list.push(Self::layout_line(entry, index, frame, is_deleting(entry)));
             }
-            let striped = index % 2 == 0;
-            list = list.push(
-                container(line)
-                    .padding([5, 8])
-                    .width(Length::Fill)
-                    .style(move |theme: &iced::Theme| theme::stripe(theme, striped)),
-            );
         }
 
         let name = &self.save_layout_name;
@@ -892,12 +958,52 @@ impl ConfigPage {
         card(
             "Layouts",
             form!(
+                actions;
                 list;
                 unlisted.map(delete_confirm);
                 row![input, save_btn, cancel_btn].spacing(theme::CONTROL_GAP);
                 replace;
             ),
         )
+    }
+
+    /// One layout of the page, the `index`th of its group: its name over its sketch in a
+    /// `frame`, the modes it fits, Apply, and for the user's own Rename and Delete; while
+    /// `deleting` it, the delete's question instead of the buttons.
+    fn layout_line<'a>(
+        entry: &'a LayoutEntry,
+        index: usize,
+        frame: Size,
+        deleting: bool,
+    ) -> Element<'a, ConfigMessage> {
+        let name = entry.layout.name.as_str();
+        let about = column![
+            text(name).size(theme::BODY_TEXT_SIZE),
+            layout_schematic(&entry.layout.row, frame),
+        ]
+        .spacing(4)
+        .width(Length::Fill);
+        let mut line = row![about, chip(fits_mark(entry.layout.fits))]
+            .spacing(theme::CONTROL_GAP)
+            .align_y(Vertical::Center);
+        if deleting {
+            line = line.push(delete_confirm(name));
+        } else {
+            let apply = ConfigMessage::ApplyLayout(name.to_owned());
+            line = line.push(action_button("Apply", Some(apply)).padding([4, 8]));
+            if matches!(entry.source, LayoutSource::Own(_)) {
+                let delete = ConfigMessage::DeleteLayout(name.to_owned());
+                let rename = ConfigMessage::RenameLayout(name.to_owned());
+                line = line.push(action_button("Rename", Some(rename)).padding([4, 8]));
+                line = line.push(action_button("Delete", Some(delete)).padding([4, 8]));
+            }
+        }
+        let striped = index.is_multiple_of(2);
+        container(line)
+            .padding([5, 8])
+            .width(Length::Fill)
+            .style(move |theme: &iced::Theme| theme::stripe(theme, striped))
+            .into()
     }
 
     fn render_global_card(&self) -> container::Container<'_, ConfigMessage> {
@@ -1164,6 +1270,17 @@ fn confirm_line<'a>(
     .align_y(Vertical::Center)
 }
 
+/// A group's heading in a list, like the shortcuts' groups.
+fn group_heading<'a>(label: &'a str) -> Element<'a, ConfigMessage> {
+    container(note(label))
+        .padding(iced::Padding {
+            top: 8.0,
+            bottom: 2.0,
+            ..iced::Padding::ZERO
+        })
+        .into()
+}
+
 /// `Delete "<name>"?` with Delete and Cancel.
 fn delete_confirm(name: &str) -> iced::widget::Row<'_, ConfigMessage> {
     let question = format!("Delete \"{name}\"?");
@@ -1267,11 +1384,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
 fn render_shortcuts_card<'a>() -> container::Container<'a, ConfigMessage> {
     let mut content = column![].spacing(2);
     for (group, shortcuts) in SHORTCUTS {
-        content = content.push(container(note(group)).padding(iced::Padding {
-            top: 8.0,
-            bottom: 2.0,
-            ..iced::Padding::ZERO
-        }));
+        content = content.push(group_heading(group));
         for (index, &(action, keys)) in shortcuts.iter().enumerate() {
             let line = row![
                 text(action).size(theme::BODY_TEXT_SIZE).width(Length::Fill),
@@ -1363,26 +1476,6 @@ mod title_tests {
 #[cfg(test)]
 mod layouts_page_tests {
     use super::*;
-    use crate::domain::visuals::VisualKind;
-    use crate::persistence::layouts::{Fits, Layout, LayoutEntry, LayoutName, LayoutSource};
-    use crate::persistence::settings::VisualInstance;
-
-    fn entry(name: &str, fits: Fits) -> LayoutEntry {
-        let instance = VisualInstance::new(InstanceId(1), VisualKind::Loudness);
-        LayoutEntry {
-            layout: Layout {
-                name: LayoutName::new(name).unwrap(),
-                fits,
-                placement: None,
-                category: None,
-                named: None,
-                row: VisualRow {
-                    instances: vec![instance],
-                },
-            },
-            source: LayoutSource::Own(format!("{name}.json").into()),
-        }
-    }
 
     #[test]
     fn the_layouts_tab_follows_appearance() {
@@ -1402,28 +1495,45 @@ mod layouts_page_tests {
         );
     }
 
+    fn monitor(name: &str, primary: bool, width: u32) -> MonitorWidth {
+        MonitorWidth {
+            name: name.to_owned(),
+            primary,
+            width,
+        }
+    }
+
     #[test]
-    fn layouts_that_fit_the_mode_come_first() {
-        let entries = [
-            entry("Desk", Fits::Window),
-            entry("Strip", Fits::Bar),
-            entry("Any", Fits::Both),
-            entry("Studio", Fits::Window),
-            entry("Thin", Fits::Bar),
-        ];
-        let names = |mode| -> Vec<String> {
-            let ordered = layouts_in_order(&entries, mode);
-            ordered.iter().map(|e| e.layout.name.to_string()).collect()
-        };
-        // Otherwise in the store's order.
-        assert_eq!(
-            names(RowMode::Bar),
-            ["Strip", "Any", "Thin", "Desk", "Studio"]
-        );
-        assert_eq!(
-            names(RowMode::Window),
-            ["Desk", "Any", "Studio", "Strip", "Thin"]
-        );
+    fn the_schematic_frame_follows_the_mode() {
+        let monitors = [monitor("A", true, 2560), monitor("B", false, 1920)];
+        let mut data = UiSettings::default();
+        data.bar.enabled = true;
+        data.bar.height = BarHeight::must(90);
+        let frame = schematic_frame;
+
+        data.bar.monitor = Some("B".to_owned());
+        assert_eq!(frame(&data, &monitors), Size::new(1920.0, 90.0));
+        data.bar.monitor = None;
+        assert_eq!(frame(&data, &monitors), Size::new(2560.0, 90.0));
+        data.bar.monitor = Some("Gone".to_owned());
+        assert_eq!(frame(&data, &monitors), Size::new(2560.0, 90.0));
+        let no_primary = [monitor("A", false, 2560), monitor("B", false, 1920)];
+        assert_eq!(frame(&data, &no_primary), Size::new(1920.0, 90.0));
+
+        data.bar.enabled = false;
+        data.main_window.width = 1100;
+        data.main_window.height = 480;
+        assert_eq!(frame(&data, &monitors), Size::new(1100.0, 480.0));
+    }
+
+    #[test]
+    fn schematic_sizes_keep_proportions_within_bounds() {
+        let window = schematic_size(Size::new(1200.0, 520.0));
+        assert_eq!(window.height, 72.0);
+        assert!((window.width - 166.15).abs() < 0.01, "{window:?}");
+        // A thin bar's sketch is floored, so a label fits in its blocks.
+        let bar = schematic_size(Size::new(1920.0, 100.0));
+        assert_eq!(bar, Size::new(240.0, 14.0));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 use super::message::Message;
+use crate::ui::config::MonitorWidth;
 use crate::ui::outputs::BarOutputEvent;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -97,6 +98,20 @@ pub(super) fn scan() -> Vec<Monitor> {
 /// The names of the connected monitors, as `bar.monitor` stores them.
 pub(crate) fn connected_names() -> Vec<String> {
     scan().into_iter().map(|monitor| monitor.name).collect()
+}
+
+/// The connected monitors' names and widths, in physical pixels, for the Layouts page's
+/// sketches.
+pub(crate) fn widths() -> Vec<MonitorWidth> {
+    let width = |monitor: &Monitor| (monitor.rect.right - monitor.rect.left).max(0) as u32;
+    scan()
+        .into_iter()
+        .map(|monitor| MonitorWidth {
+            width: width(&monitor),
+            name: monitor.name,
+            primary: monitor.primary,
+        })
+        .collect()
 }
 
 unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
