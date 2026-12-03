@@ -111,9 +111,9 @@ pub(super) struct MenuState {
     pub can_restore: bool,
 }
 
-const WIDTH: f32 = 290.0;
-const ROW_HEIGHT: f32 = 30.0;
-const SEPARATOR_HEIGHT: f32 = 9.0;
+const WIDTH: f32 = 260.0;
+const ROW_HEIGHT: f32 = 24.0;
+const SEPARATOR_HEIGHT: f32 = 7.0;
 const PADDING: f32 = 6.0;
 // How far the kinds under "Add a visual" are set in.
 const NESTED_INDENT: f32 = 14.0;
@@ -338,7 +338,7 @@ fn menu_button<'a, M: 'a>(content: Element<'a, M>) -> iced::widget::Button<'a, M
     button(content)
         .width(Length::Fill)
         .height(Length::Fixed(ROW_HEIGHT))
-        .padding([0, 10])
+        .padding([0, 8])
         .style(theme::menu_item_style)
 }
 
@@ -357,7 +357,7 @@ pub(super) fn view<'a, M: Clone + 'a>(
         }
         Line::Separator => {
             container(container(Space::new().width(Length::Fill).height(1)).style(theme::divider))
-                .padding([4, 8])
+                .padding([3, 8])
                 .height(Length::Fixed(SEPARATOR_HEIGHT))
                 .into()
         }
