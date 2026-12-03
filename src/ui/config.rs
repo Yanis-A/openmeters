@@ -183,6 +183,11 @@ pub enum ConfigMessage {
     ConfirmLayoutDelete,
     CancelLayoutConfirm,
     LayoutNameInput(String),
+    // Renaming one of the user's layouts: the name field takes the new name, and the app
+    // carries out the rename; Cancel is the page's own.
+    RenameLayout(String),
+    ConfirmRename(String),
+    CancelRename,
     Scrolled(ScrollEvent),
 }
 
@@ -209,6 +214,8 @@ pub struct ConfigPage {
     // after each save or delete.
     layouts: Vec<LayoutEntry>,
     save_layout_name: String,
+    // The old name of the layout being renamed, while the name field holds its new one.
+    renaming: Option<String>,
     pub(super) window_themes: [iced::Theme; 3],
 }
 
@@ -235,6 +242,7 @@ impl ConfigPage {
             save_theme_name: String::new(),
             layouts: Vec::new(),
             save_layout_name: String::new(),
+            renaming: None,
             window_themes: theme::window_themes(theme::BG_BASE),
         };
         page.show_background();
@@ -379,8 +387,11 @@ impl ConfigPage {
             | ConfigMessage::DeleteLayout(_)
             | ConfigMessage::ConfirmLayoutReplace
             | ConfigMessage::ConfirmLayoutDelete
-            | ConfigMessage::CancelLayoutConfirm => {}
+            | ConfigMessage::CancelLayoutConfirm
+            | ConfigMessage::RenameLayout(_)
+            | ConfigMessage::ConfirmRename(_) => {}
             ConfigMessage::LayoutNameInput(name) => self.save_layout_name = name,
+            ConfigMessage::CancelRename => self.finish_rename(),
             ConfigMessage::TabSelected(tab) => self.set_tab(tab),
             ConfigMessage::Scrolled(event) => self.scroll.update(event),
         }
@@ -413,6 +424,23 @@ impl ConfigPage {
     /// Empties the Layouts page's name field, once its layout is saved.
     pub(in crate::ui) fn clear_layout_name(&mut self) {
         self.save_layout_name.clear();
+    }
+
+    /// Starts renaming the layout `name`: the field holds it, to be typed over.
+    pub(in crate::ui) fn start_rename(&mut self, name: &str) {
+        self.save_layout_name = name.to_owned();
+        self.renaming = Some(name.to_owned());
+    }
+
+    /// Ends a rename, done or given up: the field empties.
+    pub(in crate::ui) fn finish_rename(&mut self) {
+        self.save_layout_name.clear();
+        self.renaming = None;
+    }
+
+    /// The old name of the layout being renamed.
+    pub(in crate::ui) fn renaming(&self) -> Option<&str> {
+        self.renaming.as_deref()
     }
 
     #[cfg(test)]
@@ -818,6 +846,8 @@ impl ConfigPage {
                 line = line.push(action_button("Apply", Some(apply)).padding([4, 8]));
                 if matches!(entry.source, LayoutSource::Own(_)) {
                     let delete = ConfigMessage::DeleteLayout(name.to_owned());
+                    let rename = ConfigMessage::RenameLayout(name.to_owned());
+                    line = line.push(action_button("Rename", Some(rename)).padding([4, 8]));
                     line = line.push(action_button("Delete", Some(delete)).padding([4, 8]));
                 }
             }
@@ -831,14 +861,26 @@ impl ConfigPage {
         }
 
         let name = &self.save_layout_name;
-        let save = can_save_layout(name).then(|| ConfigMessage::SaveLayout(name.clone()));
+        let save = can_save_layout(name).then(|| match self.renaming {
+            Some(_) => ConfigMessage::ConfirmRename(name.clone()),
+            None => ConfigMessage::SaveLayout(name.clone()),
+        });
         let input = text_input("Layout name", name)
             .id(LAYOUT_NAME_INPUT)
             .on_input(ConfigMessage::LayoutNameInput)
             .on_submit_maybe(save.clone())
             .size(theme::BODY_TEXT_SIZE)
             .width(Length::Fill);
-        let save_btn = action_button("Save current layout as…", save).padding([4, 8]);
+        let label = if self.renaming.is_some() {
+            "Save"
+        } else {
+            "Save current layout as…"
+        };
+        let save_btn = action_button(label, save).padding([4, 8]);
+        let cancel_btn = self
+            .renaming
+            .is_some()
+            .then(|| action_button("Cancel", Some(ConfigMessage::CancelRename)).padding([4, 8]));
         let replace = match prompt {
             Some(LayoutPrompt::Replace(name)) => Some(confirm_line(
                 format!("Replace \"{name}\"?"),
@@ -852,7 +894,7 @@ impl ConfigPage {
             form!(
                 list;
                 unlisted.map(delete_confirm);
-                row![input, save_btn].spacing(theme::CONTROL_GAP);
+                row![input, save_btn, cancel_btn].spacing(theme::CONTROL_GAP);
                 replace;
             ),
         )

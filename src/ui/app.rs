@@ -912,6 +912,35 @@ impl UiApp {
         }
     }
 
+    /// Renames the layout the Layouts page is renaming to `to`. A refused name leaves the
+    /// rename open, to type another.
+    fn rename_layout(&mut self, to: &str) {
+        let Some(from) = self.config_page.renaming().and_then(LayoutName::new) else {
+            return;
+        };
+        let Some(to) = LayoutName::new(to) else {
+            return;
+        };
+        let (note, done) = match self.layouts.rename(&from, &to) {
+            Ok(()) => (format!("renamed \"{from}\" to \"{to}\""), true),
+            Err(LayoutError::Reserved) => (
+                format!("\"{to}\" is a built-in layout; pick another name"),
+                false,
+            ),
+            Err(LayoutError::Taken) => (format!("a layout called \"{to}\" already exists"), false),
+            Err(LayoutError::NotFound) => (format!("layout \"{from}\" no longer exists"), true),
+            Err(err) => {
+                tracing::warn!("[ui] cannot rename layout {:?}: {err:?}", from.as_str());
+                (format!("cannot rename layout \"{from}\""), false)
+            }
+        };
+        if done {
+            self.config_page.finish_rename();
+        }
+        self.show_note(note);
+        self.refresh_layouts();
+    }
+
     /// The yes to a pending delete.
     fn confirm_layout_delete(&mut self) {
         let Some(LayoutConfirm::Delete(name)) = self

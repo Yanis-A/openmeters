@@ -305,6 +305,11 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::Config(ConfigMessage::DeleteLayout(name)) => {
             return handle(app, Message::DeleteLayout(name));
         }
+        Message::Config(ConfigMessage::RenameLayout(name)) => {
+            app.config_page.start_rename(&name);
+            return iced::widget::operation::focus(crate::ui::config::LAYOUT_NAME_INPUT);
+        }
+        Message::Config(ConfigMessage::ConfirmRename(to)) => app.rename_layout(&to),
         Message::Config(ConfigMessage::ConfirmLayoutReplace) => {
             return handle(app, Message::ConfirmLayoutReplace);
         }
@@ -3094,6 +3099,49 @@ mod instance_tests {
             assert_eq!(app.layouts.find("A"), None);
             assert_eq!(app.layout_confirm, None);
             assert_eq!(app.refusal_toast(), Some(r#"deleted layout "A""#));
+        }
+
+        #[test]
+        fn rename_from_the_page() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+
+            let rename = ConfigMessage::RenameLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(rename));
+            assert_eq!(app.config_page.layout_name(), "A");
+            assert_eq!(app.config_page.renaming(), Some("A"));
+
+            let typed = ConfigMessage::LayoutNameInput("B".to_owned());
+            let _ = update(&mut app, Message::Config(typed));
+            let confirm = ConfigMessage::ConfirmRename("B".to_owned());
+            let _ = update(&mut app, Message::Config(confirm));
+
+            let found = app.layouts.find("B").unwrap();
+            assert!(matches!(found.source, LayoutSource::Own(_)));
+            assert_eq!(app.layouts.find("A"), None);
+            assert_eq!(app.config_page.layout_name(), "");
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.refusal_toast(), Some(r#"renamed "A" to "B""#));
+        }
+
+        #[test]
+        fn a_taken_name_keeps_the_rename_open() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            save(&mut app, "B");
+            let (a, b) = (file_of(&app, "A"), file_of(&app, "B"));
+            let (a_bytes, b_bytes) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+
+            let rename = ConfigMessage::RenameLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(rename));
+            let confirm = ConfigMessage::ConfirmRename("b".to_owned());
+            let _ = update(&mut app, Message::Config(confirm));
+
+            assert_eq!(std::fs::read(&a).unwrap(), a_bytes);
+            assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
+            let note = r#"a layout called "b" already exists"#;
+            assert_eq!(app.refusal_toast(), Some(note));
+            assert_eq!(app.config_page.renaming(), Some("A"));
         }
 
         #[test]

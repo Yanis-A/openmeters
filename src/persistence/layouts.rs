@@ -427,6 +427,8 @@ pub enum LayoutError {
     /// The name is a built-in layout's.
     Reserved,
     NotFound,
+    /// Another of the user's layouts has that name.
+    Taken,
     Io(String),
 }
 
@@ -535,6 +537,43 @@ impl LayoutStore {
         for file in files {
             if let Err(err) = fs::remove_file(&file.path) {
                 warn!("[layouts] cannot delete {}: {err}", file.path.display());
+                result = result.and(Err(LayoutError::Io(err.to_string())));
+            }
+        }
+        result
+    }
+
+    /// Renames the user's layout `from` to `to`: the newest file holding `from` is written
+    /// again with the new name, then every file holding `from` is removed. Only the name
+    /// changes, and no other layout is replaced. A name differing only in case is `from`
+    /// itself, so it is allowed.
+    pub fn rename(&self, from: &LayoutName, to: &LayoutName) -> Result<(), LayoutError> {
+        if is_reserved(to) {
+            return Err(LayoutError::Reserved);
+        }
+        let (from_key, to_key) = (from.key(), to.key());
+        let own = self.own();
+        let Some(file) = own.iter().find(|file| file.key == from_key) else {
+            return Err(LayoutError::NotFound);
+        };
+        if to_key != from_key && own.iter().any(|other| other.key == to_key) {
+            return Err(LayoutError::Taken);
+        }
+        let mut layout = file.layout.clone();
+        layout.name = to.clone();
+        let json = serde_json::to_string_pretty(&layout)
+            .map_err(|err| LayoutError::Io(err.to_string()))?;
+        let path = self.free_path(to)?;
+        PendingWrite::new(&path, &json)
+            .and_then(PendingWrite::commit)
+            .map_err(|err| LayoutError::Io(err.to_string()))?;
+        let mut result = Ok(());
+        for old in self.read_own() {
+            if old.key != from_key || old.path == path {
+                continue;
+            }
+            if let Err(err) = fs::remove_file(&old.path) {
+                warn!("[layouts] cannot remove {}: {err}", old.path.display());
                 result = result.and(Err(LayoutError::Io(err.to_string())));
             }
         }
@@ -1014,6 +1053,88 @@ mod tests {
         assert_eq!(store.delete(&default), Err(LayoutError::NotFound));
         let unknown = LayoutName::new("Nope").unwrap();
         assert_eq!(store.delete(&unknown), Err(LayoutError::NotFound));
+    }
+
+    #[test]
+    fn rename_moves_the_file_and_keeps_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let layout = bar_layout("Reel EDM");
+        store.save(&layout).unwrap();
+
+        let from = LayoutName::new("Reel EDM").unwrap();
+        let to = LayoutName::new("Reel 2").unwrap();
+        assert_eq!(store.rename(&from, &to), Ok(()));
+
+        assert_eq!(files_in(&store.dir).len(), 1);
+        let mut expected = layout;
+        expected.name = to;
+        assert_eq!(store.find("Reel 2").unwrap().layout, expected);
+        assert_eq!(store.find("Reel EDM"), None);
+    }
+
+    #[test]
+    fn rename_refuses_reserved_and_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        store.save(&bar_layout("A")).unwrap();
+        store.save(&bar_layout("B")).unwrap();
+        let snapshot = || -> Vec<_> {
+            files_in(&store.dir)
+                .into_iter()
+                .map(|path| (fs::read(&path).unwrap(), path))
+                .collect()
+        };
+        let before = snapshot();
+
+        let name = |name: &str| LayoutName::new(name).unwrap();
+        let reserved = store.rename(&name("A"), &name("default mirrored"));
+        assert_eq!(reserved, Err(LayoutError::Reserved));
+        assert_eq!(
+            store.rename(&name("A"), &name("B")),
+            Err(LayoutError::Taken)
+        );
+        let missing = store.rename(&name("Nope"), &name("C"));
+        assert_eq!(missing, Err(LayoutError::NotFound));
+        assert_eq!(snapshot(), before);
+    }
+
+    #[test]
+    fn renaming_to_another_case_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        store.save(&bar_layout("reel edm")).unwrap();
+
+        let from = LayoutName::new("reel edm").unwrap();
+        let to = LayoutName::new("Reel EDM").unwrap();
+        assert_eq!(store.rename(&from, &to), Ok(()));
+
+        assert_eq!(files_in(&store.dir).len(), 1);
+        let found = store.find("reel edm").unwrap();
+        assert_eq!(found.layout.name.as_str(), "Reel EDM");
+    }
+
+    #[test]
+    fn an_own_layout_with_a_built_in_name_can_be_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let own = serde_json::to_value(bar_layout("Default mirrored")).unwrap();
+        write_layout(&store, "Default mirrored.json", &own);
+        assert!(matches!(
+            store.find("default mirrored").unwrap().source,
+            LayoutSource::Own(_)
+        ));
+
+        let from = LayoutName::new("Default mirrored").unwrap();
+        let to = LayoutName::new("Mine").unwrap();
+        assert_eq!(store.rename(&from, &to), Ok(()));
+
+        let built_in = store.find("default mirrored").unwrap();
+        assert_eq!(built_in.source, LayoutSource::BuiltIn);
+        assert!(matches!(
+            store.find("Mine").unwrap().source,
+            LayoutSource::Own(_)
+        ));
     }
 
     #[test]
