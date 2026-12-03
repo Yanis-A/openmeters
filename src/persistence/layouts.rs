@@ -68,6 +68,7 @@ pub fn default_layout() -> Layout {
     default.expect("the embedded Default layout reads").clone()
 }
 
+// In a module of its own, so the allow covers only what `choice_enum` adds.
 mod fits {
     #![allow(dead_code, reason = "choice_enum's ALL: nothing lists every fit")]
     crate::macros::choice_enum!(
@@ -585,9 +586,10 @@ impl LayoutStore {
     }
 
     /// Renames a layout to another spelling of its own name. Its own file would make
-    /// `free_path` pick " (2)", so the new content waits in a temporary file, the files
-    /// holding the key go, and the temporary file takes the plain name. A file that
-    /// cannot be removed leaves the layout where it was.
+    /// `free_path` pick " (2)", so the newest file holding the key is first rewritten in
+    /// place (an atomic replace), then moved to the plain name, then the duplicates go.
+    /// No step removes a layout's only readable file: if the move fails, the layout is
+    /// still intact under its old file name.
     fn respell(
         &self,
         file: &OwnFile,
@@ -596,18 +598,38 @@ impl LayoutStore {
         key: &str,
     ) -> Result<(), LayoutError> {
         let io = |err: std::io::Error| LayoutError::Io(err.to_string());
-        let mut pending = PendingWrite::new(&file.path, json).map_err(io)?;
+        PendingWrite::new(&file.path, json)
+            .and_then(PendingWrite::commit)
+            .map_err(io)?;
+
+        let plain = self.dir.join(format!("{}.json", file_stem(to)));
+        let holds_key = |path: &Path| {
+            self.read_own()
+                .iter()
+                .any(|other| other.key == key && other.path == path)
+        };
+        let target = match fs::symlink_metadata(&plain) {
+            // Free, or the file itself under another case (Windows).
+            Err(err) if err.kind() == ErrorKind::NotFound => plain,
+            Ok(_) if same_file(&plain, &file.path) || holds_key(&plain) => plain,
+            // A file that is not this layout's is never overwritten.
+            _ => self.free_path(to)?,
+        };
+        if target != file.path {
+            fs::rename(&file.path, &target).map_err(io)?;
+        }
+
         let mut result = Ok(());
-        for old in self.read_own().iter().filter(|old| old.key == key) {
-            if let Err(err) = fs::remove_file(&old.path) {
-                warn!("[layouts] cannot remove {}: {err}", old.path.display());
+        for other in self.read_own() {
+            if other.key != key || other.path == target {
+                continue;
+            }
+            if let Err(err) = fs::remove_file(&other.path) {
+                warn!("[layouts] cannot remove {}: {err}", other.path.display());
                 result = result.and(Err(LayoutError::Io(err.to_string())));
             }
         }
-        // Without the old files gone, the new content would only be a second copy.
-        result?;
-        pending.target = self.free_path(to)?;
-        pending.commit().map_err(io)
+        result
     }
 
     /// The user's layouts sorted by key, one per name: the newest file wins.
@@ -687,6 +709,15 @@ impl LayoutStore {
         }
         unreachable!("numbered file names are unbounded")
     }
+}
+
+/// Whether two paths name one file: on Windows, file names ignore case.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || (cfg!(windows)
+            && a.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()))
 }
 
 /// `name` made into a file stem Windows accepts.
@@ -1141,6 +1172,26 @@ mod tests {
 
         let files = files_in(&store.dir);
         assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name().unwrap(), "Reel EDM.json");
+        let found = store.find("reel edm").unwrap();
+        assert_eq!(found.layout.name.as_str(), "Reel EDM");
+    }
+
+    #[test]
+    fn respelling_a_layout_with_duplicate_files_leaves_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let value = serde_json::to_value(bar_layout("reel edm")).unwrap();
+        write_layout(&store, "reel edm.json", &value);
+        write_layout(&store, "reel edm (2).json", &value);
+        write_layout(&store, "Reel EDM.json", &value);
+
+        let from = LayoutName::new("reel edm").unwrap();
+        let to = LayoutName::new("Reel EDM").unwrap();
+        assert_eq!(store.rename(&from, &to), Ok(()));
+
+        let files = files_in(&store.dir);
+        assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(files[0].file_name().unwrap(), "Reel EDM.json");
         let found = store.find("reel edm").unwrap();
         assert_eq!(found.layout.name.as_str(), "Reel EDM");
