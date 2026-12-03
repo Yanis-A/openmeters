@@ -4,6 +4,7 @@
 mod document;
 #[cfg(windows)]
 pub mod flstudio;
+pub mod layouts;
 mod lossy;
 mod palette;
 mod recipe;

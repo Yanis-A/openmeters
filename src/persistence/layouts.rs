@@ -1,0 +1,1099 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Layouts: a named row of visuals, saved as one JSON file each.
+
+use super::PendingWrite;
+use super::lossy;
+use super::schema::{BarAlignment, BarHeight, BarSettings, UiSettings};
+use super::visuals::VisualRow;
+use crate::domain::visuals::{InstanceId, RowMode};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+use tracing::warn;
+
+const LAYOUTS_DIR: &str = "layouts";
+/// The built-in layout; its name is reserved in any case.
+pub const DEFAULT_LAYOUT: &str = "Default";
+/// Longest file stem made from a name, in characters; a longer name is cut.
+const MAX_FILE_STEM: usize = 100;
+/// Characters a Windows file name cannot hold, besides control characters.
+const UNSAFE_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+/// Names Windows keeps for devices, whatever the extension.
+const DEVICE_NAMES: &[&str] = &["CON", "PRN", "AUX", "NUL"];
+
+/// A layout's name as shown: trimmed, never empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct LayoutName(String);
+
+impl LayoutName {
+    pub fn new(name: &str) -> Option<Self> {
+        let name = name.trim();
+        (!name.is_empty()).then(|| Self(name.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The form names are matched by: two names with the same key are one layout.
+    pub fn key(&self) -> String {
+        self.0.to_lowercase()
+    }
+}
+
+impl std::fmt::Display for LayoutName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Whether `name` is a built-in layout's, which the user's layouts cannot take.
+pub fn is_reserved(name: &LayoutName) -> bool {
+    name.key() == DEFAULT_LAYOUT.to_lowercase()
+}
+
+// In a module of its own, so the allow covers only what `choice_enum` adds.
+mod fits {
+    #![allow(dead_code, reason = "choice_enum's ALL: nothing lists every fit")]
+    crate::macros::choice_enum!(
+        /// The modes a layout was made for.
+        pub enum Fits { Bar => "Bar", Window => "Window", Both => "Both" }
+    );
+}
+pub use fits::Fits;
+
+lossy::settings_struct! {
+    /// Where the bar sits, as a layout saved from the bar holds it.
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct BarPlacement {
+        pub height: BarHeight = BarSettings::default().height,
+        pub alignment: BarAlignment = BarAlignment::default(),
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub monitor: Option<String> = None,
+    }
+}
+
+/// A named row of visuals, with the bar's placement when it was saved from the bar.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Layout {
+    pub name: LayoutName,
+    pub fits: Fits,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<BarPlacement>,
+    /// In the shape `settings.json` keeps a row in.
+    pub row: VisualRow,
+}
+
+impl Layout {
+    /// The layout in a file's bytes, or why there is none. Fields that do not read
+    /// keep their defaults, as in `settings.json`; a name and a row are required.
+    fn from_json_lossy(raw: &[u8], scope: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_slice(raw).map_err(|err| err.to_string())?;
+        if !value.is_object() {
+            return Err("not a JSON object".to_owned());
+        }
+        let missing = Err("no name".to_owned());
+        lossy::read(value, scope, missing, |map, out, scope| {
+            let name = map
+                .remove("name")
+                .and_then(|value| lossy::value::<String>(value, &format!("{scope}.name")));
+            let Some(name) = name.as_deref().and_then(LayoutName::new) else {
+                map.clear();
+                return;
+            };
+            let row = map
+                .remove("row")
+                .and_then(|value| VisualRow::from_value_lossy(value, &format!("{scope}.row")));
+            let Some(row) = row.filter(|row| !row.instances.is_empty()) else {
+                *out = Err("no visuals".to_owned());
+                map.clear();
+                return;
+            };
+            let mut fits = Fits::Both;
+            if !map.contains_key("fits") {
+                warn!("[layouts] {scope} has no fits, using both");
+            }
+            lossy::field(map, "fits", &mut fits, scope);
+            let placement = map.remove("placement").and_then(|value| {
+                let scope = format!("{scope}.placement");
+                let read = BarPlacement::read_fields;
+                let mut placement = lossy::read(value, &scope, BarPlacement::default(), read)?;
+                placement.monitor.take_if(|name| name.is_empty());
+                Some(placement)
+            });
+            *out = Ok(Self {
+                name,
+                fits,
+                placement,
+                row,
+            });
+        })
+        .expect("checked to be an object")
+    }
+
+    /// The built-in Default layout: each visual type once, in the default order.
+    fn default_layout() -> Self {
+        let mut next = 0;
+        let row = VisualRow::default_row(&mut || {
+            next += 1;
+            InstanceId(next)
+        });
+        Self {
+            name: LayoutName(DEFAULT_LAYOUT.to_owned()),
+            fits: Fits::Both,
+            placement: None,
+            row,
+        }
+    }
+}
+
+/// Where a layout is applied from, which decides the row it replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyTarget {
+    /// From the Layouts page: the row of the mode in use.
+    InUse,
+    /// From `--layout`: a layout made for one mode switches to it first.
+    Launch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    Done,
+    /// Everything applied but the saved monitor, which is not connected: the bar stays
+    /// on the settings' monitor.
+    MonitorAbsent,
+}
+
+/// What the user is told when a layout's saved monitor is not connected: the bar stayed on
+/// the monitor `settings` name.
+pub fn monitor_absent_note(settings: &UiSettings) -> String {
+    let monitor = settings.bar.monitor.as_deref();
+    let monitor = monitor.unwrap_or("the default monitor");
+    format!("saved monitor not connected; using {monitor}")
+}
+
+/// What [`apply_layout`] does with `layout` from `target`, `bar_in_use` telling whether
+/// the bar is the mode in use: the mode whose row it replaces, and whether the saved
+/// monitor is not connected. From a launch, a layout made for one mode switches to it;
+/// only in the bar does a saved monitor count. A handover answers the launch from this,
+/// so the code it exits with is what applying does.
+pub fn apply_outcome(
+    layout: &Layout,
+    bar_in_use: bool,
+    target: ApplyTarget,
+    connected: &[String],
+) -> (RowMode, Applied) {
+    let in_bar = match (target, layout.fits) {
+        (ApplyTarget::Launch, Fits::Bar) => true,
+        (ApplyTarget::Launch, Fits::Window) => false,
+        (ApplyTarget::Launch, Fits::Both) | (ApplyTarget::InUse, _) => bar_in_use,
+    };
+    let monitor = (layout.placement.as_ref()).and_then(|placement| placement.monitor.as_ref());
+    let absent = in_bar && monitor.is_some_and(|name| !connected.contains(name));
+    let mode = if in_bar {
+        RowMode::Bar
+    } else {
+        RowMode::Window
+    };
+    let applied = if absent {
+        Applied::MonitorAbsent
+    } else {
+        Applied::Done
+    };
+    (mode, applied)
+}
+
+/// Applies `layout` to `settings` and returns the mode whose row it replaced. In the bar,
+/// a placement also sets the bar's height, edge and monitor; `connected` names the
+/// monitors there are, as `bar.monitor` does. Writes no file.
+pub fn apply_layout(
+    settings: &mut UiSettings,
+    layout: &Layout,
+    target: ApplyTarget,
+    connected: &[String],
+) -> (RowMode, Applied) {
+    let (mode, applied) = apply_outcome(layout, settings.bar.enabled, target, connected);
+    settings.bar.enabled = mode == RowMode::Bar;
+    if is_reserved(&layout.name) {
+        // Exactly the old Reset: the row keeps one of each type with its settings.
+        settings.visuals.reset_row(mode);
+    } else {
+        settings.visuals.install_row(mode, &layout.row);
+    }
+    if mode == RowMode::Bar
+        && let Some(placement) = &layout.placement
+    {
+        let bar = &mut settings.bar;
+        bar.height = placement.height;
+        bar.alignment = placement.alignment;
+        // An absent monitor leaves the bar on the settings' own.
+        if applied == Applied::Done {
+            bar.monitor.clone_from(&placement.monitor);
+        }
+    }
+    (mode, applied)
+}
+
+/// Where a layout comes from: the program, or one of the user's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutSource {
+    BuiltIn,
+    Own(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutEntry {
+    pub layout: Layout,
+    pub source: LayoutSource,
+}
+
+impl LayoutEntry {
+    fn built_in() -> Self {
+        Self {
+            layout: Layout::default_layout(),
+            source: LayoutSource::BuiltIn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Created,
+    /// One of the user's layouts had that name; the caller asked before saving.
+    Replaced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutError {
+    /// The name is a built-in layout's.
+    Reserved,
+    NotFound,
+    Io(String),
+}
+
+/// One of the user's layout files that reads.
+struct OwnFile {
+    layout: Layout,
+    key: String,
+    path: PathBuf,
+    modified: SystemTime,
+}
+
+impl OwnFile {
+    fn into_entry(self) -> LayoutEntry {
+        LayoutEntry {
+            layout: self.layout,
+            source: LayoutSource::Own(self.path),
+        }
+    }
+}
+
+/// The user's layouts, read from their folder whenever they are asked for.
+pub struct LayoutStore {
+    dir: PathBuf,
+}
+
+impl LayoutStore {
+    pub fn new(config_dir: &Path) -> Self {
+        Self {
+            dir: config_dir.join(LAYOUTS_DIR),
+        }
+    }
+
+    /// Default first, then the user's layouts by name.
+    pub fn list(&self) -> Vec<LayoutEntry> {
+        let own = self.own().into_iter().map(OwnFile::into_entry);
+        std::iter::once(LayoutEntry::built_in())
+            .chain(own)
+            .collect()
+    }
+
+    /// The layout called `name`, ignoring case and surrounding spaces.
+    pub fn find(&self, name: &str) -> Option<LayoutEntry> {
+        let name = LayoutName::new(name)?;
+        if is_reserved(&name) {
+            return Some(LayoutEntry::built_in());
+        }
+        let key = name.key();
+        let mut own = self.own().into_iter();
+        own.find(|file| file.key == key).map(OwnFile::into_entry)
+    }
+
+    /// Writes `layout` to its file: the one already holding its name, else a new one.
+    pub fn save(&self, layout: &Layout) -> Result<SaveOutcome, LayoutError> {
+        if is_reserved(&layout.name) {
+            return Err(LayoutError::Reserved);
+        }
+        let key = layout.name.key();
+        let existing = self.own().into_iter().find(|file| file.key == key);
+        let (path, outcome) = match existing {
+            Some(file) => (file.path, SaveOutcome::Replaced),
+            None => (self.free_path(&layout.name)?, SaveOutcome::Created),
+        };
+        let json =
+            serde_json::to_string_pretty(layout).map_err(|err| LayoutError::Io(err.to_string()))?;
+        PendingWrite::new(&path, &json)
+            .and_then(PendingWrite::commit)
+            .map_err(|err| LayoutError::Io(err.to_string()))?;
+        Ok(outcome)
+    }
+
+    /// Deletes every file holding `name`, so no older copy takes its place. Every file
+    /// is tried; the first error is returned.
+    pub fn delete(&self, name: &LayoutName) -> Result<(), LayoutError> {
+        if is_reserved(name) {
+            return Err(LayoutError::Reserved);
+        }
+        let key = name.key();
+        let mut files = self.read_own();
+        files.retain(|file| file.key == key);
+        if files.is_empty() {
+            return Err(LayoutError::NotFound);
+        }
+        let mut result = Ok(());
+        for file in files {
+            if let Err(err) = fs::remove_file(&file.path) {
+                warn!("[layouts] cannot delete {}: {err}", file.path.display());
+                result = result.and(Err(LayoutError::Io(err.to_string())));
+            }
+        }
+        result
+    }
+
+    /// The user's layouts sorted by key, one per name: the newest file wins.
+    fn own(&self) -> Vec<OwnFile> {
+        let mut files = self.read_own();
+        files.sort_by(|a, b| {
+            let newest_first = b.modified.cmp(&a.modified);
+            a.key
+                .cmp(&b.key)
+                .then(newest_first)
+                .then(a.path.cmp(&b.path))
+        });
+        files.dedup_by(|older, newer| {
+            let same = older.key == newer.key;
+            if same {
+                warn!(
+                    "[layouts] {} and {} both hold \"{}\", using the newer {}",
+                    older.path.display(),
+                    newer.path.display(),
+                    newer.layout.name,
+                    newer.path.display()
+                );
+            }
+            same
+        });
+        files
+    }
+
+    /// Every `*.json` file in the folder that reads as a layout; the rest is skipped
+    /// with a warning and left as it is.
+    fn read_own(&self) -> Vec<OwnFile> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                warn!("[layouts] cannot read {}: {err}", self.dir.display());
+                return Vec::new();
+            }
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let json = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            let Some(metadata) = fs::metadata(&path).ok().filter(|m| json && m.is_file()) else {
+                continue;
+            };
+            let scope = format!("{LAYOUTS_DIR}/{}", entry.file_name().to_string_lossy());
+            let read = fs::read(&path).map_err(|err| err.to_string());
+            match read.and_then(|raw| Layout::from_json_lossy(&raw, &scope)) {
+                // Would list a second Default that can be neither applied nor deleted.
+                Ok(layout) if is_reserved(&layout.name) => {
+                    warn!("[layouts] skipping {}: reserved name", path.display());
+                }
+                Ok(layout) => files.push(OwnFile {
+                    key: layout.name.key(),
+                    layout,
+                    path,
+                    modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                }),
+                Err(reason) => warn!("[layouts] skipping {scope}: {reason}"),
+            }
+        }
+        files
+    }
+
+    /// A path for a new layout called `name` that no file takes yet. Only a path known
+    /// to be missing is free: any other error may hide a file, so it is returned.
+    fn free_path(&self, name: &LayoutName) -> Result<PathBuf, LayoutError> {
+        let stem = file_stem(name);
+        let candidates = std::iter::once(stem.clone())
+            .chain((2_u64..).map(|n| format!("{stem} ({n})")))
+            .map(|stem| self.dir.join(format!("{stem}.json")));
+        for path in candidates {
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(path),
+                Err(err) => return Err(LayoutError::Io(err.to_string())),
+            }
+        }
+        unreachable!("numbered file names are unbounded")
+    }
+}
+
+/// `name` made into a file stem Windows accepts.
+fn file_stem(name: &LayoutName) -> String {
+    let safe = |c: char| {
+        if c.is_control() || UNSAFE_CHARS.contains(&c) {
+            '_'
+        } else {
+            c
+        }
+    };
+    let mut stem: String = name
+        .as_str()
+        .chars()
+        .take(MAX_FILE_STEM)
+        .map(safe)
+        .collect();
+    let base = stem.split('.').next().unwrap_or_default().trim_end();
+    let base = base.to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        base.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    };
+    if DEVICE_NAMES.contains(&base.as_str()) || numbered("COM") || numbered("LPT") {
+        stem.insert(0, '_');
+    }
+    stem
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::visuals::VisualKind;
+    use crate::persistence::visuals::{
+        MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, StereometerSettings, VisualConfig, VisualInstance,
+        WidthBasis,
+    };
+    use crate::visuals::options::StereometerMode;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    fn bar_layout(name: &str) -> Layout {
+        let mut spectrum = VisualInstance::new(InstanceId(4), VisualKind::Spectrum);
+        spectrum.width = WidthBasis::new(320.0);
+        let mut stereometer = VisualInstance::new(InstanceId(5), VisualKind::Stereometer);
+        stereometer.width = WidthBasis::new(140.0);
+        stereometer.config = VisualConfig::Stereometer(StereometerSettings {
+            mode: StereometerMode::DotCloud,
+            ..Default::default()
+        });
+        let mut loudness = VisualInstance::new(InstanceId(6), VisualKind::Loudness);
+        loudness.enabled = false;
+        Layout {
+            name: LayoutName::new(name).unwrap(),
+            fits: Fits::Bar,
+            placement: Some(BarPlacement {
+                height: BarHeight::must(100),
+                alignment: BarAlignment::Top,
+                monitor: Some("F24G3xTF".to_owned()),
+            }),
+            row: VisualRow {
+                instances: vec![spectrum, stereometer, loudness],
+            },
+        }
+    }
+
+    fn files_in(dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn write_layout(store: &LayoutStore, file: &str, value: &Value) -> PathBuf {
+        fs::create_dir_all(&store.dir).unwrap();
+        let path = store.dir.join(file);
+        fs::write(&path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+        path
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_saved_layout_reads_back_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let layout = bar_layout("Reel EDM");
+        assert_ne!(
+            layout.row.instances[1].config,
+            VisualConfig::default_for(VisualKind::Stereometer)
+        );
+
+        assert_eq!(store.save(&layout), Ok(SaveOutcome::Created));
+        let found = store.find("Reel EDM").unwrap();
+        assert_eq!(found.layout, layout);
+        let [path] = files_in(&dir.path().join("layouts")).try_into().unwrap();
+        assert_eq!(found.source, LayoutSource::Own(path.clone()));
+
+        // The file keeps the row in the shape settings.json does.
+        let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(file["name"], "Reel EDM");
+        assert_eq!(file["fits"], "bar");
+        assert_eq!(
+            file["placement"],
+            json!({"height": 100, "alignment": "top", "monitor": "F24G3xTF"})
+        );
+        // Through text, as f32 settings are written.
+        let row = serde_json::to_string(&layout.row).unwrap();
+        assert_eq!(file["row"], serde_json::from_str::<Value>(&row).unwrap());
+    }
+
+    #[test]
+    fn names_match_ignoring_case_and_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        store.save(&bar_layout("Reel EDM")).unwrap();
+
+        let found = store.find(" reel edm ").unwrap();
+        assert_eq!(found.layout.name.to_string(), "Reel EDM");
+        assert_eq!(found.layout.name.key(), "reel edm");
+
+        let mut again = bar_layout("reel edm");
+        again.fits = Fits::Both;
+        assert_eq!(store.save(&again), Ok(SaveOutcome::Replaced));
+        assert_eq!(files_in(&store.dir).len(), 1);
+        assert_eq!(store.find("REEL EDM").unwrap().layout, again);
+    }
+
+    #[test]
+    fn default_is_reserved_in_any_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        for name in ["default", " DEFAULT "] {
+            assert_eq!(store.save(&bar_layout(name)), Err(LayoutError::Reserved));
+            assert!(is_reserved(&LayoutName::new(name).unwrap()));
+        }
+        assert!(!dir.path().join("layouts").exists());
+
+        let list = store.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].layout.name.to_string(), DEFAULT_LAYOUT);
+        assert_eq!(list[0].source, LayoutSource::BuiltIn);
+        assert_eq!(list[0].layout.fits, Fits::Both);
+        assert_eq!(list[0].layout.placement, None);
+        let mut next = 0;
+        let default_row = VisualRow::default_row(&mut || {
+            next += 1;
+            InstanceId(next)
+        });
+        assert_eq!(list[0].layout.row, default_row);
+        assert_eq!(store.find("dEfAuLt").unwrap(), list[0]);
+    }
+
+    #[test]
+    fn names_are_trimmed_and_never_empty() {
+        assert_eq!(
+            LayoutName::new("  Reel EDM ").unwrap().to_string(),
+            "Reel EDM"
+        );
+        for empty in ["", "   ", "\t\n"] {
+            assert_eq!(LayoutName::new(empty), None, "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_file_is_skipped_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        fs::create_dir_all(&store.dir).unwrap();
+        let bad = store.dir.join("bad.json");
+        fs::write(&bad, "{not json").unwrap();
+        // Parses, but is not a layout.
+        write_layout(&store, "nameless.json", &json!({"fits": "bar"}));
+
+        let list = store.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].source, LayoutSource::BuiltIn);
+        assert_eq!(fs::read(&bad).unwrap(), b"{not json");
+    }
+
+    #[test]
+    fn an_own_file_named_default_is_skipped_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let row = json!({"instances": [{"id": 1, "kind": "spectrum", "enabled": true}]});
+        let path = write_layout(
+            &store,
+            "mine.json",
+            &json!({"name": " DEFAULT ", "fits": "bar", "row": row}),
+        );
+        let bytes = fs::read(&path).unwrap();
+
+        let list = store.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].source, LayoutSource::BuiltIn);
+        assert_eq!(store.find("default").unwrap().source, LayoutSource::BuiltIn);
+        let default = LayoutName::new("Default").unwrap();
+        assert_eq!(store.delete(&default), Err(LayoutError::Reserved));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_oversized_row_is_capped_like_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let instances: Vec<_> = (1..=20)
+            .map(|id| json!({"id": id, "kind": "spectrum", "enabled": id <= 10}))
+            .collect();
+        let row = json!({ "instances": instances });
+        write_layout(
+            &store,
+            "big.json",
+            &json!({"name": "Big", "fits": "window", "row": row}),
+        );
+
+        let layout = store.find("big").unwrap().layout;
+        assert_eq!(layout.row.instances.len(), MAX_ROW_INSTANCES);
+        assert_eq!(layout.row.shown().count(), MAX_SHOWN_INSTANCES);
+        assert_eq!(layout.row, VisualRow::from_value_lossy(row, "row").unwrap());
+    }
+
+    #[test]
+    fn the_newer_of_two_same_name_files_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let row = json!({"instances": [{"id": 1, "kind": "spectrum", "enabled": true}]});
+        let first = write_layout(
+            &store,
+            "first.json",
+            &json!({"name": "A", "fits": "bar", "row": row}),
+        );
+        let second = write_layout(
+            &store,
+            "second.json",
+            &json!({"name": "a", "fits": "window", "row": row}),
+        );
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        let later = SystemTime::now() - Duration::from_secs(60);
+
+        set_modified(&first, earlier);
+        set_modified(&second, later);
+        let found = store.find("A").unwrap();
+        assert_eq!(found.layout.fits, Fits::Window);
+        assert_eq!(found.source, LayoutSource::Own(second.clone()));
+        assert_eq!(store.list().len(), 2);
+
+        set_modified(&first, later);
+        set_modified(&second, earlier);
+        assert_eq!(store.find("A").unwrap().layout.fits, Fits::Bar);
+    }
+
+    #[test]
+    fn own_layouts_are_listed_after_default_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        for name in ["zebra", "Alpha", "mid"] {
+            store.save(&bar_layout(name)).unwrap();
+        }
+        let names: Vec<_> = store
+            .list()
+            .into_iter()
+            .map(|entry| entry.layout.name.to_string())
+            .collect();
+        assert_eq!(names, ["Default", "Alpha", "mid", "zebra"]);
+    }
+
+    #[test]
+    fn delete_removes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let layout = bar_layout("Reel EDM");
+        store.save(&layout).unwrap();
+
+        assert_eq!(store.delete(&LayoutName::new("reel edm").unwrap()), Ok(()));
+        assert_eq!(store.find("Reel EDM"), None);
+        assert!(files_in(&store.dir).is_empty());
+
+        let default = LayoutName::new("Default").unwrap();
+        assert_eq!(store.delete(&default), Err(LayoutError::Reserved));
+        let unknown = LayoutName::new("Nope").unwrap();
+        assert_eq!(store.delete(&unknown), Err(LayoutError::NotFound));
+    }
+
+    #[test]
+    fn file_names_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let name = r#"a/b:c*?"<>|"#;
+        assert_eq!(store.save(&bar_layout(name)), Ok(SaveOutcome::Created));
+
+        let [file] = files_in(&store.dir).try_into().unwrap();
+        assert!(file.is_file());
+        assert_eq!(file.parent(), Some(store.dir.as_path()));
+        assert_eq!(file.extension().unwrap(), "json");
+        assert_eq!(files_in(dir.path()), std::slice::from_ref(&store.dir));
+        assert_eq!(store.find(name).unwrap().layout.name.to_string(), name);
+    }
+
+    #[test]
+    fn a_new_name_never_takes_another_layouts_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        fs::create_dir_all(&store.dir).unwrap();
+        // Both make the same file name, and a broken file sits on a third.
+        fs::write(store.dir.join("a_b (3).json"), "{not json").unwrap();
+        for name in ["a/b", "a:b", "a*b"] {
+            assert_eq!(store.save(&bar_layout(name)), Ok(SaveOutcome::Created));
+        }
+        assert_eq!(files_in(&store.dir).len(), 4);
+        for name in ["a/b", "a:b", "a*b"] {
+            assert_eq!(store.find(name).unwrap().layout.name.to_string(), name);
+        }
+        assert_eq!(
+            fs::read(store.dir.join("a_b (3).json")).unwrap(),
+            b"{not json"
+        );
+    }
+
+    #[test]
+    fn device_names_get_a_usable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        for name in ["Aux", "con", "COM1"] {
+            assert_eq!(store.save(&bar_layout(name)), Ok(SaveOutcome::Created));
+            assert_eq!(store.find(name).unwrap().layout.name.to_string(), name);
+        }
+        assert_eq!(files_in(&store.dir).len(), 3);
+
+        let stem = |name: &str| file_stem(&LayoutName::new(name).unwrap());
+        assert_eq!(stem("Aux"), "_Aux");
+        assert_eq!(stem("con.edm"), "_con.edm");
+        assert_eq!(stem("COM1"), "_COM1");
+        assert_eq!(stem("lpt9 "), "_lpt9");
+        assert_eq!(stem("COM10"), "COM10");
+        assert_eq!(stem("Auxiliary"), "Auxiliary");
+    }
+
+    mod apply {
+        use super::*;
+        use crate::persistence::visuals::{PopoutWindowSettings, SpectrumSettings};
+        use std::collections::HashSet;
+
+        /// Bar mode, with a bar height no layout here uses, so a copied one shows.
+        fn bar_mode() -> UiSettings {
+            let mut settings = UiSettings::default();
+            settings.bar.height = BarHeight::must(60);
+            assert_ne!(
+                settings.bar.height,
+                bar_layout("any").placement.unwrap().height
+            );
+            settings
+        }
+
+        fn window_mode() -> UiSettings {
+            let mut settings = bar_mode();
+            settings.bar.enabled = false;
+            settings
+        }
+
+        fn connected(names: &[&str]) -> Vec<String> {
+            names.iter().map(|&name| name.to_owned()).collect()
+        }
+
+        /// What a row keeps of a layout: everything but the ids and whether a pop-out
+        /// window is open.
+        fn shape(row: &VisualRow) -> Vec<VisualInstance> {
+            let mut row = row.clone();
+            for instance in &mut row.instances {
+                instance.id = InstanceId(0);
+                instance.popout.popped_out = false;
+            }
+            row.instances
+        }
+
+        fn all_ids(settings: &UiSettings) -> Vec<InstanceId> {
+            let visuals = &settings.visuals;
+            let both = visuals
+                .window
+                .instances
+                .iter()
+                .chain(&visuals.bar.instances);
+            both.map(|instance| instance.id).collect()
+        }
+
+        #[test]
+        fn launch_switches_to_the_bar_for_a_bar_layout() {
+            let mut settings = window_mode();
+            let mut layout = bar_layout("Reel EDM");
+            layout.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+            let window_before = settings.visuals.window.clone();
+
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::Launch,
+                &connected(&["A"]),
+            );
+
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            let bar = &settings.bar;
+            assert!(bar.enabled);
+            assert_eq!(bar.height, BarHeight::must(100));
+            assert_eq!(bar.alignment, BarAlignment::Top);
+            assert_eq!(bar.monitor.as_deref(), Some("A"));
+            assert_eq!(shape(&settings.visuals.bar), shape(&layout.row));
+            assert_eq!(settings.visuals.window, window_before);
+        }
+
+        #[test]
+        fn in_use_never_switches_modes() {
+            let mut settings = window_mode();
+            let mut layout = bar_layout("Reel EDM");
+            layout.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+            let bar_before = settings.bar.clone();
+            let bar_row_before = settings.visuals.bar.clone();
+
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::InUse,
+                &connected(&["A"]),
+            );
+
+            assert_eq!(result, (RowMode::Window, Applied::Done));
+            assert_eq!(settings.row_mode(), RowMode::Window);
+            assert_eq!(shape(&settings.visuals.window), shape(&layout.row));
+            assert_eq!(settings.bar, bar_before);
+            assert_eq!(settings.visuals.bar, bar_row_before);
+        }
+
+        #[test]
+        fn launch_follows_fits_and_the_window_ignores_the_placement() {
+            // Fits only the window: the bar goes away and its placement stays as it was.
+            let mut settings = bar_mode();
+            let bar_before = BarSettings {
+                enabled: false,
+                ..settings.bar.clone()
+            };
+            let mut layout = bar_layout("Reel EDM");
+            layout.fits = Fits::Window;
+            // Its monitor is connected, so only the mode keeps the placement out.
+            let monitors = connected(&["F24G3xTF"]);
+            let result = apply_layout(&mut settings, &layout, ApplyTarget::Launch, &monitors);
+            assert_eq!(result, (RowMode::Window, Applied::Done));
+            assert_eq!(settings.bar.height, BarHeight::must(60));
+            assert_eq!(settings.bar, bar_before);
+            assert_eq!(shape(&settings.visuals.window), shape(&layout.row));
+
+            // Fits both: the mode in use stays, whichever it is.
+            layout.fits = Fits::Both;
+            let result = apply_layout(&mut settings, &layout, ApplyTarget::Launch, &[]);
+            assert_eq!(result, (RowMode::Window, Applied::Done));
+            assert_eq!(settings.bar, bar_before);
+            let mut settings = bar_mode();
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::Launch,
+                &connected(&["F24G3xTF"]),
+            );
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            assert_eq!(settings.bar.height, BarHeight::must(100));
+            assert_eq!(settings.bar.monitor.as_deref(), Some("F24G3xTF"));
+        }
+
+        #[test]
+        fn an_absent_monitor_keeps_the_settings_monitor() {
+            let mut settings = bar_mode();
+            settings.bar.monitor = Some("B".to_owned());
+            let mut layout = bar_layout("Reel EDM");
+            layout.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+
+            let result = apply_layout(
+                &mut settings,
+                &layout,
+                ApplyTarget::Launch,
+                &connected(&["B"]),
+            );
+
+            assert_eq!(result, (RowMode::Bar, Applied::MonitorAbsent));
+            assert_eq!(settings.bar.monitor.as_deref(), Some("B"));
+            assert_eq!(settings.bar.height, BarHeight::must(100));
+            assert_eq!(settings.bar.alignment, BarAlignment::Top);
+            assert_eq!(shape(&settings.visuals.bar), shape(&layout.row));
+
+            // A placement without a monitor puts the bar on the default one.
+            layout.placement.as_mut().unwrap().monitor = None;
+            let result = apply_layout(&mut settings, &layout, ApplyTarget::InUse, &[]);
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            assert_eq!(settings.bar.monitor, None);
+        }
+
+        #[test]
+        fn the_outcome_foretells_what_applying_does() {
+            use ApplyTarget::{InUse, Launch};
+            let monitors = connected(&["A"]);
+            let mut placed = bar_layout("Reel EDM");
+            placed.placement.as_mut().unwrap().monitor = Some("A".to_owned());
+            let mut away = bar_layout("Reel EDM");
+            away.placement.as_mut().unwrap().monitor = Some("Away".to_owned());
+            let mut unplaced = bar_layout("Reel EDM");
+            unplaced.placement = None;
+            for mut layout in [placed, away, unplaced] {
+                for fits in [Fits::Bar, Fits::Window, Fits::Both] {
+                    layout.fits = fits;
+                    for target in [InUse, Launch] {
+                        for start in [bar_mode(), window_mode()] {
+                            let foretold =
+                                apply_outcome(&layout, start.bar.enabled, target, &monitors);
+                            let mut settings = start;
+                            let applied = apply_layout(&mut settings, &layout, target, &monitors);
+                            assert_eq!(foretold, applied, "{fits:?} {target:?}");
+                        }
+                    }
+                }
+            }
+
+            // Only in the bar does a monitor that is not connected count.
+            let mut away = bar_layout("Reel EDM");
+            away.placement.as_mut().unwrap().monitor = Some("Away".to_owned());
+            let absent = (RowMode::Bar, Applied::MonitorAbsent);
+            assert_eq!(apply_outcome(&away, false, Launch, &monitors), absent);
+            away.fits = Fits::Both;
+            let in_window = (RowMode::Window, Applied::Done);
+            assert_eq!(apply_outcome(&away, false, Launch, &monitors), in_window);
+            assert_eq!(apply_outcome(&away, true, Launch, &monitors), absent);
+            away.fits = Fits::Window;
+            assert_eq!(apply_outcome(&away, true, Launch, &monitors), in_window);
+            assert_eq!(apply_outcome(&away, true, InUse, &monitors), absent);
+        }
+
+        #[test]
+        fn ids_are_fresh_and_popouts_docked() {
+            let mut settings = UiSettings::default();
+            let old_next = settings.visuals.next_id;
+            let mut layout = bar_layout("Reel EDM");
+            // Ids the settings already use, and one twice, as a hand edit may leave.
+            for (instance, id) in layout.row.instances.iter_mut().zip([1, 7, 7]) {
+                instance.id = InstanceId(id);
+                instance.popout = PopoutWindowSettings {
+                    width: 640,
+                    height: 360,
+                    popped_out: true,
+                };
+            }
+
+            apply_layout(&mut settings, &layout, ApplyTarget::InUse, &[]);
+
+            let ids = all_ids(&settings);
+            assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+            let bar = &settings.visuals.bar.instances;
+            assert_eq!(bar.len(), layout.row.instances.len());
+            for instance in bar {
+                assert!(instance.id.0 >= old_next, "{:?}", instance.id);
+                assert!(instance.id.0 < settings.visuals.next_id);
+                assert!(!instance.popout.popped_out);
+                assert_eq!((instance.popout.width, instance.popout.height), (640, 360));
+            }
+        }
+
+        #[test]
+        fn instances_that_leave_feed_last_settings() {
+            let mut settings = UiSettings::default();
+            let tuned = VisualConfig::Spectrum(SpectrumSettings {
+                bar_count: 32,
+                ..Default::default()
+            });
+            assert_ne!(tuned, VisualConfig::default_for(VisualKind::Spectrum));
+            let spectrum = settings
+                .visuals
+                .bar
+                .instances
+                .iter_mut()
+                .find(|instance| instance.kind == VisualKind::Spectrum)
+                .unwrap();
+            spectrum.config = tuned;
+            let mut layout = bar_layout("Reel EDM");
+            layout
+                .row
+                .instances
+                .retain(|instance| instance.kind != VisualKind::Spectrum);
+
+            apply_layout(&mut settings, &layout, ApplyTarget::InUse, &[]);
+
+            assert!(
+                (settings.visuals.bar.instances.iter())
+                    .all(|instance| instance.kind != VisualKind::Spectrum)
+            );
+            let last = settings.visuals.last_settings.get(&VisualKind::Spectrum);
+            assert_eq!(last, Some(&tuned));
+            let base = settings
+                .visuals
+                .base_config(RowMode::Bar, VisualKind::Spectrum);
+            assert_eq!(base, tuned);
+        }
+
+        #[test]
+        fn the_default_layout_applies_as_reset() {
+            let default = Layout::default_layout();
+            let mut settings = UiSettings::default();
+            settings.bar.monitor = Some("B".to_owned());
+            settings.visuals.bar.instances.reverse();
+            settings.visuals.bar.instances[0].popout.popped_out = true;
+            let mut expected = settings.clone();
+            expected.visuals.reset_row(RowMode::Bar);
+
+            let result = apply_layout(
+                &mut settings,
+                &default,
+                ApplyTarget::Launch,
+                &connected(&["B"]),
+            );
+
+            assert_eq!(result, (RowMode::Bar, Applied::Done));
+            assert_eq!(settings, expected);
+        }
+
+        #[test]
+        fn applying_writes_no_layout_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LayoutStore::new(dir.path());
+            store.save(&bar_layout("Reel EDM")).unwrap();
+            store.save(&bar_layout("Other")).unwrap();
+            let snapshot = || {
+                let files = files_in(&store.dir);
+                let times: Vec<_> = files
+                    .iter()
+                    .map(|path| fs::metadata(path).unwrap().modified().unwrap())
+                    .collect();
+                (files, times)
+            };
+            let before = snapshot();
+
+            let layout = store.find("reel edm").unwrap().layout;
+            let mut settings = window_mode();
+            for target in [ApplyTarget::InUse, ApplyTarget::Launch] {
+                apply_layout(&mut settings, &layout, target, &connected(&["F24G3xTF"]));
+            }
+
+            assert_eq!(snapshot(), before);
+            assert_eq!(files_in(dir.path()), std::slice::from_ref(&store.dir));
+        }
+    }
+}

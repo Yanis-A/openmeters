@@ -15,6 +15,8 @@ mod fl_sample;
 mod fl_theme;
 #[cfg(windows)]
 mod grab;
+#[cfg(windows)]
+mod handover;
 mod message;
 #[cfg(windows)]
 mod monitors;
@@ -24,6 +26,10 @@ mod windowing;
 use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
+use crate::persistence::layouts::{
+    Applied, ApplyTarget, BarPlacement, Fits, Layout, LayoutError, LayoutName, LayoutSource,
+    LayoutStore, apply_layout, is_reserved, monitor_absent_note,
+};
 use crate::persistence::settings::{
     BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
     WidthBasis, clamp_bar_height,
@@ -36,6 +42,7 @@ use crate::ui::visuals::{self, VisualsPage};
 use crate::ui::widgets::{
     fill,
     frame_clock::{FrameCoordinator, frame_clock, frame_watchdog},
+    pane_grid::FullRow,
     scroll_glow::ScrollGlow,
 };
 use crate::util::Notifier;
@@ -78,10 +85,32 @@ enum RowEdit {
     Add(VisualKind, Option<usize>),
     /// Shows or hides an instance (the settings' Enabled switches); never undone.
     SetEnabled(InstanceId, bool),
-    /// Back to the default layout.
+    /// Back to the default layout: what applying the built-in Default does, and what the
+    /// settings' "Reset layout" and the menu's entry send.
     Reset,
+    /// A layout in place of the row `apply_layout` picks for `ApplyTarget`: the mode in
+    /// use, or for a launch the mode the layout was made for.
+    Apply(Box<Layout>, ApplyTarget),
     /// The layout of a row as it was before a layout change, put back by an undo.
     Restore(VisualRow),
+}
+
+/// A layout action on the Layouts page that waits for the user's yes.
+#[derive(Debug, Clone, PartialEq)]
+enum LayoutConfirm {
+    /// Saving this layout replaces the user's layout of the same name.
+    Replace(Layout),
+    /// Deleting the user's layout of this name.
+    Delete(LayoutName),
+}
+
+/// The names of the connected monitors, as `bar.monitor` stores them; none are known
+/// outside Windows.
+pub(crate) fn connected_monitors() -> Vec<String> {
+    #[cfg(windows)]
+    return monitors::connected_names();
+    #[cfg(not(windows))]
+    Vec::new()
 }
 
 /// What the user is told about a refused row edit; a vanished instance is only logged.
@@ -135,6 +164,17 @@ const FL_ACTIVE_THEME: &str = "FL Studio (active)";
 /// The thickness of the bar's resize handle, along the bar's edge away from the screen edge.
 pub(in crate::ui) const BAR_RESIZE_HANDLE_THICKNESS: f32 = 6.0;
 
+/// How far layout mode's chips keep from a bar's lower right corner: the inset, and on a
+/// bar along the top also the resize handle along its lower edge.
+fn bar_chips_inset(alignment: BarAlignment) -> iced::Padding {
+    let [edge, end] = visuals::BAR_CHIPS_INSET.map(f32::from);
+    let handle = match alignment {
+        BarAlignment::Top => BAR_RESIZE_HANDLE_THICKNESS,
+        BarAlignment::Bottom => 0.0,
+    };
+    iced::Padding::new(edge).right(end).bottom(edge + handle)
+}
+
 fn notifications(notifier: Notifier) -> Subscription<()> {
     Subscription::run_with(notifier, Notifier::receiver)
 }
@@ -159,6 +199,9 @@ pub(crate) struct UiConfig {
     pub(crate) capture: CaptureControl,
     pub(crate) audio: Rc<RefCell<Option<AudioReader>>>,
     pub(crate) settings_handle: SettingsHandle,
+    /// Shown in the toast as the app starts, e.g. why a launch layout's monitor was not
+    /// used.
+    pub(crate) start_note: Option<String>,
 }
 
 pub(crate) fn run(config: UiConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -216,6 +259,8 @@ struct UiApp {
     // The main row can be dragged and resized only while this is on.
     layout_mode: bool,
     main_window: MainWindow,
+    // The main window's scale factor: physical pixels per logical pixel on its monitor.
+    main_scale: f32,
     bar_outputs: BarOutputs,
     use_layershell: bool,
     settings_window: Option<(window::Id, ActiveSettings)>,
@@ -233,6 +278,10 @@ struct UiApp {
     adding: Option<VisualKind>,
     // The row as it was before each layout change, newest last, for Ctrl+Z.
     layout_history: Vec<(RowMode, VisualRow)>,
+    // The user's saved layouts, in the settings folder.
+    layouts: LayoutStore,
+    // A replace or a delete of a layout waiting for the user's yes.
+    layout_confirm: Option<LayoutConfirm>,
     held_shortcut: Option<(iced::keyboard::key::Physical, Instant)>,
     // The right-click menu's window and what it shows (Windows).
     #[cfg(windows)]
@@ -242,6 +291,12 @@ struct UiApp {
     fl_theme: Option<crate::persistence::settings::ThemeFile>,
     #[cfg(windows)]
     fl_open: bool,
+    // A launch's handed-over layout, applied and waiting to be on screen (Windows).
+    #[cfg(windows)]
+    pending_handover: Option<handover::PendingHandover>,
+    // Sets a launch's event once its layout is on screen; tests record it instead.
+    #[cfg(windows)]
+    signal_on_screen: fn(&str),
 }
 
 impl UiApp {
@@ -250,6 +305,7 @@ impl UiApp {
             capture,
             audio,
             settings_handle,
+            start_note,
         } = config;
         let data = settings_handle.borrow().data.clone();
         let mut manager = VisualManager::default();
@@ -265,6 +321,7 @@ impl UiApp {
         let mut meter_engine = MeterEngine::new(reader, Rc::clone(&visual_manager));
         meter_engine.set_active(visual_manager.borrow().has_enabled());
 
+        let layouts = LayoutStore::new(settings_handle.borrow().config_dir());
         let capture_changes = capture.changes();
         let config_page = ConfigPage::new(capture, settings_handle.clone());
         // Outputs are announced after startup, and a bar waits for the first.
@@ -283,6 +340,7 @@ impl UiApp {
             rendering_paused: false,
             layout_mode: false,
             main_window,
+            main_scale: 1.0,
             bar_outputs: BarOutputs::default(),
             use_layershell,
             settings_window: None,
@@ -294,6 +352,8 @@ impl UiApp {
             add_list_open: false,
             adding: None,
             layout_history: Vec::new(),
+            layouts,
+            layout_confirm: None,
             held_shortcut: None,
             #[cfg(windows)]
             menu: None,
@@ -301,7 +361,14 @@ impl UiApp {
             fl_theme: None,
             #[cfg(windows)]
             fl_open: false,
+            #[cfg(windows)]
+            pending_handover: None,
+            #[cfg(windows)]
+            signal_on_screen: handover::signal_on_screen,
         };
+        if let Some(note) = start_note {
+            app.show_note(note);
+        }
         let restore_popouts = app.sync_visual_windows(&data, &data);
         let preview = app.preview_settings_page();
         (app, Task::batch([open_task, restore_popouts, preview]))
@@ -317,6 +384,18 @@ impl UiApp {
         subs.push(Subscription::run_with((), monitors::events));
         #[cfg(windows)]
         subs.push(notifications(appbar::changes()).map(|()| Message::BarCovered));
+        #[cfg(windows)]
+        subs.push(Subscription::run_with((), handover::events).map(Message::LayoutHandedOver));
+        // While a handed-over layout waits to be on screen: the main window's frames, and
+        // the moment the launch stops waiting, whether frames come or not.
+        #[cfg(windows)]
+        if let Some(pending) = &self.pending_handover {
+            let frames = event::listen_raw(message::redraw_events)
+                .with(self.main_window.id())
+                .filter_map(message::main_window_frame);
+            let deadline = Subscription::run_with(pending.deadline, toast_timer);
+            subs.extend([frames, deadline.map(|()| Message::Refresh)]);
+        }
         #[cfg(windows)]
         subs.push(
             notifications(close_guard::close_requests())
@@ -351,7 +430,7 @@ impl UiApp {
     }
 
     /// Development builds only: `OPENMETERS_SETTINGS_PAGE` (general, audio, bar,
-    /// appearance, or a visual's name) opens the settings window on that page at
+    /// appearance, layouts, or a visual's name) opens the settings window on that page at
     /// start, and `menu` the right-click menu, to look at them without driving the mouse.
     fn preview_settings_page(&mut self) -> Task<Message> {
         #[cfg(debug_assertions)]
@@ -377,6 +456,7 @@ impl UiApp {
                 "audio" => Some(ConfigTab::Audio),
                 "bar" => Some(ConfigTab::Bar),
                 "appearance" => Some(ConfigTab::Appearance),
+                "layouts" => Some(ConfigTab::Layouts),
                 other => VisualKind::ALL
                     .iter()
                     .find(|kind| kind.label().to_lowercase().starts_with(other))
@@ -429,20 +509,30 @@ impl UiApp {
         self.exit_warning_until.take_if(|deadline| now >= *deadline);
         self.layout_hint_until.take_if(|deadline| now >= *deadline);
         self.refusal_toast.take_if(|(_, deadline)| now >= *deadline);
+        #[cfg(windows)]
+        self.expire_handover(now);
     }
 
     /// The one path every edit of a row takes: a drop, a resize, a duplicate, a removal, an
-    /// addition, a switch shown or hidden, a reset or an undo. It writes the settings once;
-    /// when `mode` is the mode in use the change reaches the visuals and the windows like
-    /// any settings change, and the other row's leaves the screen alone. A refused edit
+    /// addition, a switch shown or hidden, a reset, a layout applied or an undo. It writes
+    /// the settings once; when `mode` is the mode in use the change reaches the visuals and
+    /// the windows like any settings change, and the other row's leaves the screen alone. A
+    /// layout applies to the row `apply_layout` picks instead of `mode`'s. A refused edit
     /// changes nothing and says why. Only a copy opens its page; a new visual starts from
     /// known settings. In layout mode a layout change that took effect is remembered for
     /// [`UiApp::undo_layout`].
     fn edit_row(&mut self, mode: RowMode, edit: RowEdit) -> Task<Message> {
         let page = &self.visuals_page;
-        let before = self.settings_handle.borrow().data.visuals.row(mode).clone();
+        let mut before = self.settings_handle.borrow().data.visuals.row(mode).clone();
         // An undo is no change to undo, and an undo leaves switches as they are.
         let layout_change = !matches!(edit, RowEdit::Restore(_) | RowEdit::SetEnabled(..));
+        let connected = match edit {
+            RowEdit::Apply(..) => connected_monitors(),
+            _ => Vec::new(),
+        };
+        // A layout replaces the row of the mode it picks, which a launch may switch to.
+        let mut replaced = None;
+        let mut applied = Applied::Done;
         let mut outcome = Ok(None);
         self.settings_handle.edit(|s| {
             outcome = match edit {
@@ -476,6 +566,14 @@ impl UiApp {
                     s.visuals.reset_row(mode);
                     Ok(None)
                 }
+                RowEdit::Apply(layout, target) => {
+                    let rows = [RowMode::Window, RowMode::Bar].map(|m| s.visuals.row(m).clone());
+                    let (to, result) = apply_layout(s, &layout, target, &connected);
+                    let [window, bar] = rows;
+                    replaced = Some((to, if to == RowMode::Bar { bar } else { window }));
+                    applied = result;
+                    Ok(None)
+                }
                 RowEdit::Restore(stored) => {
                     let row = s.visuals.row_mut(mode);
                     *row = restored_layout(row, stored);
@@ -483,6 +581,17 @@ impl UiApp {
                 }
             };
         });
+        let mode = match replaced {
+            Some((to, row)) => {
+                before = row;
+                to
+            }
+            None => mode,
+        };
+        if applied == Applied::MonitorAbsent {
+            let note = monitor_absent_note(&self.settings_handle.borrow().data);
+            self.show_note(note);
+        }
         // Only a layout change that took effect in layout mode can be undone.
         if outcome.is_ok()
             && self.layout_mode
@@ -505,9 +614,7 @@ impl UiApp {
             Ok(None) => Task::none(),
             Err(refusal) => {
                 match refusal_text(refusal) {
-                    Some(text) => {
-                        self.refusal_toast = Some((text, Instant::now() + TOAST_DISPLAY_DURATION));
-                    }
+                    Some(text) => self.show_note(text),
                     None => tracing::warn!("[ui] row edit {refusal:?}: the instance is gone"),
                 }
                 Task::none()
@@ -574,6 +681,156 @@ impl UiApp {
         self.edit_row(mode, RowEdit::Restore(row))
     }
 
+    /// Shows `text` in the toast a refused edit uses, for a moment.
+    fn show_note(&mut self, text: String) {
+        self.refusal_toast = Some((text, Instant::now() + TOAST_DISPLAY_DURATION));
+    }
+
+    /// Applies the layout called `name` to the row of the mode in use. The name is looked
+    /// up again, as its file may have gone since the page listed it.
+    fn apply_named_layout(&mut self, name: &str) -> Task<Message> {
+        let Some(entry) = self.layouts.find(name) else {
+            self.show_note(format!("layout \"{}\" no longer exists", name.trim()));
+            return Task::none();
+        };
+        let mode = self.mode_in_use();
+        let edit = RowEdit::Apply(Box::new(entry.layout), ApplyTarget::InUse);
+        self.edit_row(mode, edit)
+    }
+
+    /// The row of the mode in use as a layout called `name`, with the bar's placement
+    /// when the mode is the bar.
+    fn current_layout(&self, name: LayoutName) -> Layout {
+        let settings = self.settings_handle.borrow();
+        let data = &settings.data;
+        let mode = data.row_mode();
+        let (fits, placement) = match mode {
+            RowMode::Window => (Fits::Window, None),
+            RowMode::Bar => {
+                let bar = &data.bar;
+                let placement = BarPlacement {
+                    height: bar.height,
+                    alignment: bar.alignment,
+                    monitor: bar.monitor.clone(),
+                };
+                (Fits::Bar, Some(placement))
+            }
+        };
+        Layout {
+            name,
+            fits,
+            placement,
+            row: data.visuals.row(mode).clone(),
+        }
+    }
+
+    /// "Save current layout as…": saves the row of the mode in use as `name`. A built-in
+    /// name is refused, and one of the user's own names waits for a yes to replace it.
+    fn save_layout(&mut self, name: &str) {
+        self.layout_confirm = None;
+        let Some(name) = LayoutName::new(name) else {
+            return;
+        };
+        if is_reserved(&name) {
+            self.show_note(format!(
+                "\"{name}\" is a built-in layout; pick another name"
+            ));
+            return;
+        }
+        let layout = self.current_layout(name);
+        let own = self.layouts.find(layout.name.as_str());
+        if own.is_some_and(|entry| matches!(entry.source, LayoutSource::Own(_))) {
+            self.layout_confirm = Some(LayoutConfirm::Replace(layout));
+            return;
+        }
+        self.write_layout(&layout);
+    }
+
+    /// Saves `layout` to its file, then lists the layouts again; once saved, the page's
+    /// name field empties.
+    fn write_layout(&mut self, layout: &Layout) {
+        let note = match self.layouts.save(layout) {
+            Ok(_) => {
+                self.config_page.clear_layout_name();
+                format!("saved layout \"{}\"", layout.name)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "[ui] cannot save layout {:?}: {err:?}",
+                    layout.name.as_str()
+                );
+                format!("cannot save layout \"{}\"", layout.name)
+            }
+        };
+        self.show_note(note);
+        self.refresh_layouts();
+    }
+
+    /// Reads the layouts again for the Layouts page.
+    fn refresh_layouts(&mut self) {
+        self.config_page.set_layouts(self.layouts.list());
+    }
+
+    /// The pending replace or delete, as the Layouts page asks it.
+    fn layout_prompt(&self) -> Option<crate::ui::config::LayoutPrompt<'_>> {
+        use crate::ui::config::LayoutPrompt;
+        Some(match self.layout_confirm.as_ref()? {
+            LayoutConfirm::Replace(layout) => LayoutPrompt::Replace(layout.name.as_str()),
+            LayoutConfirm::Delete(name) => LayoutPrompt::Delete(name.as_str()),
+        })
+    }
+
+    /// The yes to a pending replace: saves the layout as it was when Save was pressed.
+    fn confirm_layout_replace(&mut self) {
+        if let Some(LayoutConfirm::Replace(layout)) = self
+            .layout_confirm
+            .take_if(|confirm| matches!(confirm, LayoutConfirm::Replace(_)))
+        {
+            self.write_layout(&layout);
+        }
+    }
+
+    /// Asks before deleting the user's layout called `name`; the built-in one stays.
+    fn delete_layout(&mut self, name: &str) {
+        self.layout_confirm = None;
+        let Some(name) = LayoutName::new(name) else {
+            return;
+        };
+        if is_reserved(&name) {
+            self.show_note(format!("\"{name}\" is a built-in layout"));
+            return;
+        }
+        match self.layouts.find(name.as_str()) {
+            Some(entry) => self.layout_confirm = Some(LayoutConfirm::Delete(entry.layout.name)),
+            None => self.show_note(format!("layout \"{name}\" no longer exists")),
+        }
+    }
+
+    /// The yes to a pending delete.
+    fn confirm_layout_delete(&mut self) {
+        let Some(LayoutConfirm::Delete(name)) = self
+            .layout_confirm
+            .take_if(|confirm| matches!(confirm, LayoutConfirm::Delete(_)))
+        else {
+            return;
+        };
+        let note = match self.layouts.delete(&name) {
+            Ok(()) => format!("deleted layout \"{name}\""),
+            Err(LayoutError::NotFound) => format!("layout \"{name}\" no longer exists"),
+            Err(err) => {
+                tracing::warn!("[ui] cannot delete layout {:?}: {err:?}", name.as_str());
+                format!("cannot delete layout \"{name}\"")
+            }
+        };
+        self.show_note(note);
+        self.refresh_layouts();
+    }
+
+    /// The no to a pending replace or delete, which then writes nothing.
+    fn cancel_layout_confirm(&mut self) {
+        self.layout_confirm = None;
+    }
+
     /// The reason of a refused edit still on show, for the settings window's sidebar.
     fn refusal_notice(&self) -> Option<&str> {
         let (text, until) = self.refusal_toast.as_ref()?;
@@ -604,6 +861,10 @@ impl UiApp {
         self.config_window = Some(id);
         let mode = self.mode_in_use();
         self.config_page.set_edited_mode(mode);
+        // Reopened on the Layouts page: its list is read again.
+        if self.config_page.tab() == crate::ui::config::ConfigTab::Layouts {
+            self.refresh_layouts();
+        }
         // Reopened on a visual's page: that page needs its panel again.
         self.sync_visual_page(id);
         task
@@ -672,36 +933,24 @@ impl UiApp {
         ]
     }
 
-    /// How much of the main window's right end the row leaves free: in layout mode in a
-    /// bar, room for "+ Add" and "Done", which would otherwise cover the last block's
-    /// controls. A window's chips lie over the blocks' content, below their strips.
-    fn row_reserve(&self) -> f32 {
-        if self.layout_mode && self.main_window.is_bar() {
-            visuals::bar_chips_reserve()
-        } else {
-            0.0
-        }
-    }
-
-    /// The row, ending `row_reserve` px short of the window's right end. Always wrapped,
-    /// so the row keeps its widget state as layout mode comes and goes.
-    fn reserved_row<'a, M: 'a, R: iced::advanced::Renderer + 'a>(
-        &self,
-        row: Element<'a, M, iced::Theme, R>,
-    ) -> Element<'a, M, iced::Theme, R> {
-        container(row)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(iced::Padding::ZERO.right(self.row_reserve()))
-            .into()
+    /// In layout mode in a bar, the row being arranged, at the bar's scale. It keeps the
+    /// bar's full width: layout mode's chips lie over it.
+    fn full_row(&self) -> Option<FullRow> {
+        (self.layout_mode && self.main_window.is_bar()).then_some(FullRow {
+            scale: self.main_scale,
+        })
     }
 
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
         let visuals_view = self
             .visuals_page
-            .view(self.layout_mode, self.adding, self.strip_top())
+            .view(
+                self.layout_mode,
+                self.adding,
+                self.strip_top(),
+                self.full_row(),
+            )
             .map(Message::Visuals);
-        let visuals_view = self.reserved_row(visuals_view);
 
         let toast_msgs = self.toasts(Instant::now());
         let overlay = toast_msgs.iter().any(Option::is_some).then(|| {
@@ -722,10 +971,12 @@ impl UiApp {
         stack![visuals_view, overlay, self.layout_chips()].into()
     }
 
-    /// Layout mode's chips: the kinds when listed, "+ Add" and "Done". Bottom right,
-    /// clear of the blocks' title strips along the top. A bar gets small chips on the
-    /// edge away from its resize handle, so they fit in its 24 px, in the room the row
-    /// leaves them at its right end (see `row_reserve`).
+    /// Layout mode's chips: the kinds when listed, "+ Add" and "Done". Bottom right, over
+    /// the last block, so the row keeps the width it has once layout mode ends. A bar gets
+    /// small chips, clear of its resize handle (see `bar_chips_inset`). From 48 px up they
+    /// stay below the blocks' title strips; a lower bar has no room for both, and a narrow
+    /// last block may lose its small buttons under them, which its right-click menu
+    /// repeats (duplicate, settings, remove).
     fn layout_chips(&self) -> Option<Element<'_, Message>> {
         if !self.layout_mode {
             return None;
@@ -734,15 +985,15 @@ impl UiApp {
         let (open, adding) = (self.add_list_open, self.adding);
         let done = Message::ToggleLayoutMode;
         let chips = visuals::layout_chips(open, adding, bar, Message::Visuals, done);
-        let (inset, edge) = match self.settings_handle.borrow().data.bar.alignment {
-            _ if !bar => (visuals::WINDOW_CHIPS_INSET, Vertical::Bottom),
-            BarAlignment::Top => (visuals::BAR_CHIPS_INSET, Vertical::Top),
-            BarAlignment::Bottom => (visuals::BAR_CHIPS_INSET, Vertical::Bottom),
+        let inset = if bar {
+            bar_chips_inset(self.settings_handle.borrow().data.bar.alignment)
+        } else {
+            visuals::WINDOW_CHIPS_INSET.into()
         };
         let chips = fill(chips)
             .padding(inset)
             .align_x(Horizontal::Right)
-            .align_y(edge);
+            .align_y(Vertical::Bottom);
         Some(chips.into())
     }
 

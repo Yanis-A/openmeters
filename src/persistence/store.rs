@@ -93,6 +93,8 @@ pub struct SettingsManager {
     overlay: Option<ThemeFile>,
     theme_store: ThemeStore,
     file_changes: Notifier,
+    // The folder `settings.json` is in, which holds the themes and layouts too.
+    config_dir: PathBuf,
 }
 
 fn open_theme(
@@ -143,7 +145,13 @@ impl SettingsManager {
             overlay: None,
             theme_store,
             file_changes,
+            config_dir: dir.to_owned(),
         }
+    }
+
+    /// The folder the settings are read from and saved to.
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
     }
 
     pub fn themes(&self) -> Vec<ThemeChoice> {

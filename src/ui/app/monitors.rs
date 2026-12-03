@@ -94,6 +94,11 @@ pub(super) fn scan() -> Vec<Monitor> {
         .collect()
 }
 
+/// The names of the connected monitors, as `bar.monitor` stores them.
+pub(crate) fn connected_names() -> Vec<String> {
+    scan().into_iter().map(|monitor| monitor.name).collect()
+}
+
 unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
     // SAFETY: `scan` passes a live `Vec<HMONITOR>` for the duration of the enumeration.
     let handles = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };

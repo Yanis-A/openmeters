@@ -4,6 +4,7 @@
 use crate::domain::routing::{CaptureMode, StreamIdentity};
 use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::infra::capture::{CaptureControl, CaptureView};
+use crate::persistence::layouts::{Fits, LayoutEntry, LayoutName, LayoutSource};
 use crate::persistence::settings::{
     BarAlignment, BarHeight, SettingsHandle, ThemeChoice, ThemeName, ThemeRecipe, ThemeStyle,
     VisualFrameRate, VisualRow, clamp_bar_height,
@@ -33,7 +34,63 @@ pub enum ConfigTab {
     Audio,
     Bar,
     Appearance,
+    Layouts,
     Visual(InstanceId),
+}
+
+/// The Layouts page's name field, which the menu's "Save current layout as…" focuses.
+pub(in crate::ui) const LAYOUT_NAME_INPUT: iced::widget::Id = iced::widget::Id::new("layout-name");
+
+/// The pages listed above the visual pages in the sidebar, in order.
+fn page_entries(has_bar: bool) -> Vec<(&'static str, ConfigTab)> {
+    let mut entries = vec![("General", ConfigTab::General), ("Audio", ConfigTab::Audio)];
+    if has_bar {
+        entries.push(("Bar", ConfigTab::Bar));
+    }
+    entries.extend([
+        ("Appearance", ConfigTab::Appearance),
+        ("Layouts", ConfigTab::Layouts),
+    ]);
+    entries
+}
+
+/// Whether a layout made for `fits` suits the row of `mode`.
+fn fits_mode(fits: Fits, mode: RowMode) -> bool {
+    matches!(
+        (fits, mode),
+        (Fits::Both, _) | (Fits::Bar, RowMode::Bar) | (Fits::Window, RowMode::Window)
+    )
+}
+
+/// The layouts as the page lists them: those that fit `mode` first, otherwise in the
+/// store's order.
+fn layouts_in_order(entries: &[LayoutEntry], mode: RowMode) -> Vec<&LayoutEntry> {
+    let mut ordered: Vec<_> = entries.iter().collect();
+    ordered.sort_by_key(|entry| !fits_mode(entry.layout.fits, mode));
+    ordered
+}
+
+/// Whether "Save current layout as…" can save `name`: not when it is blank.
+fn can_save_layout(name: &str) -> bool {
+    LayoutName::new(name).is_some()
+}
+
+/// The mark beside a layout's name: the modes it was made for.
+fn fits_mark(fits: Fits) -> &'static str {
+    match fits {
+        Fits::Bar => "Bar",
+        Fits::Window => "Window",
+        Fits::Both => "Bar + Window",
+    }
+}
+
+/// A layout action waiting for the user's yes, as the Layouts page shows it.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::ui) enum LayoutPrompt<'a> {
+    /// Saving replaces the user's layout of this name.
+    Replace(&'a str),
+    /// Deleting the user's layout of this name.
+    Delete(&'a str),
 }
 
 /// What the settings call each instance of `row`: its type, numbered from the
@@ -126,6 +183,14 @@ pub enum ConfigMessage {
     ThemeChanged(Option<ThemeName>),
     SaveTheme(ThemeName),
     ThemeNameInput(String),
+    // The Layouts page. Handled by the app, which owns the layouts, but for the name.
+    ApplyLayout(String),
+    SaveLayout(String),
+    DeleteLayout(String),
+    ConfirmLayoutReplace,
+    ConfirmLayoutDelete,
+    CancelLayoutConfirm,
+    LayoutNameInput(String),
     Scrolled(ScrollEvent),
 }
 
@@ -148,6 +213,10 @@ pub struct ConfigPage {
     scroll: ScrollGlow,
     theme_choices: Vec<ThemeChoice>,
     save_theme_name: String,
+    // The layouts as the store last listed them: read when the Layouts page opens and
+    // after each save or delete.
+    layouts: Vec<LayoutEntry>,
+    save_layout_name: String,
     pub(super) window_themes: [iced::Theme; 3],
 }
 
@@ -172,6 +241,8 @@ impl ConfigPage {
             scroll: ScrollGlow::default(),
             theme_choices,
             save_theme_name: String::new(),
+            layouts: Vec::new(),
+            save_layout_name: String::new(),
             window_themes: theme::window_themes(theme::BG_BASE),
         };
         page.show_background();
@@ -310,6 +381,14 @@ impl ConfigPage {
                 self.save_theme_name.clear();
             }
             ConfigMessage::ThemeNameInput(val) => self.save_theme_name = val,
+            // The app saves, deletes and applies (`UiApp::save_layout` and the rest).
+            ConfigMessage::ApplyLayout(_)
+            | ConfigMessage::SaveLayout(_)
+            | ConfigMessage::DeleteLayout(_)
+            | ConfigMessage::ConfirmLayoutReplace
+            | ConfigMessage::ConfirmLayoutDelete
+            | ConfigMessage::CancelLayoutConfirm => {}
+            ConfigMessage::LayoutNameInput(name) => self.save_layout_name = name,
             ConfigMessage::TabSelected(tab) => self.set_tab(tab),
             ConfigMessage::Scrolled(event) => self.scroll.update(event),
         }
@@ -327,6 +406,26 @@ impl ConfigPage {
 
     pub(in crate::ui) fn tab(&self) -> ConfigTab {
         self.tab
+    }
+
+    /// The layouts the Layouts page lists, as the store gives them.
+    pub(in crate::ui) fn set_layouts(&mut self, layouts: Vec<LayoutEntry>) {
+        self.layouts = layouts;
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn listed_layouts(&self) -> &[LayoutEntry] {
+        &self.layouts
+    }
+
+    /// Empties the Layouts page's name field, once its layout is saved.
+    pub(in crate::ui) fn clear_layout_name(&mut self) {
+        self.save_layout_name.clear();
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn layout_name(&self) -> &str {
+        &self.save_layout_name
     }
 
     /// Shows another page, from its top.
@@ -397,13 +496,10 @@ impl ConfigPage {
                     right: 0.0,
                 })
                 .into(),
-            entry("General".into(), ConfigTab::General, None),
-            entry("Audio".into(), ConfigTab::Audio, None),
         ];
-        if has_bar {
-            items.push(entry("Bar".into(), ConfigTab::Bar, None));
+        for (label, tab) in page_entries(has_bar) {
+            items.push(entry(label.into(), tab, None));
         }
-        items.push(entry("Appearance".into(), ConfigTab::Appearance, None));
         let mode = self.edited_mode;
         // Said only where there are two rows to tell apart.
         items.push(heading(visuals_title("VISUALS", has_bar.then_some(mode))));
@@ -440,10 +536,12 @@ impl ConfigPage {
     }
 
     /// The selected page, unless it is a visual's, which the app draws.
-    pub(in crate::ui) fn page(
-        &self,
+    /// `prompt` is a layout action waiting for a yes, which the Layouts page shows.
+    pub(in crate::ui) fn page<'a>(
+        &'a self,
         bar_outputs: Option<&BarOutputs>,
-    ) -> Element<'_, ConfigMessage> {
+        prompt: Option<LayoutPrompt<'a>>,
+    ) -> Element<'a, ConfigMessage> {
         let (title, subtitle) = match self.tab {
             ConfigTab::General => (
                 "General",
@@ -452,6 +550,10 @@ impl ConfigPage {
             ConfigTab::Audio => ("Audio", "What the meters listen to."),
             ConfigTab::Bar => ("Bar", "A strip of the screen kept for the meters."),
             ConfigTab::Appearance => ("Appearance", "Themes and colors, for every visual at once."),
+            ConfigTab::Layouts => (
+                "Layouts",
+                "Rows of visuals saved by name, to put back in one click.",
+            ),
             // The app draws a visual's page; this one only shows until its panel opens.
             ConfigTab::Visual(id) => {
                 let settings = self.settings.borrow();
@@ -476,6 +578,7 @@ impl ConfigPage {
                 None => card("Bar Mode", note("Bar mode is not available here.")).into(),
             },
             ConfigTab::Appearance => self.render_appearance_card().into(),
+            ConfigTab::Layouts => self.render_layouts_card(prompt).into(),
             ConfigTab::Visual(_) => column![].into(),
         };
         let content =
@@ -687,6 +790,80 @@ impl ConfigPage {
             )
         };
         card("Appearance", body())
+    }
+
+    /// The layouts, each with Apply and, for the user's own, Delete; under them the name
+    /// field and "Save current layout as…". A pending delete asks in its layout's line, a
+    /// pending replace under the field.
+    fn render_layouts_card<'a>(
+        &'a self,
+        prompt: Option<LayoutPrompt<'a>>,
+    ) -> container::Container<'a, ConfigMessage> {
+        let mode = self.settings.borrow().data.row_mode();
+        let deleting = match prompt {
+            Some(LayoutPrompt::Delete(name)) => Some(name),
+            _ => None,
+        };
+        let is_deleting = |entry: &LayoutEntry| {
+            deleting.is_some_and(|name| name.to_lowercase() == entry.layout.name.key())
+        };
+        let ordered = layouts_in_order(&self.layouts, mode);
+        // A delete whose layout this list does not hold asks under the list instead.
+        let unlisted = deleting.filter(|_| !ordered.iter().any(|entry| is_deleting(entry)));
+        let mut list = column![].spacing(2);
+        for (index, entry) in ordered.into_iter().enumerate() {
+            let name = entry.layout.name.as_str();
+            let mut line = row![
+                text(name).size(theme::BODY_TEXT_SIZE).width(Length::Fill),
+                chip(fits_mark(entry.layout.fits)),
+            ]
+            .spacing(theme::CONTROL_GAP)
+            .align_y(Vertical::Center);
+            if is_deleting(entry) {
+                line = line.push(delete_confirm(name));
+            } else {
+                let apply = ConfigMessage::ApplyLayout(name.to_owned());
+                line = line.push(action_button("Apply", Some(apply)).padding([4, 8]));
+                if matches!(entry.source, LayoutSource::Own(_)) {
+                    let delete = ConfigMessage::DeleteLayout(name.to_owned());
+                    line = line.push(action_button("Delete", Some(delete)).padding([4, 8]));
+                }
+            }
+            let striped = index % 2 == 0;
+            list = list.push(
+                container(line)
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(move |theme: &iced::Theme| theme::stripe(theme, striped)),
+            );
+        }
+
+        let name = &self.save_layout_name;
+        let save = can_save_layout(name).then(|| ConfigMessage::SaveLayout(name.clone()));
+        let input = text_input("Layout name", name)
+            .id(LAYOUT_NAME_INPUT)
+            .on_input(ConfigMessage::LayoutNameInput)
+            .on_submit_maybe(save.clone())
+            .size(theme::BODY_TEXT_SIZE)
+            .width(Length::Fill);
+        let save_btn = action_button("Save current layout as…", save).padding([4, 8]);
+        let replace = match prompt {
+            Some(LayoutPrompt::Replace(name)) => Some(confirm_line(
+                format!("Replace \"{name}\"?"),
+                "Replace",
+                ConfigMessage::ConfirmLayoutReplace,
+            )),
+            _ => None,
+        };
+        card(
+            "Layouts",
+            form!(
+                list;
+                unlisted.map(delete_confirm);
+                row![input, save_btn].spacing(theme::CONTROL_GAP);
+                replace;
+            ),
+        )
     }
 
     fn render_global_card(&self) -> container::Container<'_, ConfigMessage> {
@@ -938,6 +1115,27 @@ impl ConfigPage {
     }
 }
 
+/// `question`, with a button that says yes and one that cancels.
+fn confirm_line<'a>(
+    question: String,
+    yes: &'a str,
+    on_yes: ConfigMessage,
+) -> iced::widget::Row<'a, ConfigMessage> {
+    row![
+        note(question),
+        action_button(yes, Some(on_yes)).padding([4, 8]),
+        action_button("Cancel", Some(ConfigMessage::CancelLayoutConfirm)).padding([4, 8]),
+    ]
+    .spacing(theme::CONTROL_GAP)
+    .align_y(Vertical::Center)
+}
+
+/// `Delete "<name>"?` with Delete and Cancel.
+fn delete_confirm(name: &str) -> iced::widget::Row<'_, ConfigMessage> {
+    let question = format!("Delete \"{name}\"?");
+    confirm_line(question, "Delete", ConfigMessage::ConfirmLayoutDelete)
+}
+
 fn note<'a>(content: impl IntoFragment<'a>) -> Text<'a> {
     text(content)
         .size(theme::BODY_TEXT_SIZE)
@@ -1125,5 +1323,85 @@ mod title_tests {
             title("Visuals", Some(RowMode::Window)),
             "Visuals \u{2014} Window"
         );
+    }
+}
+
+#[cfg(test)]
+mod layouts_page_tests {
+    use super::*;
+    use crate::domain::visuals::VisualKind;
+    use crate::persistence::layouts::{Fits, Layout, LayoutEntry, LayoutName, LayoutSource};
+    use crate::persistence::settings::VisualInstance;
+
+    fn entry(name: &str, fits: Fits) -> LayoutEntry {
+        let instance = VisualInstance::new(InstanceId(1), VisualKind::Loudness);
+        LayoutEntry {
+            layout: Layout {
+                name: LayoutName::new(name).unwrap(),
+                fits,
+                placement: None,
+                row: VisualRow {
+                    instances: vec![instance],
+                },
+            },
+            source: LayoutSource::Own(format!("{name}.json").into()),
+        }
+    }
+
+    #[test]
+    fn the_layouts_tab_follows_appearance() {
+        for has_bar in [true, false] {
+            let tabs: Vec<_> = page_entries(has_bar).into_iter().map(|(_, t)| t).collect();
+            assert!(
+                tabs.ends_with(&[ConfigTab::Appearance, ConfigTab::Layouts]),
+                "{tabs:?}"
+            );
+            assert_eq!(tabs[0], ConfigTab::General);
+        }
+        let labels: Vec<_> = page_entries(true).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            labels,
+            ["General", "Audio", "Bar", "Appearance", "Layouts"],
+            "the visual pages come after these"
+        );
+    }
+
+    #[test]
+    fn layouts_that_fit_the_mode_come_first() {
+        let entries = [
+            entry("Desk", Fits::Window),
+            entry("Strip", Fits::Bar),
+            entry("Any", Fits::Both),
+            entry("Studio", Fits::Window),
+            entry("Thin", Fits::Bar),
+        ];
+        let names = |mode| -> Vec<String> {
+            let ordered = layouts_in_order(&entries, mode);
+            ordered.iter().map(|e| e.layout.name.to_string()).collect()
+        };
+        // Otherwise in the store's order.
+        assert_eq!(
+            names(RowMode::Bar),
+            ["Strip", "Any", "Thin", "Desk", "Studio"]
+        );
+        assert_eq!(
+            names(RowMode::Window),
+            ["Desk", "Any", "Studio", "Strip", "Thin"]
+        );
+    }
+
+    #[test]
+    fn save_is_disabled_for_a_blank_name() {
+        assert!(!can_save_layout(""));
+        assert!(!can_save_layout("   \t"));
+        assert!(can_save_layout("Reel EDM"));
+        assert!(can_save_layout("  a  "));
+    }
+
+    #[test]
+    fn the_marks_name_the_modes_a_layout_fits() {
+        assert_eq!(fits_mark(Fits::Bar), "Bar");
+        assert_eq!(fits_mark(Fits::Window), "Window");
+        assert_eq!(fits_mark(Fits::Both), "Bar + Window");
     }
 }

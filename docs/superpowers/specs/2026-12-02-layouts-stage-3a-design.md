@@ -166,7 +166,9 @@ plumbing that 3b builds on.
      that carries data (`WM_COPYDATA`), waiting at most 2.5 s (`SendMessageTimeout`,
      abort if hung);
   3. the instance's message hook checks the name (2 if the file vanished in between)
-     and the monitor (4 if absent) on the spot, then hands the layout to the app;
+     and the monitor (4 if absent) on the spot, then hands the layout to the app. The
+     hook's immediate reply is tagged `0x534C_0000 | code`, so that another window with
+     the same title, such as the context menu, cannot pass for the instance;
   4. **code 0 means "on screen"**, not merely "accepted" (the user's definition: 0 =
      applied). The hook runs on the UI thread and cannot wait for the app to apply the
      row, so the reply is deferred: the launch waits, within the same 2.5 s, for the
@@ -174,8 +176,10 @@ plumbing that 3b builds on.
      (row applied, strip reserved, mode switched if needed). The mechanism (a named
      event, a second message back) is the builder's. Code 4 is reported the same way,
      once applied on the settings' monitor;
-  5. the launch then exits with that code and brings the instance to the front as
-     today;
+  5. the launch then exits with that code. It never takes the focus, in window or bar
+     mode *(the user's decision)*: a minimized window is restored without being
+     activated, so it can draw and report the layout on screen, and nothing brings the
+     instance to the front. Only a plain second launch (no `--layout`) does that;
   6. no answer within 2.5 s → exit 3. Note: when the mutex is taken but no window
      exists yet (an instance closing), the existing single-instance code waits up to
      5 s first (`EXIT_WAIT_MS`); so a caller should allow up to about 8 s before it

@@ -22,9 +22,9 @@ const DIVIDER_HIT_WIDTH: f32 = 8.0;
 const MIN_DIVIDER_TRAVEL: f32 = 0.5;
 const EPS: f32 = 0.001;
 /// The title strip laid over the top of each block in layout mode.
-const STRIP_HEIGHT: f32 = 20.0;
+pub(in crate::ui) const STRIP_HEIGHT: f32 = 20.0;
 /// Below this grid height the strip shrinks to a row of icons in the block's top-left corner.
-const COMPACT_BELOW: f32 = 48.0;
+pub(in crate::ui) const COMPACT_BELOW: f32 = 48.0;
 const COMPACT_ICON: f32 = 16.0;
 /// The least a compact control shrinks to, still easy to click.
 const COMPACT_MIN_ICON: f32 = 12.0;
@@ -93,7 +93,7 @@ impl ResizeState {
         true
     }
 
-    /// The share label shown while the divider is dragged.
+    /// The resized pair's shares, shown while the divider is dragged.
     fn share(&self) -> Option<String> {
         let (l, r) = self.pair;
         let (&left, &right) = (self.current.get(l)?, self.current.get(r)?);
@@ -166,6 +166,16 @@ pub struct Editing<Message> {
     pub on_duplicate: fn(Pane) -> Message,
     pub on_settings: fn(Pane) -> Message,
     pub on_remove: fn(Pane) -> Message,
+    /// In a bar, the row it shows: the divider label then also shows where the edge is,
+    /// in the bar's physical pixels. In a window, none.
+    pub full_row: Option<FullRow>,
+}
+
+/// The row of a bar, which layout mode arranges at its final width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FullRow {
+    /// Physical pixels per logical pixel on the bar's monitor.
+    pub scale: f32,
 }
 
 impl<Message> Clone for Editing<Message> {
@@ -636,6 +646,23 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         let pair = widths.get(l)? + widths.get(r)?;
         let range = split_range(limits[l], limits[r], pair);
         (range.1 - range.0 >= MIN_DIVIDER_TRAVEL).then_some(((l, r), range))
+    }
+
+    /// The label shown while `resizing` a row `row` px wide and tall. In a bar, it ends with
+    /// where the divider will be once layout mode ends, in physical pixels from the bar's
+    /// left: the widths, taken as bases, solved at the row's width.
+    fn share_label(&self, resizing: &ResizeState, row: Size) -> Option<String> {
+        let share = resizing.share()?;
+        let Some(full_row) = self.editing.as_ref().and_then(|editing| editing.full_row) else {
+            return Some(share);
+        };
+        let specs = (self.width_specs(row.height))
+            .zip(&resizing.current)
+            .map(|((min, _, max), &width)| (min, width, max));
+        let widths = solve_widths(specs, row.width);
+        let edge: f32 = widths.iter().take(resizing.divider + 1).sum();
+        let x = (edge * full_row.scale).round().max(0.0) as u32;
+        Some(format!("{share} · x {x}"))
     }
 
     fn resize_message(&self, widths: &[f32]) -> Option<Message> {
@@ -1412,7 +1439,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
             fill_bordered_rect(renderer, handle, color, radius, false);
         }
         if let Some(r) = resizing
-            && let Some(share) = r.share()
+            && let Some(share) = self.share_label(r, grid.size())
             && let Some(child) = bounds.get(r.divider)
         {
             // Above the strips' labels.
@@ -1711,7 +1738,8 @@ impl<Message: 'static> GridDriver<Message> {
 
     /// The share label shown while a divider is dragged.
     pub(crate) fn share(&self) -> Option<String> {
-        self.interaction.resizing()?.share()
+        let row = Layout::new(&self.node).bounds().size();
+        self.grid.share_label(self.interaction.resizing()?, row)
     }
 
     /// Everything published so far.
@@ -2038,6 +2066,7 @@ mod tests {
             on_duplicate: |_| Test::Other,
             on_settings: |_| Test::Other,
             on_remove: |_| Test::Other,
+            full_row: None,
         }
     }
 
@@ -2788,6 +2817,46 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_label_shows_the_final_edge_in_pixels() {
+        // Spectrum, loudness, spectrogram: layout mode arranges the bar's row at its full
+        // width, so the label reads the edge where the row has it.
+        let limits = [STRETCHY, LOUDNESS, STRETCHY];
+        let drag = |widths: &[f32], full_row: Option<FullRow>, left: f32| {
+            let mut grid = GridDriver::new(
+                &PANES[..3],
+                widths,
+                100.0,
+                Some(Editing {
+                    full_row,
+                    ..editing()
+                }),
+                |_| Test::Hovered,
+            )
+            .with_limits(&limits);
+            grid.shift(true);
+            let at = grid.divider(1);
+            grid.press(at);
+            grid.move_to(Point::new(at.x + left - widths[0], at.y));
+            grid.share().expect("a share label")
+        };
+
+        // 1920 px at 100 %: 820 px and 140 px, an edge at 960.
+        let full_row = FullRow { scale: 1.0 };
+        let row = [700.0, 140.0, 1080.0];
+        assert_eq!(drag(&row, Some(full_row), 820.0), "43 % · 50 % · x 960");
+
+        // 1920 px at 125 % are 1536 logical px: 628 px and 140 px, an edge at 768 px, 960
+        // physical.
+        let full_row = FullRow { scale: 1.25 };
+        let row = [500.0, 140.0, 896.0];
+        assert_eq!(drag(&row, Some(full_row), 628.0), "41 % · 50 % · x 960");
+
+        // In a window, the label is unchanged.
+        let row = [700.0, 140.0, 1080.0];
+        assert_eq!(drag(&row, None, 820.0), "43 % · 50 %");
+    }
+
+    #[test]
     fn the_share_label_shows_whole_percentages_of_the_row() {
         assert_eq!(share_label(300.0, 300.0, 600.0), "50 % · 50 %");
         assert_eq!(share_label(100.0, 200.0, 600.0), "17 % · 33 %");
@@ -2910,5 +2979,118 @@ mod tests {
         let wide = Rectangle::new(Point::ORIGIN, Size::new(400.0, 80.0));
         assert!(ghost_title(wide, long).1);
         assert!(!ghost_title(ghost, long).1);
+    }
+
+    mod exactness {
+        use super::*;
+        use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
+        use crate::persistence::layouts::{BarPlacement, Fits, Layout, LayoutName, LayoutStore};
+        use crate::persistence::settings::{
+            BarAlignment, BarHeight, VisualInstance, VisualRow, VisualSettings, WidthBasis,
+        };
+        use crate::visuals::registry::VisualManager;
+
+        const HEIGHT: f32 = 100.0;
+        const SCREEN: f32 = 1920.0;
+        /// What a bar in layout mode used to leave at its right end for its chips, before
+        /// they lay over the row: layouts saved then carry bases from that shorter row.
+        const CHIPS: f32 = 99.0;
+
+        /// The row's shown blocks as the bar lays them out, `height` tall.
+        fn specs(row: &VisualRow, height: f32) -> Vec<(f32, f32, Option<f32>)> {
+            let mut manager = VisualManager::default();
+            manager.apply_row(row, None);
+            manager
+                .slots()
+                .filter(|slot| slot.enabled)
+                .map(|slot| {
+                    let cap = crate::ui::visuals::width_cap(slot.kind());
+                    let max = cap.map(|cap| cap.resolve(height));
+                    (slot.min_width, slot.width_basis.get(), max)
+                })
+                .collect()
+        }
+
+        fn solve(row: &VisualRow, available: f32) -> Vec<f32> {
+            solve_widths(specs(row, HEIGHT), available)
+        }
+
+        /// Spectrum, loudness (fixed width), spectrogram, stereometer (capped by height).
+        fn bar_row(bases: &[f32]) -> VisualRow {
+            let kinds = [
+                VisualKind::Spectrum,
+                VisualKind::Loudness,
+                VisualKind::Spectrogram,
+                VisualKind::Stereometer,
+            ];
+            let instances = kinds
+                .into_iter()
+                .zip(bases)
+                .zip(1..)
+                .map(|((kind, &basis), id)| VisualInstance {
+                    width: WidthBasis::new(basis),
+                    ..VisualInstance::new(InstanceId(id), kind)
+                })
+                .collect();
+            VisualRow { instances }
+        }
+
+        /// `row` saved as a layout, read back and installed in the bar.
+        fn round_trip(store: &LayoutStore, row: &VisualRow) -> VisualRow {
+            let layout = Layout {
+                name: LayoutName::new("Exact").unwrap(),
+                fits: Fits::Bar,
+                placement: Some(BarPlacement {
+                    height: BarHeight::must(HEIGHT as u32),
+                    alignment: BarAlignment::Bottom,
+                    monitor: None,
+                }),
+                row: row.clone(),
+            };
+            store.save(&layout).unwrap();
+            let loaded = store.find("Exact").unwrap().layout;
+            let mut visuals = VisualSettings::default();
+            visuals.install_row(RowMode::Bar, &loaded.row);
+            visuals.bar
+        }
+
+        /// Each block's right edge in physical pixels at `scale`.
+        fn physical_edges(widths: &[f32], scale: f32) -> Vec<i64> {
+            let edges = widths.iter().scan(0.0, |x, width| {
+                *x += width;
+                Some((*x * scale).round() as i64)
+            });
+            edges.collect()
+        }
+
+        #[test]
+        fn a_saved_bar_row_reapplies_to_the_pixel() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LayoutStore::new(dir.path());
+            let middle = |widths: &[f32]| widths[0] + widths[1];
+
+            // Arranged with the edge between the second and third blocks at 960.
+            let row = bar_row(&[820.0, 140.0, 810.0, 150.0]);
+            let widths = solve(&row, SCREEN);
+            assert!((middle(&widths) - 960.0).abs() <= 0.01, "{widths:?}");
+            let installed = round_trip(&store, &row);
+            assert_ne!(installed, row, "installed with fresh ids");
+            let again = solve(&installed, SCREEN);
+            assert_eq!(again, widths);
+            assert!((middle(&again) - 960.0).abs() <= 0.01, "{again:?}");
+
+            // Bases published by a drag in layout mode when the row was short of the screen.
+            let dragged = bar_row(&solve(&row, SCREEN - CHIPS));
+            let installed = round_trip(&store, &dragged);
+            assert_eq!(solve(&installed, SCREEN), solve(&dragged, SCREEN));
+
+            // At 125 %, the same screen is 1536 logical pixels wide.
+            for row in [&row, &dragged] {
+                let before = physical_edges(&solve(row, 1536.0), 1.25);
+                let installed = round_trip(&store, row);
+                assert_eq!(physical_edges(&solve(&installed, 1536.0), 1.25), before);
+                assert_eq!(before.last(), Some(&1920));
+            }
+        }
     }
 }

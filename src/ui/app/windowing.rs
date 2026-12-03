@@ -241,6 +241,7 @@ pub(super) fn open_main_window(
         window::run(id, |handle| {
             if let Some(hwnd) = hwnd(handle) {
                 super::close_guard::install(hwnd);
+                super::handover::install(hwnd, false);
             }
         })
         .discard(),
@@ -274,6 +275,7 @@ fn open_appbar_window(settings: &UiSettings) -> (MainWindow, Task<Message>) {
         window::run(id, move |handle| {
             hwnd(handle).and_then(|hwnd| {
                 super::close_guard::install(hwnd);
+                super::handover::install(hwnd, true);
                 super::appbar::attach(hwnd, monitor, edge, height)
             })
         })
@@ -360,6 +362,9 @@ impl UiApp {
         }
         let panel = |app: &Self| app.settings_window.as_ref().map(|(_, panel)| panel.id());
         let shown = panel(self);
+        if tab == ConfigTab::Layouts {
+            self.refresh_layouts();
+        }
         self.config_page.set_tab(tab);
         self.sync_visual_page(config);
         // Another visual's page opens at its top, where what tells copies apart is set,
@@ -547,6 +552,16 @@ impl UiApp {
         .map(Message::DisplayInterval)
     }
 
+    /// Reads the main window's scale factor: a bar's labels give positions in its
+    /// monitor's physical pixels.
+    #[cfg(windows)]
+    pub(super) fn query_scale_factor(&self, id: window::Id) -> Task<Message> {
+        if Some(id) != self.main_window.id() {
+            return Task::none();
+        }
+        window::scale_factor(id).map(move |scale| Message::WindowRescaled(id, scale))
+    }
+
     /// Opens the right-click menu for instance `id`, on the window that shows it.
     #[cfg(windows)]
     pub(super) fn show_context_menu(&mut self, id: InstanceId) -> Task<Message> {
@@ -673,7 +688,13 @@ impl UiApp {
                 }
             }),
             EditLayout => self.set_layout_mode(!self.layout_mode),
+            // Applies the built-in Default layout, which is exactly a reset.
             ResetLayout => return self.edit_row(self.mode_in_use(), RowEdit::Reset),
+            // Once the window is open and shown, the name field takes the typing.
+            SaveLayout => {
+                let focus = iced::widget::operation::focus(crate::ui::config::LAYOUT_NAME_INPUT);
+                return self.show_tab(ConfigTab::Layouts).chain(focus);
+            }
             Shortcuts => return self.show_tab(ConfigTab::General),
             Quit => return self.quit(),
         }

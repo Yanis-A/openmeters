@@ -48,6 +48,15 @@ pub(super) enum Message {
     TogglePause,
     ToggleLayoutMode,
     UndoLayout,
+    // The Layouts page: a layout by name applied to the mode in use, the row of the mode
+    // in use saved under a name, a layout deleted, and the yes or no to a replace or a
+    // delete.
+    ApplyLayout(String),
+    SaveLayout(String),
+    DeleteLayout(String),
+    ConfirmLayoutReplace,
+    ConfirmLayoutDelete,
+    CancelLayoutConfirm,
     PopOutOrDock(window::Id),
     BarResizeStart,
     BarResizeMove(iced::Point),
@@ -74,6 +83,14 @@ pub(super) enum Message {
     // A full-screen application covered or uncovered the bar (Windows).
     #[cfg(windows)]
     BarCovered,
+    // A launch with `--layout` handed this layout over, to apply and report on screen
+    // (Windows).
+    #[cfg(windows)]
+    LayoutHandedOver(super::handover::Handover),
+    // A frame of this window was drawn while a handed-over layout waits to be on screen
+    // (Windows).
+    #[cfg(windows)]
+    HandoverFrame(window::Id),
     // FL Studio's active theme changed, or Follow FL Studio just started (Windows).
     #[cfg(windows)]
     FlActiveTheme(crate::persistence::settings::ThemeFile),
@@ -83,6 +100,8 @@ pub(super) enum Message {
     Quit,
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
+    // A window's scale factor, on its opening or when it changed.
+    WindowRescaled(window::Id, f32),
     #[cfg_attr(not(windows), allow(dead_code))]
     WindowMoved(window::Id),
     Settings(window::Id, SettingsMessage),
@@ -133,6 +152,25 @@ pub(super) fn bar_drag_events(evt: Event, _: event::Status, _: window::Id) -> Op
     }
 }
 
+/// The windows that drew a frame, which `app_event` never sees.
+#[cfg(windows)]
+pub(super) fn redraw_events(
+    event: Event,
+    _: event::Status,
+    window: window::Id,
+) -> Option<window::Id> {
+    matches!(event, Event::Window(window::Event::RedrawRequested(_))).then_some(window)
+}
+
+/// A frame of `window` when it is the main window `main`, the one a handover waits on;
+/// other windows' frames never turn into messages.
+#[cfg(windows)]
+pub(super) fn main_window_frame(
+    (main, window): (Option<window::Id>, window::Id),
+) -> Option<Message> {
+    (main == Some(window)).then_some(Message::HandoverFrame(window))
+}
+
 pub(super) fn app_event(
     event: Event,
     status: event::Status,
@@ -154,6 +192,9 @@ pub(super) fn app_event(
             Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window_id)),
             Event::Window(window::Event::Resized(size)) => {
                 Some(Message::WindowResized(window_id, size))
+            }
+            Event::Window(window::Event::Rescaled(scale)) => {
+                Some(Message::WindowRescaled(window_id, scale))
             }
             // Another monitor may refresh at another rate.
             Event::Window(window::Event::Moved(_) | window::Event::Opened { .. })
@@ -212,6 +253,9 @@ pub(super) fn update(app: &mut UiApp, msg: Message) -> Task<Message> {
             | Message::Shortcut(..)
             | Message::ShortcutReleased(_)
     );
+    // A frame drawn wakes nothing either.
+    #[cfg(windows)]
+    let quiet = quiet || matches!(msg, Message::HandoverFrame(_));
     if !quiet {
         app.frames.borrow_mut().wake();
     }
@@ -240,9 +284,29 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
             let mode = app.config_page.edited_mode();
             return app.edit_row(mode, RowEdit::SetEnabled(id, enabled));
         }
-        // The screen's layout, like the menu's: the mode in use, not the row edited.
+        // The screen's layout, like the menu's: the mode in use, not the row edited. It
+        // applies the built-in Default layout, which is exactly a reset.
         Message::Config(ConfigMessage::ResetLayout) => {
             return app.edit_row(app.mode_in_use(), RowEdit::Reset);
+        }
+        // The Layouts page's buttons, which the app carries out.
+        Message::Config(ConfigMessage::ApplyLayout(name)) => {
+            return handle(app, Message::ApplyLayout(name));
+        }
+        Message::Config(ConfigMessage::SaveLayout(name)) => {
+            return handle(app, Message::SaveLayout(name));
+        }
+        Message::Config(ConfigMessage::DeleteLayout(name)) => {
+            return handle(app, Message::DeleteLayout(name));
+        }
+        Message::Config(ConfigMessage::ConfirmLayoutReplace) => {
+            return handle(app, Message::ConfirmLayoutReplace);
+        }
+        Message::Config(ConfigMessage::ConfirmLayoutDelete) => {
+            return handle(app, Message::ConfirmLayoutDelete);
+        }
+        Message::Config(ConfigMessage::CancelLayoutConfirm) => {
+            return handle(app, Message::CancelLayoutConfirm);
         }
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(id)) => {
@@ -338,6 +402,12 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::ToggleConfig => return app.toggle_config_window(),
         Message::ToggleLayoutMode => app.set_layout_mode(!app.layout_mode),
         Message::UndoLayout => return app.undo_layout(),
+        Message::ApplyLayout(name) => return app.apply_named_layout(&name),
+        Message::SaveLayout(name) => app.save_layout(&name),
+        Message::DeleteLayout(name) => app.delete_layout(&name),
+        Message::ConfirmLayoutReplace => app.confirm_layout_replace(),
+        Message::ConfirmLayoutDelete => app.confirm_layout_delete(),
+        Message::CancelLayoutConfirm => app.cancel_layout_confirm(),
         Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -352,11 +422,19 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         #[cfg(windows)]
         Message::BarCovered => app.sync_frame_pause(),
         #[cfg(windows)]
+        Message::LayoutHandedOver(handover) => {
+            return app.apply_handover(handover, Instant::now());
+        }
+        #[cfg(windows)]
+        Message::HandoverFrame(window) => return app.on_handover_frame(window, Instant::now()),
+        #[cfg(windows)]
         Message::DisplayInterval(interval) => {
             app.frames.borrow_mut().set_display_interval(interval);
         }
         #[cfg(windows)]
-        Message::WindowMoved(id) => return app.query_display_interval(id),
+        Message::WindowMoved(id) => {
+            return Task::batch([app.query_display_interval(id), app.query_scale_factor(id)]);
+        }
         // The refresh rate may have changed with them.
         #[cfg(windows)]
         Message::DisplaysChanged => {
@@ -408,7 +486,10 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         // The bar is placed now, on the monitor whose refresh rate paces it.
         #[cfg(windows)]
-        Message::BarWindowOutput(window, _) => return app.query_display_interval(window),
+        Message::BarWindowOutput(window, _) => {
+            app.on_bar_placed(window);
+            return app.query_display_interval(window);
+        }
         Message::WindowClosed(window) => return app.on_window_closed(window),
         Message::Settings(window_id, settings_msg) => {
             if let Some((wid, panel)) = app.settings_window.as_mut()
@@ -419,6 +500,11 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         Message::SettingsScrolled(event) => app.settings_scroll.update(event),
         Message::WindowResized(id, size) => return app.handle_window_resize(id, size),
+        Message::WindowRescaled(id, scale)
+            if Some(id) == app.main_window.id() && scale.is_finite() && scale > 0.0 =>
+        {
+            app.main_scale = scale;
+        }
         #[cfg(not(windows))]
         Message::WindowMoved(_) => {}
         _ => {}
@@ -458,7 +544,11 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                         Message::SettingsScrolled,
                     )
                 }
-                None => app.config_page.page(bar_outputs).map(Message::Config),
+                None => {
+                    let prompt = app.layout_prompt();
+                    let page = app.config_page.page(bar_outputs, prompt);
+                    page.map(Message::Config)
+                }
             };
             page(row![sidebar, content]).into()
         }
@@ -497,6 +587,7 @@ mod tests {
                 capture: CaptureControl::for_test(),
                 audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
                 settings_handle: SettingsHandle::load_from(dir.path()),
+                start_note: None,
             },
             true,
         );
@@ -858,10 +949,31 @@ mod instance_tests {
                 capture: CaptureControl::for_test(),
                 audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
                 settings_handle: SettingsHandle::load_from(dir.path()),
+                start_note: None,
             },
             false,
         );
         (dir, app)
+    }
+
+    #[test]
+    fn a_start_note_shows_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (noted, _) = UiApp::new(
+            UiConfig {
+                capture: CaptureControl::for_test(),
+                audio: Rc::new(RefCell::new(Some(test_audio_reader()))),
+                settings_handle: SettingsHandle::load_from(dir.path()),
+                start_note: Some("saved monitor not connected; using Desk".to_owned()),
+            },
+            false,
+        );
+        assert_eq!(
+            noted.refusal_toast(),
+            Some("saved monitor not connected; using Desk")
+        );
+        let (_dir, plain) = app(&serde_json::json!({}));
+        assert_eq!(plain.refusal_toast(), None);
     }
 
     fn window_row(instances: serde_json::Value) -> serde_json::Value {
@@ -2449,57 +2561,43 @@ mod instance_tests {
         assert!(!app.layout_mode, "the second leaves layout mode");
     }
 
-    /// How wide the row is laid out in a main window `width` px wide.
-    #[cfg(windows)]
-    fn row_width(app: &UiApp, width: f32) -> f32 {
-        use crate::ui::widgets::measuring::Measuring;
-        use iced::advanced::{Layout, layout, widget::Tree};
-        let row: iced::Element<'_, (), iced::Theme, Measuring> = iced::widget::Space::new()
-            .width(iced::Length::Fill)
-            .height(iced::Length::Fill)
-            .into();
-        let mut placed = app.reserved_row(row);
-        let mut tree = Tree::new(&placed);
-        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 24.0));
-        let node = placed
-            .as_widget_mut()
-            .layout(&mut tree, &Measuring, &limits);
-        let layout = Layout::new(&node);
-        let row = layout.children().next().expect("the row");
-        row.bounds().width
+    #[test]
+    fn a_bar_s_chips_lie_over_its_lower_right_corner_clear_of_the_handle() {
+        use crate::persistence::settings::BarAlignment;
+        use crate::ui::app::{BAR_RESIZE_HANDLE_THICKNESS, bar_chips_inset};
+        let top = bar_chips_inset(BarAlignment::Top);
+        let bottom = bar_chips_inset(BarAlignment::Bottom);
+        // Along the top, the handle runs along the bar's lower edge: the chips sit above it.
+        assert_eq!(top.bottom, bottom.bottom + BAR_RESIZE_HANDLE_THICKNESS);
+        assert_eq!((bottom.bottom, bottom.right), (2.0, 8.0));
+        assert_eq!(top.right, bottom.right);
     }
 
     #[cfg(windows)]
     #[test]
-    fn in_a_bar_layout_mode_leaves_its_chips_room_at_the_row_end() {
+    fn a_bar_tells_its_row_the_full_width_and_its_monitor_scale() {
+        use crate::ui::app::windowing::MainWindow;
+        use crate::ui::widgets::pane_grid::FullRow;
         let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
-        assert!(app.main_window.is_bar());
-        assert_eq!(row_width(&app, 1000.0), 1000.0);
+        let bar = window::Id::unique();
+        app.main_window = MainWindow::Bar(Some(bar));
         assert_eq!(
-            app.row_reserve(),
-            0.0,
-            "outside layout mode the row fills the bar"
+            app.full_row(),
+            None,
+            "outside layout mode nothing is arranged"
         );
         let _ = update(&mut app, Message::ToggleLayoutMode);
-        let reserve = app.row_reserve();
-        assert_eq!(reserve, crate::ui::visuals::bar_chips_reserve());
-        assert!(reserve > 0.0);
-        assert_eq!(
-            row_width(&app, 1000.0),
-            1000.0 - reserve,
-            "the row ends short"
-        );
-        // Listing the kinds, which may run on over the row, leaves the row as it is.
-        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
-        assert_eq!(app.row_reserve(), reserve);
-        let _ = update(&mut app, Message::ToggleLayoutMode);
-        assert_eq!(app.row_reserve(), 0.0);
+        assert_eq!(app.full_row(), Some(FullRow { scale: 1.0 }));
+        let _ = update(&mut app, Message::WindowRescaled(bar, 1.25));
+        // Another window's scale is not the bar's.
+        let other = window::Id::unique();
+        let _ = update(&mut app, Message::WindowRescaled(other, 2.0));
+        assert_eq!(app.full_row(), Some(FullRow { scale: 1.25 }));
 
-        // A window's chips lie below the strips: its row keeps the full width.
+        // A window's row is the one it keeps.
         let (_dir2, mut app) = self::app(&four_blocks());
         let _ = update(&mut app, Message::ToggleLayoutMode);
-        assert_eq!(app.row_reserve(), 0.0);
-        assert_eq!(row_width(&app, 1000.0), 1000.0);
+        assert_eq!(app.full_row(), None);
     }
 
     #[cfg(windows)]
@@ -2589,5 +2687,714 @@ mod instance_tests {
         assert_eq!(widget_operations(task), 0);
         let task = app.show_tab(ConfigTab::General);
         assert_eq!(widget_operations(task), 0);
+    }
+
+    mod layouts {
+        use super::*;
+        use crate::persistence::layouts::{BarPlacement, Fits, Layout, LayoutName, LayoutSource};
+        use crate::persistence::settings::{BarAlignment, BarHeight};
+        use crate::ui::app::LayoutConfirm;
+
+        fn kinds(app: &UiApp) -> Vec<VisualKind> {
+            let settings = app.settings_handle.borrow();
+            let row = settings.data.current_row();
+            row.instances.iter().map(|i| i.kind).collect()
+        }
+
+        fn current_row(app: &UiApp) -> VisualRow {
+            app.settings_handle.borrow().data.current_row().clone()
+        }
+
+        /// The file holding the user's layout `name`.
+        fn file_of(app: &UiApp, name: &str) -> std::path::PathBuf {
+            match app.layouts.find(name).map(|entry| entry.source) {
+                Some(LayoutSource::Own(path)) => path,
+                other => panic!("no own layout {name:?}: {other:?}"),
+            }
+        }
+
+        fn two_kinds(name: &str) -> Layout {
+            let instances = [(1, VisualKind::Loudness), (2, VisualKind::Stereometer)]
+                .map(|(id, kind)| VisualInstance::new(InstanceId(id), kind));
+            Layout {
+                name: LayoutName::new(name).unwrap(),
+                fits: Fits::Both,
+                placement: None,
+                row: VisualRow {
+                    instances: instances.into(),
+                },
+            }
+        }
+
+        fn save(app: &mut UiApp, name: &str) {
+            let _ = update(app, Message::SaveLayout(name.to_owned()));
+        }
+
+        #[test]
+        fn the_store_lives_in_the_settings_folder() {
+            let (dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+            assert_eq!(path.parent(), Some(dir.path().join("layouts").as_path()));
+        }
+
+        #[test]
+        fn applying_a_layout_is_one_write_and_undoable_in_layout_mode() {
+            let (_dir, mut app) = app(&four_blocks());
+            app.layouts.save(&two_kinds("Two")).unwrap();
+            let _ = update(&mut app, Message::ToggleLayoutMode);
+            let before_row = current_row(&app);
+            let before = app.settings_handle.writes();
+
+            let _ = update(&mut app, Message::ApplyLayout("two".to_owned()));
+
+            assert_eq!(app.settings_handle.writes() - before, 1);
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            assert_eq!(app.layout_history.len(), 1);
+            let _ = update(&mut app, Message::UndoLayout);
+            assert_eq!(current_row(&app), before_row);
+        }
+
+        #[test]
+        fn applying_outside_layout_mode_records_nothing() {
+            let (_dir, mut app) = app(&four_blocks());
+            app.layouts.save(&two_kinds("Two")).unwrap();
+            let _ = update(&mut app, Message::ApplyLayout("Two".to_owned()));
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            assert!(app.layout_history.is_empty());
+        }
+
+        #[test]
+        fn a_launch_that_switches_modes_records_the_row_it_replaced() {
+            use crate::persistence::layouts::ApplyTarget;
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = update(&mut app, Message::ToggleLayoutMode);
+            let bar_before = app.settings_handle.borrow().data.visuals.bar.clone();
+            let mut layout = two_kinds("Bar only");
+            layout.fits = Fits::Bar;
+
+            let edit = RowEdit::Apply(Box::new(layout), ApplyTarget::Launch);
+            let _ = app.edit_row(RowMode::Window, edit);
+
+            assert_eq!(app.mode_in_use(), RowMode::Bar);
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            assert_eq!(app.layout_history, [(RowMode::Bar, bar_before.clone())]);
+            let _ = update(&mut app, Message::UndoLayout);
+            assert_eq!(app.settings_handle.borrow().data.visuals.bar, bar_before);
+        }
+
+        #[test]
+        fn applying_default_is_reset() {
+            let settings = four_blocks();
+            let (_dir, mut applied) = app(&settings);
+            let (_dir2, mut reset) = app(&settings);
+            for app in [&mut applied, &mut reset] {
+                drop_first_last(app);
+            }
+
+            let _ = update(&mut applied, Message::ApplyLayout("Default".to_owned()));
+            let _ = reset.edit_row(RowMode::Window, RowEdit::Reset);
+
+            assert_eq!(current_row(&applied), current_row(&reset));
+            assert_eq!(
+                applied.settings_handle.borrow().data,
+                reset.settings_handle.borrow().data
+            );
+        }
+
+        #[test]
+        fn a_vanished_layout_is_told_and_changes_nothing() {
+            let (_dir, mut app) = app(&four_blocks());
+            let before = app.settings_handle.writes();
+            let _ = update(&mut app, Message::ApplyLayout("Gone".to_owned()));
+            assert_eq!(app.settings_handle.writes(), before);
+            assert_eq!(row_ids(&app), [1, 2, 3, 4]);
+            assert_eq!(
+                app.refusal_toast(),
+                Some(r#"layout "Gone" no longer exists"#)
+            );
+        }
+
+        #[test]
+        fn an_absent_monitor_is_told_and_the_bar_stays_on_its_own() {
+            let monitor = "Sightline test monitor, never connected";
+            let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
+            let mut layout = two_kinds("Away");
+            layout.placement = Some(BarPlacement {
+                height: BarHeight::must(80),
+                alignment: BarAlignment::Top,
+                monitor: Some(monitor.to_owned()),
+            });
+            app.layouts.save(&layout).unwrap();
+
+            let _ = update(&mut app, Message::ApplyLayout("Away".to_owned()));
+
+            assert_eq!(
+                app.refusal_toast(),
+                Some("saved monitor not connected; using the default monitor")
+            );
+            let bar = app.settings_handle.borrow().data.bar.clone();
+            assert_eq!((bar.height.get(), bar.alignment), (80, BarAlignment::Top));
+            assert_eq!(bar.monitor, None);
+
+            // A monitor chosen in the settings is named.
+            let _ = app.edit_row(RowMode::Bar, RowEdit::Reset);
+            app.settings_handle
+                .edit(|s| s.bar.monitor = Some("Desk".to_owned()));
+            let _ = update(&mut app, Message::ApplyLayout("Away".to_owned()));
+            assert_eq!(
+                app.refusal_toast(),
+                Some("saved monitor not connected; using Desk")
+            );
+        }
+
+        #[test]
+        fn saving_takes_the_mode_in_use_with_its_placement() {
+            // 80, not the default 100, so a copied height shows.
+            let (_dir, mut app) = app(&serde_json::json!({
+                "bar": {"enabled": true, "height": 80, "alignment": "top", "monitor": "X"},
+            }));
+            assert_eq!(app.mode_in_use(), RowMode::Bar);
+
+            save(&mut app, "Reel EDM");
+
+            let layout = app.layouts.find("Reel EDM").unwrap().layout;
+            assert_eq!(layout.name.as_str(), "Reel EDM");
+            assert_eq!(layout.fits, Fits::Bar);
+            assert_eq!(
+                layout.placement,
+                Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Top,
+                    monitor: Some("X".to_owned()),
+                })
+            );
+            assert_eq!(layout.row, app.settings_handle.borrow().data.visuals.bar);
+            assert_eq!(app.refusal_toast(), Some(r#"saved layout "Reel EDM""#));
+
+            // From the window: the window row, and no placement.
+            let (_dir2, mut app) = self::app(&four_blocks());
+            save(&mut app, "Desk");
+            let layout = app.layouts.find("Desk").unwrap().layout;
+            assert_eq!(layout.fits, Fits::Window);
+            assert_eq!(layout.placement, None);
+            assert_eq!(layout.row, current_row(&app));
+        }
+
+        #[test]
+        fn saving_over_an_own_layout_asks_first() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+            let first = std::fs::read(&path).unwrap();
+            drop_first_last(&mut app);
+
+            save(&mut app, " a ");
+            assert!(matches!(
+                app.layout_confirm,
+                Some(LayoutConfirm::Replace(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), first, "nothing yet");
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.layouts.find("A").unwrap().layout.row, current_row(&app));
+            assert_eq!(file_of(&app, "A"), path, "the same file");
+            assert_eq!(app.refusal_toast(), Some(r#"saved layout "a""#));
+
+            // A cancel keeps the file as it is.
+            let saved = std::fs::read(&path).unwrap();
+            let remove = VisualsMessage::RemoveRequested(InstanceId(2));
+            let _ = update(&mut app, Message::Visuals(remove));
+            save(&mut app, "A");
+            let _ = update(&mut app, Message::CancelLayoutConfirm);
+            assert_eq!(app.layout_confirm, None);
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+
+        #[test]
+        fn a_reserved_name_is_refused_with_a_note() {
+            let (dir, mut app) = app(&four_blocks());
+            save(&mut app, "default");
+            assert!(!dir.path().join("layouts").exists());
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(
+                app.refusal_toast(),
+                Some(r#""default" is a built-in layout; pick another name"#)
+            );
+        }
+
+        #[test]
+        fn an_empty_name_saves_nothing() {
+            let (dir, mut app) = app(&four_blocks());
+            save(&mut app, "   ");
+            assert!(!dir.path().join("layouts").exists());
+            assert_eq!(app.layout_confirm, None);
+        }
+
+        #[test]
+        fn changing_the_row_never_rewrites_a_layout() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+            let bytes = std::fs::read(&path).unwrap();
+            let _ = update(&mut app, Message::ToggleLayoutMode);
+
+            drop_first_last(&mut app);
+            let resized =
+                VisualsMessage::PaneResized(vec![(InstanceId(1), 150.0), (InstanceId(2), 300.0)]);
+            let _ = update(&mut app, Message::Visuals(resized));
+            let remove = VisualsMessage::RemoveRequested(InstanceId(3));
+            let _ = update(&mut app, Message::Visuals(remove));
+            let _ = update(&mut app, Message::UndoLayout);
+            let _ = update(&mut app, Message::ApplyLayout("A".to_owned()));
+            app.settings_handle.flush();
+
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        /// The names the Layouts page lists, in the store's order.
+        fn listed(app: &UiApp) -> Vec<String> {
+            let entries = app.config_page.listed_layouts();
+            entries.iter().map(|e| e.layout.name.to_string()).collect()
+        }
+
+        #[test]
+        fn the_page_lists_the_layouts_again_after_a_save_or_a_delete() {
+            let (_dir, mut app) = app(&four_blocks());
+            app.layouts.save(&two_kinds("Two")).unwrap();
+            assert!(listed(&app).is_empty(), "read only when the page opens");
+            let _ = app.show_tab(ConfigTab::Layouts);
+            assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
+            assert_eq!(listed(&app), ["Default", "Two"]);
+
+            let typed = ConfigMessage::LayoutNameInput("A".to_owned());
+            let _ = update(&mut app, Message::Config(typed));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::SaveLayout("A".into())),
+            );
+            assert_eq!(listed(&app), ["Default", "A", "Two"]);
+            assert_eq!(
+                app.config_page.layout_name(),
+                "",
+                "the field empties once saved"
+            );
+
+            // A replace waits for its yes, and the name stays typed until then.
+            let typed = ConfigMessage::LayoutNameInput("a".to_owned());
+            let _ = update(&mut app, Message::Config(typed));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::SaveLayout("a".into())),
+            );
+            assert!(matches!(
+                app.layout_confirm,
+                Some(LayoutConfirm::Replace(_))
+            ));
+            assert_eq!(app.config_page.layout_name(), "a");
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::ConfirmLayoutReplace),
+            );
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.config_page.layout_name(), "");
+
+            let delete = ConfigMessage::DeleteLayout("Two".to_owned());
+            let _ = update(&mut app, Message::Config(delete));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::CancelLayoutConfirm),
+            );
+            assert_eq!(app.layout_confirm, None);
+            let delete = ConfigMessage::DeleteLayout("Two".to_owned());
+            let _ = update(&mut app, Message::Config(delete));
+            let _ = update(
+                &mut app,
+                Message::Config(ConfigMessage::ConfirmLayoutDelete),
+            );
+            // The replace kept the name as typed then.
+            assert_eq!(listed(&app), ["Default", "a"]);
+
+            // Apply, from the page.
+            let apply = ConfigMessage::ApplyLayout("Default".to_owned());
+            drop_first_last(&mut app);
+            let _ = update(&mut app, Message::Config(apply));
+            assert_eq!(row_ids(&app).len(), VisualKind::ALL.len());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_menu_entry_opens_the_layouts_page() {
+            use crate::ui::app::context_menu::MenuChoice;
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = app.on_menu_choice(InstanceId(1), MenuChoice::SaveLayout);
+            assert!(app.config_window.is_some());
+            assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
+            assert_eq!(listed(&app).first().map(String::as_str), Some("Default"));
+
+            // With the settings already open: the page, and its name field focused.
+            let _ = app.show_tab(ConfigTab::General);
+            let task = app.on_menu_choice(InstanceId(1), MenuChoice::SaveLayout);
+            assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
+            assert_eq!(widget_operations(task), 1, "the name field takes the focus");
+        }
+
+        #[test]
+        fn delete_asks_then_removes() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let path = file_of(&app, "A");
+
+            let _ = update(&mut app, Message::DeleteLayout("a".to_owned()));
+            assert!(matches!(app.layout_confirm, Some(LayoutConfirm::Delete(_))));
+            assert!(path.exists(), "nothing yet");
+            let _ = update(&mut app, Message::CancelLayoutConfirm);
+            let _ = update(&mut app, Message::ConfirmLayoutDelete);
+            assert!(path.exists(), "cancelled");
+
+            let _ = update(&mut app, Message::DeleteLayout("A".to_owned()));
+            // The other confirm is not this one's.
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert!(path.exists());
+            let _ = update(&mut app, Message::ConfirmLayoutDelete);
+            assert!(!path.exists());
+            assert_eq!(app.layouts.find("A"), None);
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.refusal_toast(), Some(r#"deleted layout "A""#));
+        }
+
+        #[test]
+        fn the_built_in_layout_cannot_be_deleted() {
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = update(&mut app, Message::DeleteLayout("Default".to_owned()));
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(
+                app.refusal_toast(),
+                Some(r#""Default" is a built-in layout"#)
+            );
+        }
+
+        #[test]
+        fn the_layout_saved_is_the_one_asked_for() {
+            // A replace confirmed later saves the row as it was when Save was pressed.
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            drop_first_last(&mut app);
+            let asked = current_row(&app);
+            save(&mut app, "A");
+            let remove = VisualsMessage::RemoveRequested(InstanceId(2));
+            let _ = update(&mut app, Message::Visuals(remove));
+            let _ = update(&mut app, Message::ConfirmLayoutReplace);
+            assert_eq!(app.layouts.find("A").unwrap().layout.row, asked);
+        }
+
+        // A launch with `--layout` handing its layout over to this instance.
+        #[cfg(windows)]
+        mod handover {
+            use super::*;
+            use crate::ui::app::handover::Handover;
+            use crate::ui::app::windowing::MainWindow;
+
+            const EVENT: &str = "Local\\SightlineMeters.Applied.1234.0";
+
+            thread_local! {
+                static SIGNALLED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            }
+
+            /// Records the events the app sets, in place of `SetEvent`.
+            fn record(event: &str) {
+                SIGNALLED.with_borrow_mut(|names| names.push(event.to_owned()));
+            }
+
+            fn signalled() -> Vec<String> {
+                SIGNALLED.with_borrow(Clone::clone)
+            }
+
+            /// The `app` fixture, recording the events it sets from an empty record.
+            fn handover_app(settings: &serde_json::Value) -> (tempfile::TempDir, UiApp) {
+                SIGNALLED.with_borrow_mut(Vec::clear);
+                let (dir, mut app) = app(settings);
+                app.signal_on_screen = record;
+                (dir, app)
+            }
+
+            fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
+                let handover = Handover {
+                    layout: layout.to_owned(),
+                    event: EVENT.to_owned(),
+                };
+                update(app, Message::LayoutHandedOver(handover))
+            }
+
+            fn layout_kinds(layout: &Layout) -> Vec<VisualKind> {
+                layout.row.instances.iter().map(|i| i.kind).collect()
+            }
+
+            /// How many window actions, such as a focus, `task` holds.
+            fn window_actions(task: Task<Message>) -> usize {
+                use iced::futures::{StreamExt, executor::block_on};
+                let actions: Vec<_> = iced_runtime::task::into_stream(task)
+                    .map_or_default(|stream| block_on(stream.collect()));
+                let is_window = |action: &&iced_runtime::Action<Message>| {
+                    matches!(action, iced_runtime::Action::Window(_))
+                };
+                actions.iter().filter(is_window).count()
+            }
+
+            #[test]
+            fn a_handover_mid_gesture_leaves_layout_mode_first() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                let layout = two_kinds("Two");
+                app.layouts.save(&layout).unwrap();
+                let _ = update(&mut app, Message::ToggleLayoutMode);
+                let remove = VisualsMessage::RemoveRequested(InstanceId(2));
+                let _ = update(&mut app, Message::Visuals(remove));
+                assert_eq!(app.layout_history.len(), 1);
+                app.add_list_open = true;
+                app.adding = Some(VisualKind::Spectrum);
+
+                let _ = hand_over(&mut app, "two");
+
+                assert!(!app.layout_mode);
+                assert!(app.layout_history.is_empty());
+                assert!(!app.add_list_open);
+                assert_eq!(app.adding, None);
+                assert_eq!(kinds(&app), layout_kinds(&layout));
+            }
+
+            #[test]
+            fn a_handover_dismisses_a_pending_confirm() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                save(&mut app, "A");
+                let path = file_of(&app, "A");
+                let bytes = std::fs::read(&path).unwrap();
+                drop_first_last(&mut app);
+                save(&mut app, "A");
+                assert!(matches!(
+                    app.layout_confirm,
+                    Some(LayoutConfirm::Replace(_))
+                ));
+
+                let _ = hand_over(&mut app, "A");
+
+                assert_eq!(app.layout_confirm, None);
+                let _ = update(&mut app, Message::ConfirmLayoutReplace);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+
+            #[test]
+            fn the_event_is_signalled_after_the_next_frame() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let main = app.main_window.id().expect("a main window");
+
+                let _ = hand_over(&mut app, "Two");
+                assert!(signalled().is_empty(), "not before a frame");
+                // Another window's frame is not the row's.
+                let _ = update(&mut app, Message::HandoverFrame(window::Id::unique()));
+                assert!(signalled().is_empty());
+
+                let task = update(&mut app, Message::HandoverFrame(main));
+                assert_eq!(signalled(), [EVENT]);
+                assert!(app.pending_handover.is_none());
+                assert_eq!(window_actions(task), 0, "a handover never takes the focus");
+                let _ = update(&mut app, Message::HandoverFrame(main));
+                assert_eq!(signalled(), [EVENT], "once");
+            }
+
+            #[test]
+            fn a_vanished_layout_is_never_signalled() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                let before = current_row(&app);
+                let _ = hand_over(&mut app, "Gone");
+                assert!(app.pending_handover.is_none());
+                let main = app.main_window.id().unwrap();
+                let _ = update(&mut app, Message::HandoverFrame(main));
+                assert!(signalled().is_empty());
+                assert_eq!(current_row(&app), before);
+            }
+
+            #[test]
+            fn a_bar_layout_handed_to_a_window_switches_to_the_bar() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                let added = BarOutputEvent::Added;
+                let _ = update(&mut app, Message::BarOutput(1, Some("Desk".into()), added));
+                let mut layout = two_kinds("Bar only");
+                layout.fits = Fits::Bar;
+                layout.placement = Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Top,
+                    monitor: None,
+                });
+                app.layouts.save(&layout).unwrap();
+                let window = app.main_window.id().unwrap();
+
+                let _ = hand_over(&mut app, "Bar only");
+
+                assert_eq!(app.mode_in_use(), RowMode::Bar);
+                assert_eq!(kinds(&app), layout_kinds(&layout));
+                let MainWindow::Bar(Some(bar)) = app.main_window else {
+                    panic!("the bar opens in place of the window");
+                };
+                assert_ne!(bar, window);
+                // Not on screen until the shell gives the new bar its strip.
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert!(signalled().is_empty());
+                let _ = update(&mut app, Message::BarWindowOutput(bar, Some(1)));
+                assert!(signalled().is_empty(), "placed, not drawn yet");
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert_eq!(signalled(), [EVENT]);
+            }
+
+            #[test]
+            fn a_bar_that_moves_is_on_screen_once_placed_again() {
+                let (_dir, mut app) = handover_app(&serde_json::json!({"bar": {"enabled": true}}));
+                let bar = window::Id::unique();
+                app.main_window = MainWindow::Bar(Some(bar));
+                let mut layout = two_kinds("Top");
+                layout.placement = Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Top,
+                    monitor: None,
+                });
+                app.layouts.save(&layout).unwrap();
+                app.layouts.save(&two_kinds("Same place")).unwrap();
+
+                let _ = hand_over(&mut app, "Top");
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert!(signalled().is_empty(), "the bar moves first");
+                let _ = update(&mut app, Message::BarWindowOutput(bar, None));
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert_eq!(signalled(), [EVENT]);
+
+                // A layout that leaves the bar where it is needs only a frame.
+                let _ = hand_over(&mut app, "Same place");
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert_eq!(signalled(), [EVENT, EVENT]);
+            }
+
+            #[test]
+            fn a_handover_mid_bar_resize_keeps_the_layout_s_height() {
+                let (_dir, mut app) = handover_app(&serde_json::json!({"bar": {"enabled": true}}));
+                let bar = window::Id::unique();
+                app.main_window = MainWindow::Bar(Some(bar));
+                let mut layout = two_kinds("Tall");
+                layout.placement = Some(BarPlacement {
+                    height: BarHeight::must(80),
+                    alignment: BarAlignment::Bottom,
+                    monitor: None,
+                });
+                app.layouts.save(&layout).unwrap();
+                let _ = update(&mut app, Message::BarResizeStart);
+                let _ = update(
+                    &mut app,
+                    Message::BarResizeMove(iced::Point::new(0.0, 300.0)),
+                );
+                let _ = update(
+                    &mut app,
+                    Message::BarResizeMove(iced::Point::new(0.0, 150.0)),
+                );
+                let dragged = app.bar_resize_state.as_ref().unwrap().pending_height;
+                assert_ne!(dragged, BarHeight::must(80));
+
+                let _ = hand_over(&mut app, "Tall");
+                // The button's release still arrives after the handover.
+                let _ = update(&mut app, Message::BarResizeEnd);
+
+                let bar_settings = app.settings_handle.borrow().data.bar.clone();
+                assert_eq!(bar_settings.height, BarHeight::must(80));
+            }
+
+            #[test]
+            fn a_window_layout_handed_to_a_bar_signals_on_the_new_window() {
+                let (_dir, mut app) = handover_app(&serde_json::json!({"bar": {"enabled": true}}));
+                let bar = window::Id::unique();
+                app.main_window = MainWindow::Bar(Some(bar));
+                let mut layout = two_kinds("Desk");
+                layout.fits = Fits::Window;
+                app.layouts.save(&layout).unwrap();
+
+                let _ = hand_over(&mut app, "Desk");
+
+                assert_eq!(app.mode_in_use(), RowMode::Window);
+                let MainWindow::Window(window) = app.main_window else {
+                    panic!("the window opens in place of the bar");
+                };
+                assert_ne!(window, bar);
+                // The old bar, still closing, is not the layout on screen.
+                let _ = update(&mut app, Message::HandoverFrame(bar));
+                assert!(signalled().is_empty());
+                let _ = update(&mut app, Message::HandoverFrame(window));
+                assert_eq!(signalled(), [EVENT]);
+            }
+
+            #[test]
+            fn only_the_main_window_s_frames_are_listened_to() {
+                let (main, other) = (window::Id::unique(), window::Id::unique());
+                let frame = main_window_frame((Some(main), main));
+                assert!(matches!(frame, Some(Message::HandoverFrame(id)) if id == main));
+                assert!(main_window_frame((Some(main), other)).is_none());
+                assert!(main_window_frame((None, other)).is_none());
+            }
+
+            #[test]
+            fn the_instance_waits_as_long_as_the_launch() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let before = Instant::now();
+                let _ = hand_over(&mut app, "Two");
+                let after = Instant::now();
+                let deadline = app.pending_handover.as_ref().unwrap().deadline;
+                let budget = crate::single_instance::HANDOVER_WAIT;
+                assert!(before + budget <= deadline && deadline <= after + budget);
+            }
+
+            #[test]
+            fn a_pending_handover_expires_without_any_frame() {
+                // A minimized window draws no frame: only the timer ends the wait.
+                let (_dir, mut app) = handover_app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let idle = app.subscription().units();
+
+                let _ = hand_over(&mut app, "Two");
+                let deadline = app.pending_handover.as_ref().unwrap().deadline;
+                assert_eq!(
+                    app.subscription().units(),
+                    idle + 2,
+                    "the frames and the deadline"
+                );
+                // The timer's tick before the deadline keeps it.
+                let _ = update(&mut app, Message::Refresh);
+                app.expire_handover(deadline - Duration::from_millis(1));
+                assert!(app.pending_handover.is_some());
+
+                app.expire_handover(deadline);
+                assert!(app.pending_handover.is_none());
+                // And through the timer's own tick, once the deadline is reached.
+                let _ = hand_over(&mut app, "Two");
+                app.pending_handover.as_mut().unwrap().deadline = Instant::now();
+                let _ = update(&mut app, Message::Refresh);
+                assert!(app.pending_handover.is_none());
+                assert_eq!(app.subscription().units(), idle, "the listener stops");
+                let main = app.main_window.id().unwrap();
+                let _ = update(&mut app, Message::HandoverFrame(main));
+                assert!(signalled().is_empty());
+            }
+
+            #[test]
+            fn a_frame_past_the_deadline_signals_nothing() {
+                let (_dir, mut app) = handover_app(&four_blocks());
+                app.layouts.save(&two_kinds("Two")).unwrap();
+                let main = app.main_window.id().unwrap();
+                let _ = hand_over(&mut app, "Two");
+                let deadline = app.pending_handover.as_ref().unwrap().deadline;
+
+                let _ = app.on_handover_frame(main, deadline);
+
+                assert!(signalled().is_empty());
+                assert!(app.pending_handover.is_none());
+            }
+        }
     }
 }
