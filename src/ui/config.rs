@@ -55,8 +55,8 @@ fn page_entries(has_bar: bool) -> Vec<(&'static str, ConfigTab)> {
     entries
 }
 
-/// A connected monitor, as the Layouts page's sketches need it: its width in physical
-/// pixels.
+/// A connected monitor, as the Layouts page's sketches need it: its width in logical
+/// pixels (physical width over the monitor's DPI scale), like a bar's height.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) struct MonitorWidth {
     pub name: String,
@@ -71,7 +71,7 @@ const SCHEMATIC_MIN_HEIGHT: f32 = 14.0;
 /// A bar's width when no monitor is known.
 const FALLBACK_BAR_WIDTH: u32 = 1920;
 
-/// What the layouts' sketches show, in pixels: in bar mode the bar, as wide as its monitor
+/// What the layouts' sketches show, in logical pixels: in bar mode the bar, as wide as its monitor
 /// (else the primary, else 1920 px); in window mode the main window.
 fn schematic_frame(data: &UiSettings, monitors: &[MonitorWidth]) -> Size {
     match data.row_mode() {
@@ -320,6 +320,7 @@ impl ConfigPage {
     pub(in crate::ui) fn commit_edits(&mut self) {
         self.update(ConfigMessage::BgPalette(PaletteEvent::Commit));
         self.update(ConfigMessage::RecipePalette(PaletteEvent::Commit));
+        self.finish_rename();
     }
 
     pub(in crate::ui) fn refresh_registry(&mut self) {
@@ -526,6 +527,9 @@ impl ConfigPage {
     /// Shows another page, from its top.
     pub(in crate::ui) fn set_tab(&mut self, tab: ConfigTab) {
         if self.tab != tab {
+            if self.tab == ConfigTab::Layouts {
+                self.finish_rename();
+            }
             self.tab = tab;
             self.scroll = ScrollGlow::default();
         }

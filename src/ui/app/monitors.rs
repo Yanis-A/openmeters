@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     MONITORINFOF_PRIMARY, MSG, PostMessageW, RegisterClassW, SetTimer, WM_APP, WM_DISPLAYCHANGE,
@@ -42,6 +43,7 @@ const SAFETY_TIMER: usize = 2;
 const SAFETY_RESCAN_MS: u32 = 30_000;
 const BUILT_IN_NAME: &str = "Built-in display";
 const QUERY_ATTEMPTS: usize = 4;
+const BASE_DPI: u32 = 96;
 
 #[derive(Debug, Clone)]
 pub(super) struct Monitor {
@@ -100,18 +102,31 @@ pub(crate) fn connected_names() -> Vec<String> {
     scan().into_iter().map(|monitor| monitor.name).collect()
 }
 
-/// The connected monitors' names and widths, in physical pixels, for the Layouts page's
-/// sketches.
+/// The connected monitors' names and widths, in logical pixels (as `bar.height` is), for
+/// the Layouts page's sketches.
 pub(crate) fn widths() -> Vec<MonitorWidth> {
-    let width = |monitor: &Monitor| (monitor.rect.right - monitor.rect.left).max(0) as u32;
     scan()
         .into_iter()
-        .map(|monitor| MonitorWidth {
-            width: width(&monitor),
-            name: monitor.name,
-            primary: monitor.primary,
+        .map(|monitor| {
+            let (mut dpi_x, mut dpi_y) = (BASE_DPI, BASE_DPI);
+            // SAFETY: plain out-parameters; on failure the base DPI stays.
+            let _ = unsafe {
+                GetDpiForMonitor(monitor.handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+            };
+            let physical = (monitor.rect.right - monitor.rect.left).max(0) as u32;
+            MonitorWidth {
+                width: logical_width(physical, dpi_x),
+                name: monitor.name,
+                primary: monitor.primary,
+            }
         })
         .collect()
+}
+
+/// `physical` pixels at `dpi`, in logical pixels: the inverse of the bar height's scaling.
+fn logical_width(physical: u32, dpi: u32) -> u32 {
+    let dpi = u64::from(dpi.max(1));
+    ((u64::from(physical) * u64::from(BASE_DPI) + dpi / 2) / dpi) as u32
 }
 
 unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -416,7 +431,7 @@ pub(super) fn events(_: &()) -> async_channel::Receiver<Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fallback_name, monitor_id, unique_names};
+    use super::{fallback_name, logical_width, monitor_id, unique_names};
 
     #[test]
     fn repeated_monitor_names_are_numbered() {
@@ -432,5 +447,15 @@ mod tests {
         assert_eq!(monitor_id(r"\\.\DISPLAY1"), monitor_id(r"\\.\DISPLAY1"));
         assert_ne!(monitor_id(r"\\.\DISPLAY1"), monitor_id(r"\\.\DISPLAY2"));
         assert_eq!(fallback_name(r"\\.\DISPLAY2"), "Display 2");
+    }
+
+    #[test]
+    fn widths_are_logical_pixels() {
+        assert_eq!(logical_width(2560, 96), 2560);
+        // 150 % scale: 2560 physical pixels are 1707 logical ones.
+        assert_eq!(logical_width(2560, 144), 1707);
+        assert_eq!(logical_width(3840, 192), 1920);
+        assert_eq!(logical_width(0, 96), 0);
+        assert_eq!(logical_width(1920, 0), 1920 * 96);
     }
 }
