@@ -20,7 +20,7 @@ use tracing::warn;
 mod builtin;
 
 const LAYOUTS_DIR: &str = "layouts";
-/// The built-in layout the Layouts page and `reset` start from.
+/// The key of the built-in layout `default_layout` hands out, which a reset applies.
 const DEFAULT_KEY: &str = "default";
 /// Longest file stem made from a name, in characters; a longer name is cut.
 const MAX_FILE_STEM: usize = 100;
@@ -68,7 +68,6 @@ pub fn default_layout() -> Layout {
     default.expect("the embedded Default layout reads").clone()
 }
 
-// In a module of its own, so the allow covers only what `choice_enum` adds.
 mod fits {
     #![allow(dead_code, reason = "choice_enum's ALL: nothing lists every fit")]
     crate::macros::choice_enum!(
@@ -88,7 +87,6 @@ impl Fits {
     }
 }
 
-// In a module of its own, so the allow covers only what `choice_enum` adds.
 mod category {
     crate::macros::choice_enum!(
         /// The group a built-in layout is listed under.
@@ -551,6 +549,9 @@ impl LayoutStore {
         if is_reserved(to) {
             return Err(LayoutError::Reserved);
         }
+        if from == to {
+            return Ok(());
+        }
         let (from_key, to_key) = (from.key(), to.key());
         let own = self.own();
         let Some(file) = own.iter().find(|file| file.key == from_key) else {
@@ -563,6 +564,9 @@ impl LayoutStore {
         layout.name = to.clone();
         let json = serde_json::to_string_pretty(&layout)
             .map_err(|err| LayoutError::Io(err.to_string()))?;
+        if from_key == to_key {
+            return self.respell(file, &json, to, &from_key);
+        }
         let path = self.free_path(to)?;
         PendingWrite::new(&path, &json)
             .and_then(PendingWrite::commit)
@@ -578,6 +582,32 @@ impl LayoutStore {
             }
         }
         result
+    }
+
+    /// Renames a layout to another spelling of its own name. Its own file would make
+    /// `free_path` pick " (2)", so the new content waits in a temporary file, the files
+    /// holding the key go, and the temporary file takes the plain name. A file that
+    /// cannot be removed leaves the layout where it was.
+    fn respell(
+        &self,
+        file: &OwnFile,
+        json: &str,
+        to: &LayoutName,
+        key: &str,
+    ) -> Result<(), LayoutError> {
+        let io = |err: std::io::Error| LayoutError::Io(err.to_string());
+        let mut pending = PendingWrite::new(&file.path, json).map_err(io)?;
+        let mut result = Ok(());
+        for old in self.read_own().iter().filter(|old| old.key == key) {
+            if let Err(err) = fs::remove_file(&old.path) {
+                warn!("[layouts] cannot remove {}: {err}", old.path.display());
+                result = result.and(Err(LayoutError::Io(err.to_string())));
+            }
+        }
+        // Without the old files gone, the new content would only be a second copy.
+        result?;
+        pending.target = self.free_path(to)?;
+        pending.commit().map_err(io)
     }
 
     /// The user's layouts sorted by key, one per name: the newest file wins.
@@ -1109,9 +1139,31 @@ mod tests {
         let to = LayoutName::new("Reel EDM").unwrap();
         assert_eq!(store.rename(&from, &to), Ok(()));
 
-        assert_eq!(files_in(&store.dir).len(), 1);
+        let files = files_in(&store.dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name().unwrap(), "Reel EDM.json");
         let found = store.find("reel edm").unwrap();
         assert_eq!(found.layout.name.as_str(), "Reel EDM");
+    }
+
+    #[test]
+    fn renaming_to_the_same_name_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        store.save(&bar_layout("Reel EDM")).unwrap();
+        let before: Vec<_> = files_in(&store.dir)
+            .into_iter()
+            .map(|path| (fs::read(&path).unwrap(), path))
+            .collect();
+
+        let name = LayoutName::new("Reel EDM").unwrap();
+        assert_eq!(store.rename(&name, &name), Ok(()));
+
+        let after: Vec<_> = files_in(&store.dir)
+            .into_iter()
+            .map(|path| (fs::read(&path).unwrap(), path))
+            .collect();
+        assert_eq!(after, before);
     }
 
     #[test]
