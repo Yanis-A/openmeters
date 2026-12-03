@@ -791,6 +791,14 @@ impl UiApp {
             return Task::none();
         };
         let mode = previous.snapshot.mode;
+        if mode != self.mode_in_use() {
+            // The mode in use stays, so nothing on screen changes: say what happened.
+            let row = match mode {
+                RowMode::Bar => "bar's",
+                RowMode::Window => "window's",
+            };
+            self.show_note(format!("restored the {row} previous layout"));
+        }
         self.edit_row(mode, RowEdit::RestorePrevious(Box::new(previous)))
     }
 

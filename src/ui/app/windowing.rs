@@ -720,6 +720,7 @@ impl UiApp {
             ResetLayout => return self.reset_layout(),
             // Once the window is open and shown, the name field takes the typing.
             SaveLayout => {
+                self.config_page.finish_rename();
                 let focus = iced::widget::operation::focus(crate::ui::config::LAYOUT_NAME_INPUT);
                 return self.show_tab(ConfigTab::Layouts).chain(focus);
             }

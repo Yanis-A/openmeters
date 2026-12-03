@@ -295,15 +295,18 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         // The Layouts page's buttons, which the app carries out.
         Message::Config(ConfigMessage::ApplyLayout(name)) => {
+            app.config_page.finish_rename();
             return handle(app, Message::ApplyLayout(name));
         }
         Message::Config(ConfigMessage::SaveLayout(name)) => {
             return handle(app, Message::SaveLayout(name));
         }
         Message::Config(ConfigMessage::DeleteLayout(name)) => {
+            app.config_page.finish_rename();
             return handle(app, Message::DeleteLayout(name));
         }
         Message::Config(ConfigMessage::RenameLayout(name)) => {
+            app.cancel_layout_confirm();
             app.config_page.start_rename(&name);
             return iced::widget::operation::focus(crate::ui::config::LAYOUT_NAME_INPUT);
         }
@@ -3075,6 +3078,12 @@ mod instance_tests {
             assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
             assert_eq!(listed(&app).first().map(String::as_str), Some("Default"));
 
+            // A rename left open does not turn the menu's Save into a rename.
+            app.config_page.start_rename("Old");
+            let _ = app.on_menu_choice(InstanceId(1), MenuChoice::SaveLayout);
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.config_page.layout_name(), "");
+
             // With the settings already open: the page, and its name field focused.
             let _ = app.show_tab(ConfigTab::General);
             let task = app.on_menu_choice(InstanceId(1), MenuChoice::SaveLayout);
@@ -3127,6 +3136,51 @@ mod instance_tests {
             assert_eq!(app.config_page.layout_name(), "");
             assert_eq!(app.config_page.renaming(), None);
             assert_eq!(app.refusal_toast(), Some(r#"renamed "A" to "B""#));
+        }
+
+        #[test]
+        fn a_rename_ends_with_the_page_or_the_window() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let rename = || Message::Config(ConfigMessage::RenameLayout("A".to_owned()));
+
+            // Leaving the Layouts tab.
+            let _ = app.show_tab(ConfigTab::Layouts);
+            let _ = update(&mut app, rename());
+            let _ = app.show_tab(ConfigTab::General);
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.config_page.layout_name(), "");
+
+            // Applying or deleting from the page.
+            let _ = app.show_tab(ConfigTab::Layouts);
+            let _ = update(&mut app, rename());
+            let apply = ConfigMessage::ApplyLayout("Default".to_owned());
+            let _ = update(&mut app, Message::Config(apply));
+            assert_eq!(app.config_page.renaming(), None);
+            let _ = update(&mut app, rename());
+            let delete = ConfigMessage::DeleteLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(delete));
+            assert_eq!(app.config_page.renaming(), None);
+
+            // Closing the window.
+            let _ = update(&mut app, rename());
+            app.config_page.commit_edits();
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.config_page.layout_name(), "");
+        }
+
+        #[test]
+        fn starting_a_rename_drops_a_pending_confirm() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let _ = update(&mut app, Message::DeleteLayout("A".to_owned()));
+            assert!(app.layout_confirm.is_some());
+
+            let rename = ConfigMessage::RenameLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(rename));
+
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.config_page.renaming(), Some("A"));
         }
 
         #[test]
@@ -3408,6 +3462,21 @@ mod instance_tests {
             assert_eq!(app.mode_in_use(), RowMode::Window);
             assert_eq!((bar_shape(&app), placement(&app)), bar_before);
             assert_eq!(app.settings_handle.borrow().data.visuals.window, window_row);
+            // Nothing on screen changed, so the user is told.
+            assert_eq!(
+                app.refusal_toast(),
+                Some("restored the bar's previous layout")
+            );
+        }
+
+        #[test]
+        fn restoring_the_mode_in_use_adds_no_note() {
+            let (_dir, mut app) = app(&tuned_bar());
+            let apply = Message::ApplyLayout("Default mirrored".to_owned());
+            let _ = update(&mut app, apply);
+            app.refusal_toast = None;
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+            assert_eq!(app.refusal_toast(), None);
         }
 
         #[test]

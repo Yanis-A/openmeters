@@ -210,7 +210,8 @@ with Sightline; your own are the ones you save.
 - **Restore previous layout** puts back what the last layout replaced:
   the row, and in the bar its height, edge and monitor. That last layout
   may come from the Layouts page, the menu, Random layout, Reset layout
-  or `--layout`. It keeps one level: restoring again goes back and forth,
+  or a `--layout` sent to a running Sightline (the first launch records
+  nothing). It keeps one level: restoring again goes back and forth,
   until Sightline closes. It never switches between bar and window.
   `ctrl+z` while editing the layout still undoes only changes to the row.
 - **Settings → Layouts** lists **My layouts** first, then the ready-made
