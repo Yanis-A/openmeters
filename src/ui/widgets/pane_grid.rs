@@ -22,9 +22,9 @@ const DIVIDER_HIT_WIDTH: f32 = 8.0;
 const MIN_DIVIDER_TRAVEL: f32 = 0.5;
 const EPS: f32 = 0.001;
 /// The title strip laid over the top of each block in layout mode.
-const STRIP_HEIGHT: f32 = 20.0;
+pub(in crate::ui) const STRIP_HEIGHT: f32 = 20.0;
 /// Below this grid height the strip shrinks to a row of icons in the block's top-left corner.
-const COMPACT_BELOW: f32 = 48.0;
+pub(in crate::ui) const COMPACT_BELOW: f32 = 48.0;
 const COMPACT_ICON: f32 = 16.0;
 /// The least a compact control shrinks to, still easy to click.
 const COMPACT_MIN_ICON: f32 = 12.0;
@@ -166,16 +166,14 @@ pub struct Editing<Message> {
     pub on_duplicate: fn(Pane) -> Message,
     pub on_settings: fn(Pane) -> Message,
     pub on_remove: fn(Pane) -> Message,
-    /// In a bar, the row it becomes once layout mode ends: the divider label then also
-    /// shows where the edge will be there. In a window, none.
+    /// In a bar, the row it shows: the divider label then also shows where the edge is,
+    /// in the bar's physical pixels. In a window, none.
     pub full_row: Option<FullRow>,
 }
 
-/// The row a bar shows once layout mode ends, from the narrower one being arranged.
+/// The row of a bar, which layout mode arranges at its final width.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FullRow {
-    /// How much wider it is: the room layout mode's chips take at its right end.
-    pub reserve: f32,
     /// Physical pixels per logical pixel on the bar's monitor.
     pub scale: f32,
 }
@@ -652,7 +650,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
 
     /// The label shown while `resizing` a row `row` px wide and tall. In a bar, it ends with
     /// where the divider will be once layout mode ends, in physical pixels from the bar's
-    /// left: the widths, taken as bases, solved at the full row's width.
+    /// left: the widths, taken as bases, solved at the row's width.
     fn share_label(&self, resizing: &ResizeState, row: Size) -> Option<String> {
         let share = resizing.share()?;
         let Some(full_row) = self.editing.as_ref().and_then(|editing| editing.full_row) else {
@@ -661,7 +659,7 @@ impl<'a, Message: 'a> PaneGrid<'a, Message> {
         let specs = (self.width_specs(row.height))
             .zip(&resizing.current)
             .map(|((min, _, max), &width)| (min, width, max));
-        let widths = solve_widths(specs, row.width + full_row.reserve);
+        let widths = solve_widths(specs, row.width);
         let edge: f32 = widths.iter().take(resizing.divider + 1).sum();
         let x = (edge * full_row.scale).round().max(0.0) as u32;
         Some(format!("{share} · x {x}"))
@@ -2820,10 +2818,9 @@ mod tests {
 
     #[test]
     fn the_bar_label_shows_the_final_edge_in_pixels() {
-        // Spectrum, loudness, spectrogram: the loudness meter keeps its 140 px, so the edge
-        // after it does not move in proportion to the row once the chips' room comes back.
+        // Spectrum, loudness, spectrogram: layout mode arranges the bar's row at its full
+        // width, so the label reads the edge where the row has it.
         let limits = [STRETCHY, LOUDNESS, STRETCHY];
-        let reserve = 99.0;
         let drag = |widths: &[f32], full_row: Option<FullRow>, left: f32| {
             let mut grid = GridDriver::new(
                 &PANES[..3],
@@ -2843,28 +2840,20 @@ mod tests {
             grid.share().expect("a share label")
         };
 
-        // 1920 px at 100 %, 1821 px while arranging: 774.4 px and 140 px of 1821 are
-        // 820 px and 140 px of 1920, an edge at 960 (in proportion it would be at 964).
-        let full_row = FullRow {
-            reserve,
-            scale: 1.0,
-        };
-        let row = [700.0, 140.0, 981.0];
-        assert_eq!(drag(&row, Some(full_row), 774.4), "43 % · 50 % · x 960");
+        // 1920 px at 100 %: 820 px and 140 px, an edge at 960.
+        let full_row = FullRow { scale: 1.0 };
+        let row = [700.0, 140.0, 1080.0];
+        assert_eq!(drag(&row, Some(full_row), 820.0), "43 % · 50 % · x 960");
 
-        // 1920 px at 125 % are 1536 logical px, 1437 px while arranging: 583.47 px of the
-        // 1297 px the stretchy blocks share are 628 px of 1396, an edge at 768 px, 960
+        // 1920 px at 125 % are 1536 logical px: 628 px and 140 px, an edge at 768 px, 960
         // physical.
-        let full_row = FullRow {
-            reserve,
-            scale: 1.25,
-        };
-        let row = [500.0, 140.0, 797.0];
-        assert_eq!(drag(&row, Some(full_row), 583.47), "41 % · 50 % · x 960");
+        let full_row = FullRow { scale: 1.25 };
+        let row = [500.0, 140.0, 896.0];
+        assert_eq!(drag(&row, Some(full_row), 628.0), "41 % · 50 % · x 960");
 
         // In a window, the label is unchanged.
-        let row = [700.0, 140.0, 981.0];
-        assert_eq!(drag(&row, None, 774.4), "43 % · 50 %");
+        let row = [700.0, 140.0, 1080.0];
+        assert_eq!(drag(&row, None, 820.0), "43 % · 50 %");
     }
 
     #[test]

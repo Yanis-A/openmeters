@@ -13,7 +13,6 @@ use iced::advanced::text::Renderer as TextRenderer;
 use iced::widget::text::Wrapping;
 use iced::widget::{MouseArea, button, container, mouse_area, row, text};
 use iced::{Element, Length};
-use std::sync::OnceLock;
 
 const ADD_LABEL: &str = "+ Add";
 const DONE_LABEL: &str = "Done";
@@ -21,11 +20,9 @@ const DONE_LABEL: &str = "Done";
 const KIND_SPACING: f32 = 4.0;
 const CHIP_SPACING: f32 = 6.0;
 /// Layout mode's chips keep this far from the window's edges, and in a bar from its
-/// right end and its edge away from the resize handle.
+/// right end and its lower edge (or the resize handle along it).
 pub(in crate::ui) const WINDOW_CHIPS_INSET: [u16; 2] = [8, 8];
 pub(in crate::ui) const BAR_CHIPS_INSET: [u16; 2] = [2, 8];
-/// Between the row and the chips at a bar's right end.
-const BAR_CHIPS_GAP: f32 = 4.0;
 
 #[derive(Debug, Clone)]
 pub enum VisualsMessage {
@@ -106,35 +103,6 @@ fn chip_text_size(compact: bool) -> f32 {
     } else {
         theme::BODY_TEXT_SIZE
     }
-}
-
-/// The width of a layout chip labelled `label`: its text measured as the text widget
-/// measures it, and its padding.
-fn chip_width(label: &str, compact: bool) -> f32 {
-    use iced::advanced::text::{self as core_text, Paragraph as _};
-    let paragraph = <iced::Renderer as TextRenderer>::Paragraph::with_text(core_text::Text {
-        content: label,
-        bounds: iced::Size::INFINITE,
-        size: iced::Pixels(chip_text_size(compact)),
-        line_height: core_text::LineHeight::default(),
-        font: iced::Font::default(),
-        align_x: core_text::Alignment::Default,
-        align_y: iced::alignment::Vertical::Top,
-        shaping: core_text::Shaping::default(),
-        wrapping: Wrapping::None,
-    });
-    paragraph.min_bounds().width + 2.0 * f32::from(chip_padding(compact)[1])
-}
-
-/// How much of a bar's right end layout mode leaves its "+ Add" and "Done" chips: their
-/// width, their inset from the end, and a gap before the row. The kinds "+ Add" lists
-/// may run on over the row.
-pub(in crate::ui) fn bar_chips_reserve() -> f32 {
-    static RESERVE: OnceLock<f32> = OnceLock::new();
-    *RESERVE.get_or_init(|| {
-        let chips = chip_width(ADD_LABEL, true) + CHIP_SPACING + chip_width(DONE_LABEL, true);
-        chips + f32::from(BAR_CHIPS_INSET[1]) + BAR_CHIPS_GAP
-    })
 }
 
 /// Layout mode's chips: the kinds when `open`, "+ Add" and "Done". `compact` makes them
@@ -441,22 +409,22 @@ mod tests {
     }
 
     #[test]
-    fn a_bar_leaves_add_and_done_the_room_they_take() {
-        let width = 1000.0;
-        let reserve = bar_chips_reserve();
-        let free_from = width - reserve + BAR_CHIPS_GAP;
-        let [add, done] = bar_chips(false, width);
-        // Laid out by the widgets themselves, "+ Add" starts where the reserve leaves it
-        // room, and "Done" ends at the inset.
-        assert!((add.x - free_from).abs() < 0.01, "{add:?} from {free_from}");
-        let end = width - f32::from(BAR_CHIPS_INSET[1]);
-        assert!(
-            (done.x + done.width - end).abs() < 0.01,
-            "{done:?} to {end}"
-        );
+    fn a_bar_s_chips_fit_between_the_strips_and_the_resize_handle() {
+        use crate::ui::app::BAR_RESIZE_HANDLE_THICKNESS;
+        use crate::ui::widgets::pane_grid::{COMPACT_BELOW, STRIP_HEIGHT};
+        // The lowest bar whose blocks have full strips along the top: "+ Add" and "Done",
+        // over its lower right corner and clear of the handle, stay below the strips, so
+        // they hide none of the last block's buttons.
+        let [add, done] = bar_chips(false, 1000.0);
+        let tallest = add.height.max(done.height);
+        let room = COMPACT_BELOW
+            - STRIP_HEIGHT
+            - BAR_RESIZE_HANDLE_THICKNESS
+            - f32::from(BAR_CHIPS_INSET[0]);
+        assert!(tallest <= room, "{tallest} px tall, {room} px of room");
         assert!(add.width > 2.0 * 6.0 && done.width > 2.0 * 6.0);
-        // With the kinds listed, they run on over the row, but "+ Add" and "Done" stay put.
-        let [open_add, open_done] = bar_chips(true, width);
+        // With the kinds listed, they run on to the left, but "+ Add" and "Done" stay put.
+        let [open_add, open_done] = bar_chips(true, 1000.0);
         assert_eq!((open_add, open_done), (add, done));
     }
 }

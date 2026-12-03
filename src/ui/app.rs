@@ -164,6 +164,17 @@ const FL_ACTIVE_THEME: &str = "FL Studio (active)";
 /// The thickness of the bar's resize handle, along the bar's edge away from the screen edge.
 pub(in crate::ui) const BAR_RESIZE_HANDLE_THICKNESS: f32 = 6.0;
 
+/// How far layout mode's chips keep from a bar's lower right corner: the inset, and on a
+/// bar along the top also the resize handle along its lower edge.
+fn bar_chips_inset(alignment: BarAlignment) -> iced::Padding {
+    let [edge, end] = visuals::BAR_CHIPS_INSET.map(f32::from);
+    let handle = match alignment {
+        BarAlignment::Top => BAR_RESIZE_HANDLE_THICKNESS,
+        BarAlignment::Bottom => 0.0,
+    };
+    iced::Padding::new(edge).right(end).bottom(edge + handle)
+}
+
 fn notifications(notifier: Notifier) -> Subscription<()> {
     Subscription::run_with(notifier, Notifier::receiver)
 }
@@ -922,37 +933,12 @@ impl UiApp {
         ]
     }
 
-    /// How much of the main window's right end the row leaves free: in layout mode in a
-    /// bar, room for "+ Add" and "Done", which would otherwise cover the last block's
-    /// controls. A window's chips lie over the blocks' content, below their strips.
-    fn row_reserve(&self) -> f32 {
-        if self.layout_mode && self.main_window.is_bar() {
-            visuals::bar_chips_reserve()
-        } else {
-            0.0
-        }
-    }
-
-    /// In layout mode in a bar, the row the bar shows once layout mode ends: as wide as the
-    /// window, where the one being arranged ends `row_reserve` px short, at the bar's scale.
+    /// In layout mode in a bar, the row being arranged, at the bar's scale. It keeps the
+    /// bar's full width: layout mode's chips lie over it.
     fn full_row(&self) -> Option<FullRow> {
-        (self.layout_mode && self.main_window.is_bar()).then(|| FullRow {
-            reserve: self.row_reserve(),
+        (self.layout_mode && self.main_window.is_bar()).then_some(FullRow {
             scale: self.main_scale,
         })
-    }
-
-    /// The row, ending `row_reserve` px short of the window's right end. Always wrapped,
-    /// so the row keeps its widget state as layout mode comes and goes.
-    fn reserved_row<'a, M: 'a, R: iced::advanced::Renderer + 'a>(
-        &self,
-        row: Element<'a, M, iced::Theme, R>,
-    ) -> Element<'a, M, iced::Theme, R> {
-        container(row)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(iced::Padding::ZERO.right(self.row_reserve()))
-            .into()
     }
 
     fn visuals_with_toasts(&self) -> Element<'_, Message> {
@@ -965,7 +951,6 @@ impl UiApp {
                 self.full_row(),
             )
             .map(Message::Visuals);
-        let visuals_view = self.reserved_row(visuals_view);
 
         let toast_msgs = self.toasts(Instant::now());
         let overlay = toast_msgs.iter().any(Option::is_some).then(|| {
@@ -986,10 +971,10 @@ impl UiApp {
         stack![visuals_view, overlay, self.layout_chips()].into()
     }
 
-    /// Layout mode's chips: the kinds when listed, "+ Add" and "Done". Bottom right,
-    /// clear of the blocks' title strips along the top. A bar gets small chips on the
-    /// edge away from its resize handle, so they fit in its 24 px, in the room the row
-    /// leaves them at its right end (see `row_reserve`).
+    /// Layout mode's chips: the kinds when listed, "+ Add" and "Done". Bottom right, over
+    /// the last block, clear of the blocks' title strips along the top, so the row keeps
+    /// the width it has once layout mode ends. A bar gets small chips, clear of its resize
+    /// handle (see `bar_chips_inset`).
     fn layout_chips(&self) -> Option<Element<'_, Message>> {
         if !self.layout_mode {
             return None;
@@ -998,15 +983,15 @@ impl UiApp {
         let (open, adding) = (self.add_list_open, self.adding);
         let done = Message::ToggleLayoutMode;
         let chips = visuals::layout_chips(open, adding, bar, Message::Visuals, done);
-        let (inset, edge) = match self.settings_handle.borrow().data.bar.alignment {
-            _ if !bar => (visuals::WINDOW_CHIPS_INSET, Vertical::Bottom),
-            BarAlignment::Top => (visuals::BAR_CHIPS_INSET, Vertical::Top),
-            BarAlignment::Bottom => (visuals::BAR_CHIPS_INSET, Vertical::Bottom),
+        let inset = if bar {
+            bar_chips_inset(self.settings_handle.borrow().data.bar.alignment)
+        } else {
+            visuals::WINDOW_CHIPS_INSET.into()
         };
         let chips = fill(chips)
             .padding(inset)
             .align_x(Horizontal::Right)
-            .align_y(edge);
+            .align_y(Vertical::Bottom);
         Some(chips.into())
     }
 

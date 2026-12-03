@@ -2561,57 +2561,16 @@ mod instance_tests {
         assert!(!app.layout_mode, "the second leaves layout mode");
     }
 
-    /// How wide the row is laid out in a main window `width` px wide.
-    #[cfg(windows)]
-    fn row_width(app: &UiApp, width: f32) -> f32 {
-        use crate::ui::widgets::measuring::Measuring;
-        use iced::advanced::{Layout, layout, widget::Tree};
-        let row: iced::Element<'_, (), iced::Theme, Measuring> = iced::widget::Space::new()
-            .width(iced::Length::Fill)
-            .height(iced::Length::Fill)
-            .into();
-        let mut placed = app.reserved_row(row);
-        let mut tree = Tree::new(&placed);
-        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 24.0));
-        let node = placed
-            .as_widget_mut()
-            .layout(&mut tree, &Measuring, &limits);
-        let layout = Layout::new(&node);
-        let row = layout.children().next().expect("the row");
-        row.bounds().width
-    }
-
-    #[cfg(windows)]
     #[test]
-    fn in_a_bar_layout_mode_leaves_its_chips_room_at_the_row_end() {
-        let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
-        assert!(app.main_window.is_bar());
-        assert_eq!(row_width(&app, 1000.0), 1000.0);
-        assert_eq!(
-            app.row_reserve(),
-            0.0,
-            "outside layout mode the row fills the bar"
-        );
-        let _ = update(&mut app, Message::ToggleLayoutMode);
-        let reserve = app.row_reserve();
-        assert_eq!(reserve, crate::ui::visuals::bar_chips_reserve());
-        assert!(reserve > 0.0);
-        assert_eq!(
-            row_width(&app, 1000.0),
-            1000.0 - reserve,
-            "the row ends short"
-        );
-        // Listing the kinds, which may run on over the row, leaves the row as it is.
-        let _ = update(&mut app, Message::Visuals(VisualsMessage::ToggleAddList));
-        assert_eq!(app.row_reserve(), reserve);
-        let _ = update(&mut app, Message::ToggleLayoutMode);
-        assert_eq!(app.row_reserve(), 0.0);
-
-        // A window's chips lie below the strips: its row keeps the full width.
-        let (_dir2, mut app) = self::app(&four_blocks());
-        let _ = update(&mut app, Message::ToggleLayoutMode);
-        assert_eq!(app.row_reserve(), 0.0);
-        assert_eq!(row_width(&app, 1000.0), 1000.0);
+    fn a_bar_s_chips_lie_over_its_lower_right_corner_clear_of_the_handle() {
+        use crate::persistence::settings::BarAlignment;
+        use crate::ui::app::{BAR_RESIZE_HANDLE_THICKNESS, bar_chips_inset};
+        let top = bar_chips_inset(BarAlignment::Top);
+        let bottom = bar_chips_inset(BarAlignment::Bottom);
+        // Along the top, the handle runs along the bar's lower edge: the chips sit above it.
+        assert_eq!(top.bottom, bottom.bottom + BAR_RESIZE_HANDLE_THICKNESS);
+        assert_eq!((bottom.bottom, bottom.right), (2.0, 8.0));
+        assert_eq!(top.right, bottom.right);
     }
 
     #[cfg(windows)]
@@ -2622,31 +2581,18 @@ mod instance_tests {
         let (_dir, mut app) = app(&serde_json::json!({"bar": {"enabled": true}}));
         let bar = window::Id::unique();
         app.main_window = MainWindow::Bar(Some(bar));
-        let reserve = crate::ui::visuals::bar_chips_reserve();
         assert_eq!(
             app.full_row(),
             None,
             "outside layout mode nothing is arranged"
         );
         let _ = update(&mut app, Message::ToggleLayoutMode);
-        assert_eq!(
-            app.full_row(),
-            Some(FullRow {
-                reserve,
-                scale: 1.0
-            })
-        );
+        assert_eq!(app.full_row(), Some(FullRow { scale: 1.0 }));
         let _ = update(&mut app, Message::WindowRescaled(bar, 1.25));
         // Another window's scale is not the bar's.
         let other = window::Id::unique();
         let _ = update(&mut app, Message::WindowRescaled(other, 2.0));
-        assert_eq!(
-            app.full_row(),
-            Some(FullRow {
-                reserve,
-                scale: 1.25
-            })
-        );
+        assert_eq!(app.full_row(), Some(FullRow { scale: 1.25 }));
 
         // A window's row is the one it keeps.
         let (_dir2, mut app) = self::app(&four_blocks());
