@@ -565,7 +565,7 @@ impl UiApp {
     /// Opens the right-click menu for instance `id`, on the window that shows it.
     #[cfg(windows)]
     pub(super) fn show_context_menu(&mut self, id: InstanceId) -> Task<Message> {
-        use super::context_menu::{MenuState, place, size};
+        use super::context_menu::{MenuPage, MenuState, place, size};
         let close = self.close_menu();
         let state = {
             let data = &self.settings_handle.borrow().data;
@@ -584,6 +584,10 @@ impl UiApp {
                 layout_mode: self.layout_mode,
                 add_open: false,
                 flipped: false,
+                page: MenuPage::Main,
+                layouts: Vec::new(),
+                open_group: None,
+                can_restore: self.can_restore_layout(),
             }
         };
         let size = size(&state);
@@ -617,15 +621,18 @@ impl UiApp {
         }
     }
 
-    /// Unfolds or folds the menu's "Add a visual" list. The menu window takes the height
-    /// of its entries, kept on its monitor; opened upwards, it grows upwards.
+    /// Changes what the menu shows (a list unfolded, a page turned). The menu window takes
+    /// the height of its entries, kept on its monitor; opened upwards, it grows upwards.
     #[cfg(windows)]
-    fn toggle_menu_add_list(&mut self) -> Task<Message> {
+    fn change_menu(
+        &mut self,
+        change: impl FnOnce(&mut super::context_menu::MenuState),
+    ) -> Task<Message> {
         use super::context_menu::{keep_on_screen, size, window_span};
         let Some((id, state)) = self.menu.as_mut() else {
             return Task::none();
         };
-        state.add_open = !state.add_open;
+        change(state);
         let (id, size, flipped) = (*id, size(state), state.flipped);
         // Where it stands before it changes size: a menu opened upwards keeps its bottom.
         let before = window::run(id, |handle| hwnd(handle).and_then(window_span));
@@ -658,12 +665,33 @@ impl UiApp {
         choice: super::context_menu::MenuChoice,
     ) -> Task<Message> {
         use super::context_menu::MenuChoice::*;
+        use super::context_menu::{MenuPage, menu_layouts};
         let settings = &self.settings_handle;
         match choice {
             VisualSettings => return self.show_tab(ConfigTab::Visual(id)),
             Duplicate => return self.edit_row(self.mode_in_use(), RowEdit::Duplicate(id)),
             Remove => return self.edit_row(self.mode_in_use(), RowEdit::Remove(id)),
-            AddList => return self.toggle_menu_add_list(),
+            AddList => return self.change_menu(|state| state.add_open = !state.add_open),
+            LayoutsPage => {
+                let entries = self.layouts.list();
+                let layouts = menu_layouts(&entries, self.mode_in_use());
+                return self.change_menu(|state| {
+                    state.layouts = layouts;
+                    state.page = MenuPage::Layouts;
+                    state.open_group = None;
+                    state.add_open = false;
+                });
+            }
+            Back => return self.change_menu(|state| state.page = MenuPage::Main),
+            LayoutGroup(group) => {
+                return self.change_menu(|state| {
+                    let open = state.open_group == Some(group);
+                    state.open_group = (!open).then_some(group);
+                });
+            }
+            ApplyLayout(name) => return self.apply_named_layout(&name),
+            RandomLayout => return self.roll_dice(super::dice_roll()),
+            RestorePrevious => return self.restore_previous(),
             // Just right of the visual the menu opened on.
             AddVisual(kind) => {
                 let at = {

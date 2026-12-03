@@ -770,7 +770,6 @@ impl UiApp {
     }
 
     /// Whether "Restore previous layout" has a row to put back.
-    #[cfg_attr(not(test), allow(dead_code, reason = "the menu calls it next"))]
     fn can_restore_layout(&self) -> bool {
         self.previous_layout.is_some()
     }

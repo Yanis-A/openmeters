@@ -90,10 +90,6 @@ impl Fits {
 
 // In a module of its own, so the allow covers only what `choice_enum` adds.
 mod category {
-    #![allow(
-        dead_code,
-        reason = "choice_enum's ALL: nothing lists every category yet"
-    )]
     crate::macros::choice_enum!(
         /// The group a built-in layout is listed under.
         pub enum Category {
@@ -372,6 +368,51 @@ pub enum LayoutSource {
 pub struct LayoutEntry {
     pub layout: Layout,
     pub source: LayoutSource,
+}
+
+/// A heading the menu lists layouts under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutGroup {
+    /// The user's own layouts.
+    Mine,
+    Category(Category),
+}
+
+impl LayoutGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mine => "My layouts",
+            Self::Category(category) => category.label(),
+        }
+    }
+}
+
+/// `entries` under their headings: the user's own first, then the categories in order,
+/// empty groups left out. In a group, the layouts that suit `mode` come first, then by name.
+pub fn grouped(entries: &[LayoutEntry], mode: RowMode) -> Vec<(LayoutGroup, Vec<&LayoutEntry>)> {
+    let group_of = |entry: &LayoutEntry| match (&entry.source, entry.layout.category) {
+        (LayoutSource::Own(_), _) => LayoutGroup::Mine,
+        (LayoutSource::BuiltIn, Some(category)) => LayoutGroup::Category(category),
+        (LayoutSource::BuiltIn, None) => {
+            warn!(
+                "[layouts] built-in \"{}\" has no category, listing it under Overview",
+                entry.layout.name
+            );
+            LayoutGroup::Category(Category::Overview)
+        }
+    };
+    let headings = std::iter::once(LayoutGroup::Mine).chain(
+        Category::ALL
+            .iter()
+            .map(|&category| LayoutGroup::Category(category)),
+    );
+    headings
+        .filter_map(|group| {
+            let mut members: Vec<_> = entries.iter().filter(|e| group_of(e) == group).collect();
+            members.sort_by_cached_key(|e| (!e.layout.fits.suits(mode), e.layout.name.key()));
+            (!members.is_empty()).then_some((group, members))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1702,6 +1743,60 @@ mod tests {
             assert_eq!(settings.bar.alignment, alignment);
             assert_eq!(shape(&settings.visuals.bar), row_before);
             assert!(settings.bar.enabled);
+        }
+    }
+
+    mod grouping {
+        use super::*;
+
+        #[test]
+        fn grouping_puts_mine_first_then_categories_fitting_first() {
+            let own = |name: &str, fits| LayoutEntry {
+                layout: Layout {
+                    fits,
+                    ..bar_layout(name)
+                },
+                source: LayoutSource::Own(PathBuf::from(format!("{name}.json"))),
+            };
+            let built_ins: Vec<_> = (builtin::all().iter())
+                .map(|layout| LayoutEntry {
+                    layout: layout.clone(),
+                    source: LayoutSource::BuiltIn,
+                })
+                .collect();
+            let names = |groups: &[(LayoutGroup, Vec<&LayoutEntry>)]| {
+                (groups.iter())
+                    .map(|(group, members)| {
+                        let names: Vec<_> =
+                            members.iter().map(|e| e.layout.name.as_str()).collect();
+                        (*group, names.join("|"))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut entries = built_ins.clone();
+            entries.push(own("zeta", Fits::Window));
+            entries.push(own("Alpha", Fits::Both));
+            let groups = grouped(&entries, RowMode::Bar);
+            let overview = LayoutGroup::Category(Category::Overview);
+            assert_eq!(
+                names(&groups),
+                [
+                    (LayoutGroup::Mine, "Alpha|zeta".to_owned()),
+                    (overview, "Default|Default mirrored".to_owned()),
+                ]
+            );
+            assert_eq!(LayoutGroup::Mine.label(), "My layouts");
+            assert_eq!(overview.label(), "Overview");
+            let groups = grouped(&built_ins, RowMode::Bar);
+            assert!(groups.iter().all(|(group, _)| *group != LayoutGroup::Mine));
+            // In the window, the one made for it comes first.
+            let groups = grouped(&entries, RowMode::Window);
+            assert_eq!(groups[0].1[0].layout.name.as_str(), "Alpha");
+            assert_eq!(groups[0].1[1].layout.name.as_str(), "zeta");
+            let mut entries = vec![own("a", Fits::Bar), own("b", Fits::Window)];
+            entries.reverse();
+            let groups = grouped(&entries, RowMode::Window);
+            assert_eq!(names(&groups), [(LayoutGroup::Mine, "b|a".to_owned())]);
         }
     }
 

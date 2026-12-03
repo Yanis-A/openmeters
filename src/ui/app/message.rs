@@ -2657,7 +2657,7 @@ mod instance_tests {
         let choices: Vec<_> = entries(state).into_iter().map(|(c, _)| c).collect();
         let add = choices
             .iter()
-            .position(|&c| c == MenuChoice::AddList)
+            .position(|c| *c == MenuChoice::AddList)
             .unwrap();
         let last_kind = *VisualKind::ALL.last().unwrap();
         assert_eq!(choices[add - 1], MenuChoice::AddVisual(last_kind));
@@ -3155,6 +3155,80 @@ mod instance_tests {
 
         fn shown(app: &UiApp, mode: RowMode) -> Option<&str> {
             app.shown_in(mode).map(LayoutName::as_str)
+        }
+
+        /// A visual of the row, whose menu to open: applying a layout renumbers them.
+        #[cfg(windows)]
+        fn first_id(app: &UiApp) -> u32 {
+            app.settings_handle.borrow().data.current_row().instances[0]
+                .id
+                .0
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_menu_page_applies_a_layout_and_closes() {
+            use crate::persistence::layouts::{Category, LayoutGroup};
+            use crate::ui::app::context_menu::{MenuChoice, MenuPage};
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = update(&mut app, Message::ApplyLayout("Default".to_owned()));
+            let default = kinds(&app);
+            let mut own = two_kinds("Mine");
+            own.fits = Fits::Both;
+            app.layouts.save(&own).unwrap();
+
+            let id = first_id(&app);
+            open_menu(&mut app, id);
+            pick(&mut app, id, MenuChoice::LayoutsPage);
+            let menu = |app: &UiApp| app.menu.as_ref().map(|(_, state)| state.clone());
+            let state = menu(&app).expect("the menu stays open");
+            assert_eq!(state.page, MenuPage::Layouts);
+            assert_eq!(state.open_group, None);
+            assert_eq!(state.layouts[0].0, LayoutGroup::Mine);
+
+            let overview = LayoutGroup::Category(Category::Overview);
+            pick(&mut app, id, MenuChoice::LayoutGroup(overview));
+            assert_eq!(menu(&app).unwrap().open_group, Some(overview));
+            pick(&mut app, id, MenuChoice::LayoutGroup(LayoutGroup::Mine));
+            assert_eq!(menu(&app).unwrap().open_group, Some(LayoutGroup::Mine));
+            pick(&mut app, id, MenuChoice::LayoutGroup(LayoutGroup::Mine));
+            assert_eq!(menu(&app).unwrap().open_group, None);
+            pick(&mut app, id, MenuChoice::Back);
+            assert_eq!(menu(&app).unwrap().page, MenuPage::Main);
+
+            pick(&mut app, id, MenuChoice::LayoutsPage);
+            pick(
+                &mut app,
+                2,
+                MenuChoice::ApplyLayout("Default mirrored".into()),
+            );
+            assert!(app.menu.is_none(), "applying closes the menu");
+            let mirrored: Vec<_> = default.iter().rev().copied().collect();
+            assert_eq!(kinds(&app), mirrored);
+
+            let id = first_id(&app);
+            open_menu(&mut app, id);
+            assert!(menu(&app).unwrap().can_restore);
+            pick(&mut app, id, MenuChoice::RestorePrevious);
+            assert!(app.menu.is_none());
+            assert_eq!(kinds(&app), default);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_menu_rolls_the_dice() {
+            use crate::ui::app::context_menu::MenuChoice;
+            let (_dir, mut app) = app(&four_blocks());
+            let mode = app.mode_in_use();
+            assert_eq!(app.shown_in(mode), None);
+            open_menu(&mut app, 2);
+            pick(&mut app, 2, MenuChoice::RandomLayout);
+            assert!(app.menu.is_none());
+            let name = app.shown_in(mode).expect("a layout is shown").to_string();
+            let built_in = app.layouts.list().into_iter().any(|entry| {
+                entry.source == LayoutSource::BuiltIn && entry.layout.name.as_str() == name
+            });
+            assert!(built_in, "{name}");
         }
 
         /// One way a layout gets applied.

@@ -10,7 +10,8 @@
 //! The settings window opens on the pointer's monitor too: where the user is.
 #![allow(unsafe_code)]
 
-use crate::domain::visuals::{InstanceId, VisualKind};
+use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
+use crate::persistence::layouts::{LayoutEntry, LayoutGroup, grouped};
 use crate::ui::theme;
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Element, Length, Size};
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MenuChoice {
     VisualSettings,
     Configuration,
@@ -38,6 +39,14 @@ pub(super) enum MenuChoice {
     PopOut,
     ResetLayout,
     EditLayout,
+    // Shows the Layouts page, in the menu itself; Back returns to the main page.
+    LayoutsPage,
+    Back,
+    // Unfolds or folds a group of the Layouts page.
+    LayoutGroup(LayoutGroup),
+    ApplyLayout(String),
+    RandomLayout,
+    RestorePrevious,
     // Opens the Layouts page with its name field focused.
     SaveLayout,
     Shortcuts,
@@ -45,10 +54,37 @@ pub(super) enum MenuChoice {
 }
 
 impl MenuChoice {
-    /// Whether picking it is done with the menu; unfolding a list is not.
-    pub(super) fn closes_menu(self) -> bool {
-        self != Self::AddList
+    /// Whether picking it is done with the menu; unfolding a list or turning a page is not.
+    pub(super) fn closes_menu(&self) -> bool {
+        !matches!(
+            self,
+            Self::AddList | Self::LayoutsPage | Self::Back | Self::LayoutGroup(_)
+        )
     }
+}
+
+/// The page the menu shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuPage {
+    Main,
+    Layouts,
+}
+
+/// The layouts the Layouts page lists, by group: those that suit `mode`, groups left empty
+/// dropped.
+pub(super) fn menu_layouts(
+    entries: &[LayoutEntry],
+    mode: RowMode,
+) -> Vec<(LayoutGroup, Vec<String>)> {
+    (grouped(entries, mode).into_iter())
+        .filter_map(|(group, members)| {
+            let names: Vec<_> = (members.into_iter())
+                .filter(|entry| entry.layout.fits.suits(mode))
+                .map(|entry| entry.layout.name.to_string())
+                .collect();
+            (!names.is_empty()).then_some((group, names))
+        })
+        .collect()
 }
 
 /// What the menu shows as checked or names, for the visual it opened on.
@@ -66,6 +102,13 @@ pub(super) struct MenuState {
     pub add_open: bool,
     // Opened upwards, ending at the pointer: the kinds unfold above "Add a visual".
     pub flipped: bool,
+    pub page: MenuPage,
+    // The Layouts page's groups, filled when it opens.
+    pub layouts: Vec<(LayoutGroup, Vec<String>)>,
+    // The group unfolded on the Layouts page.
+    pub open_group: Option<LayoutGroup>,
+    // "Restore previous layout" has a row to put back.
+    pub can_restore: bool,
 }
 
 const WIDTH: f32 = 290.0;
@@ -88,12 +131,46 @@ enum Mark {
 
 enum Line {
     Item(MenuChoice, String, Mark, &'static str),
+    // Drawn like an item, in weak text, and not pressable.
+    Greyed(String),
     Separator,
 }
 
-fn lines(state: &MenuState) -> Vec<Line> {
+fn layouts_lines(state: &MenuState) -> Vec<Line> {
     use Line::{Item, Separator};
+    let mut lines = vec![
+        Item(MenuChoice::Back, "‹ Back".into(), Mark::None, ""),
+        Separator,
+    ];
+    for (group, names) in &state.layouts {
+        let open = state.open_group == Some(*group);
+        lines.push(Item(
+            MenuChoice::LayoutGroup(*group),
+            group.label().into(),
+            Mark::Fold(open),
+            "",
+        ));
+        if open {
+            let nested = |name: &String| {
+                Item(
+                    MenuChoice::ApplyLayout(name.clone()),
+                    name.clone(),
+                    Mark::Nested,
+                    "",
+                )
+            };
+            lines.extend(names.iter().map(nested));
+        }
+    }
+    lines
+}
+
+fn lines(state: &MenuState) -> Vec<Line> {
+    use Line::{Greyed, Item, Separator};
     use MenuChoice::*;
+    if state.page == MenuPage::Layouts {
+        return layouts_lines(state);
+    }
     let visual = &state.name;
     let pop = if state.popped_out { "Dock" } else { "Pop out" };
     let edit = if state.layout_mode {
@@ -146,6 +223,18 @@ fn lines(state: &MenuState) -> Vec<Line> {
         Item(Pause, "Pause".into(), Mark::Check(state.paused), "P"),
         Item(PopOut, format!("{pop} {visual}"), Mark::None, "Ctrl+Space"),
         Item(EditLayout, edit.into(), Mark::None, "Ctrl+L"),
+        Item(LayoutsPage, "Layouts ›".into(), Mark::None, ""),
+        Item(RandomLayout, "Random layout".into(), Mark::None, ""),
+        if state.can_restore {
+            Item(
+                RestorePrevious,
+                "Restore previous layout".into(),
+                Mark::None,
+                "",
+            )
+        } else {
+            Greyed("Restore previous layout".into())
+        },
         Item(ResetLayout, "Reset layout".into(), Mark::None, ""),
         Item(SaveLayout, "Save current layout as…".into(), Mark::None, ""),
         Separator,
@@ -162,7 +251,18 @@ pub(super) fn entries(state: &MenuState) -> Vec<(MenuChoice, String)> {
     (lines(state).into_iter())
         .filter_map(|line| match line {
             Line::Item(choice, label, ..) => Some((choice, label)),
-            Line::Separator => None,
+            Line::Greyed(_) | Line::Separator => None,
+        })
+        .collect()
+}
+
+/// The labels of the entries shown greyed out and not pressable.
+#[cfg(test)]
+pub(super) fn greyed(state: &MenuState) -> Vec<String> {
+    (lines(state).into_iter())
+        .filter_map(|line| match line {
+            Line::Greyed(label) => Some(label),
+            Line::Item(..) | Line::Separator => None,
         })
         .collect()
 }
@@ -170,7 +270,7 @@ pub(super) fn entries(state: &MenuState) -> Vec<(MenuChoice, String)> {
 impl Line {
     fn height(&self) -> f32 {
         match self {
-            Line::Item(..) => ROW_HEIGHT,
+            Line::Item(..) | Line::Greyed(_) => ROW_HEIGHT,
             Line::Separator => SEPARATOR_HEIGHT,
         }
     }
@@ -192,42 +292,65 @@ fn entry_top(state: &MenuState, choice: MenuChoice) -> Option<f32> {
     Some(PADDING + lines[..index].iter().map(Line::height).sum::<f32>())
 }
 
+/// An entry's row: its mark, label and shortcut; `greyed` in weak text.
+fn row_content<'a, M: 'a>(
+    label: String,
+    mark: Mark,
+    shortcut: &'static str,
+    greyed: bool,
+) -> Element<'a, M> {
+    let indent = match mark {
+        Mark::Nested => NESTED_INDENT,
+        _ => 0.0,
+    };
+    let mark: Element<'a, M> = match mark {
+        Mark::Check(true) => text("✓").size(theme::BODY_TEXT_SIZE).into(),
+        Mark::Fold(open) => crate::ui::widgets::section_mark(open),
+        Mark::None | Mark::Check(false) | Mark::Nested => Space::new().into(),
+    };
+    let label = text(label)
+        .size(theme::BODY_TEXT_SIZE)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .width(Length::Fill);
+    let label = if greyed {
+        label.style(theme::weak_text_style)
+    } else {
+        label
+    };
+    row![
+        container(mark)
+            .center_y(Length::Fill)
+            .width(Length::Fixed(16.0 + indent)),
+        label,
+        text(shortcut)
+            .size(theme::SMALL_TEXT_SIZE)
+            .style(theme::weak_text_style),
+    ]
+    .align_y(iced::alignment::Vertical::Center)
+    .spacing(6)
+    .into()
+}
+
+fn menu_button<'a, M: 'a>(content: Element<'a, M>) -> iced::widget::Button<'a, M> {
+    button(content)
+        .width(Length::Fill)
+        .height(Length::Fixed(ROW_HEIGHT))
+        .padding([0, 10])
+        .style(theme::menu_item_style)
+}
+
 pub(super) fn view<'a, M: Clone + 'a>(
     state: &MenuState,
     on_pick: impl Fn(MenuChoice) -> M + 'a,
 ) -> Element<'a, M> {
     let rows = lines(state).into_iter().map(|line| match line {
         Line::Item(choice, label, mark, shortcut) => {
-            let indent = match mark {
-                Mark::Nested => NESTED_INDENT,
-                _ => 0.0,
-            };
-            let mark: Element<'a, M> = match mark {
-                Mark::Check(true) => text("✓").size(theme::BODY_TEXT_SIZE).into(),
-                Mark::Fold(open) => crate::ui::widgets::section_mark(open),
-                Mark::None | Mark::Check(false) | Mark::Nested => Space::new().into(),
-            };
-            let content = row![
-                container(mark)
-                    .center_y(Length::Fill)
-                    .width(Length::Fixed(16.0 + indent)),
-                text(label)
-                    .size(theme::BODY_TEXT_SIZE)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .width(Length::Fill),
-                text(shortcut)
-                    .size(theme::SMALL_TEXT_SIZE)
-                    .style(theme::weak_text_style),
-            ]
-            .align_y(iced::alignment::Vertical::Center)
-            .spacing(6);
-            button(content)
-                .width(Length::Fill)
-                .height(Length::Fixed(ROW_HEIGHT))
-                .padding([0, 10])
-                .style(theme::menu_item_style)
-                .on_press(on_pick(choice))
-                .into()
+            let content = row_content(label, mark, shortcut, false);
+            menu_button(content).on_press(on_pick(choice)).into()
+        }
+        Line::Greyed(label) => {
+            let content = row_content(label, Mark::None, "", true);
+            menu_button(content).into()
         }
         Line::Separator => {
             container(container(Space::new().width(Length::Fill).height(1)).style(theme::divider))
@@ -406,6 +529,10 @@ mod tests {
             layout_mode: false,
             add_open,
             flipped: false,
+            page: MenuPage::Main,
+            layouts: Vec::new(),
+            open_group: None,
+            can_restore: true,
         }
     }
 
@@ -434,7 +561,7 @@ mod tests {
         let choices: Vec<_> = entries(&unfolded).into_iter().map(|(c, _)| c).collect();
         let add = choices
             .iter()
-            .position(|&c| c == MenuChoice::AddList)
+            .position(|c| *c == MenuChoice::AddList)
             .unwrap();
         let kinds = VisualKind::ALL
             .iter()
@@ -442,7 +569,7 @@ mod tests {
         assert!(
             choices[add - VisualKind::ALL.len()..add]
                 .iter()
-                .copied()
+                .cloned()
                 .eq(kinds)
         );
 
@@ -456,7 +583,7 @@ mod tests {
         let choices: Vec<_> = entries(&unfolded).into_iter().map(|(c, _)| c).collect();
         let add = choices
             .iter()
-            .position(|&c| c == MenuChoice::AddList)
+            .position(|c| *c == MenuChoice::AddList)
             .unwrap();
         assert_eq!(choices[add + 1], MenuChoice::AddVisual(VisualKind::ALL[0]));
     }
@@ -494,8 +621,21 @@ mod tests {
 
     #[test]
     fn only_the_add_list_toggle_keeps_the_menu_open() {
+        use crate::persistence::layouts::Category;
         assert!(!MenuChoice::AddList.closes_menu());
         for choice in [
+            MenuChoice::LayoutsPage,
+            MenuChoice::Back,
+            MenuChoice::LayoutGroup(LayoutGroup::Mine),
+            MenuChoice::LayoutGroup(LayoutGroup::Category(Category::Overview)),
+        ] {
+            assert!(!choice.closes_menu(), "{choice:?}");
+        }
+        for choice in [
+            MenuChoice::ApplyLayout("Default".into()),
+            MenuChoice::RandomLayout,
+            MenuChoice::RestorePrevious,
+            MenuChoice::EditLayout,
             MenuChoice::Duplicate,
             MenuChoice::Remove,
             MenuChoice::AddVisual(VisualKind::Waveform),
@@ -503,6 +643,108 @@ mod tests {
         ] {
             assert!(choice.closes_menu(), "{choice:?}");
         }
+    }
+
+    #[test]
+    fn the_layout_entries_come_in_order() {
+        let with = state(false);
+        let labels: Vec<_> = entries(&with).into_iter().map(|(_, l)| l).collect();
+        let order = [
+            "Edit layout",
+            "Layouts ›",
+            "Random layout",
+            "Restore previous layout",
+            "Reset layout",
+            "Save current layout as…",
+        ];
+        let at = |label: &str| labels.iter().position(|l| l == label).expect(label);
+        let positions: Vec<_> = order.iter().map(|l| at(l)).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{labels:?}");
+        assert!(greyed(&with).is_empty());
+
+        let without = MenuState {
+            can_restore: false,
+            ..state(false)
+        };
+        let labels: Vec<_> = entries(&without).into_iter().map(|(_, l)| l).collect();
+        assert!(!labels.iter().any(|l| l == "Restore previous layout"));
+        assert_eq!(greyed(&without), ["Restore previous layout"]);
+        assert_eq!(size(&without), size(&with));
+    }
+
+    #[test]
+    fn the_layouts_page_has_back_and_one_open_group() {
+        use crate::persistence::layouts::Category;
+        let overview = LayoutGroup::Category(Category::Overview);
+        let page = |open_group| MenuState {
+            page: MenuPage::Layouts,
+            layouts: vec![
+                (LayoutGroup::Mine, vec!["A".into()]),
+                (overview, vec!["Default".into(), "Default mirrored".into()]),
+            ],
+            open_group,
+            ..state(false)
+        };
+        let choices =
+            |state: &MenuState| -> Vec<_> { entries(state).into_iter().map(|(c, _)| c).collect() };
+        let open = page(Some(overview));
+        assert_eq!(
+            choices(&open),
+            [
+                MenuChoice::Back,
+                MenuChoice::LayoutGroup(LayoutGroup::Mine),
+                MenuChoice::LayoutGroup(overview),
+                MenuChoice::ApplyLayout("Default".into()),
+                MenuChoice::ApplyLayout("Default mirrored".into()),
+            ]
+        );
+        let labels: Vec<_> = entries(&open).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(labels[0], "‹ Back");
+        assert_eq!(labels[1], "My layouts");
+        let closed = page(None);
+        assert_eq!(choices(&closed).len(), 3);
+        assert_eq!(size(&open).height - size(&closed).height, 2.0 * ROW_HEIGHT);
+        // A flipped menu keeps its rows top-down.
+        let flipped = MenuState {
+            flipped: true,
+            ..page(Some(overview))
+        };
+        assert_eq!(choices(&flipped), choices(&open));
+    }
+
+    #[test]
+    fn menu_layouts_lists_only_what_fits() {
+        use crate::persistence::layouts::{Fits, Layout, LayoutSource};
+        use std::path::PathBuf;
+        let store_dir = tempfile::tempdir().expect("a temp dir");
+        let store = crate::persistence::layouts::LayoutStore::new(store_dir.path());
+        let mut entries = store.list();
+        let template = entries[0].layout.clone();
+        let own = |name: &str, fits| LayoutEntry {
+            layout: Layout {
+                name: crate::persistence::layouts::LayoutName::new(name).unwrap(),
+                fits,
+                category: None,
+                named: None,
+                ..template.clone()
+            },
+            source: LayoutSource::Own(PathBuf::from(format!("{name}.json"))),
+        };
+        let overview = LayoutGroup::Category(crate::persistence::layouts::Category::Overview);
+        entries.push(own("Wide", Fits::Window));
+        let bar = menu_layouts(&entries, RowMode::Bar);
+        assert_eq!(
+            bar,
+            [(
+                overview,
+                vec!["Default".to_owned(), "Default mirrored".to_owned()]
+            )]
+        );
+        let window = menu_layouts(&entries, RowMode::Window);
+        assert_eq!(window[0], (LayoutGroup::Mine, vec!["Wide".to_owned()]));
+        entries.push(own("Both", Fits::Both));
+        let bar = menu_layouts(&entries, RowMode::Bar);
+        assert_eq!(bar[0], (LayoutGroup::Mine, vec!["Both".to_owned()]));
     }
 
     #[test]
