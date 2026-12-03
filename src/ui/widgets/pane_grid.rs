@@ -3045,6 +3045,8 @@ mod tests {
                     alignment: BarAlignment::Bottom,
                     monitor: None,
                 }),
+                category: None,
+                named: None,
                 row: row.clone(),
             };
             store.save(&layout).unwrap();

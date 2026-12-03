@@ -263,6 +263,8 @@ mod tests {
                 alignment: BarAlignment::Top,
                 monitor: monitor.map(str::to_owned),
             }),
+            category: None,
+            named: None,
             row: VisualRow {
                 instances: vec![VisualInstance::new(InstanceId(1), VisualKind::Spectrum)],
             },

@@ -2720,6 +2720,8 @@ mod instance_tests {
                 name: LayoutName::new(name).unwrap(),
                 fits: Fits::Both,
                 placement: None,
+                category: None,
+                named: None,
                 row: VisualRow {
                     instances: instances.into(),
                 },
@@ -2966,7 +2968,7 @@ mod instance_tests {
             assert!(listed(&app).is_empty(), "read only when the page opens");
             let _ = app.show_tab(ConfigTab::Layouts);
             assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
-            assert_eq!(listed(&app), ["Default", "Two"]);
+            assert_eq!(listed(&app), ["Default", "Default mirrored", "Two"]);
 
             let typed = ConfigMessage::LayoutNameInput("A".to_owned());
             let _ = update(&mut app, Message::Config(typed));
@@ -2974,7 +2976,7 @@ mod instance_tests {
                 &mut app,
                 Message::Config(ConfigMessage::SaveLayout("A".into())),
             );
-            assert_eq!(listed(&app), ["Default", "A", "Two"]);
+            assert_eq!(listed(&app), ["Default", "Default mirrored", "A", "Two"]);
             assert_eq!(
                 app.config_page.layout_name(),
                 "",
@@ -3014,7 +3016,7 @@ mod instance_tests {
                 Message::Config(ConfigMessage::ConfirmLayoutDelete),
             );
             // The replace kept the name as typed then.
-            assert_eq!(listed(&app), ["Default", "a"]);
+            assert_eq!(listed(&app), ["Default", "Default mirrored", "a"]);
 
             // Apply, from the page.
             let apply = ConfigMessage::ApplyLayout("Default".to_owned());

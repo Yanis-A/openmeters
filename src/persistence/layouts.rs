@@ -6,9 +6,9 @@ use super::PendingWrite;
 use super::lossy;
 use super::schema::{BarAlignment, BarHeight, BarSettings, UiSettings};
 use super::visuals::VisualRow;
-use crate::domain::visuals::{InstanceId, RowMode};
+use crate::domain::visuals::RowMode;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     fs,
     io::ErrorKind,
@@ -17,9 +17,11 @@ use std::{
 };
 use tracing::warn;
 
+mod builtin;
+
 const LAYOUTS_DIR: &str = "layouts";
-/// The built-in layout; its name is reserved in any case.
-pub const DEFAULT_LAYOUT: &str = "Default";
+/// The built-in layout the Layouts page and `reset` start from.
+const DEFAULT_KEY: &str = "default";
 /// Longest file stem made from a name, in characters; a longer name is cut.
 const MAX_FILE_STEM: usize = 100;
 /// Characters a Windows file name cannot hold, besides control characters.
@@ -56,7 +58,15 @@ impl std::fmt::Display for LayoutName {
 
 /// Whether `name` is a built-in layout's, which the user's layouts cannot take.
 pub fn is_reserved(name: &LayoutName) -> bool {
-    name.key() == DEFAULT_LAYOUT.to_lowercase()
+    let key = name.key();
+    builtin::all().iter().any(|layout| layout.name.key() == key)
+}
+
+/// The built-in Default layout.
+#[allow(dead_code, reason = "Reset moves onto it in the next task")]
+pub fn default_layout() -> Layout {
+    let default = builtin::all().iter().find(|l| l.name.key() == DEFAULT_KEY);
+    default.expect("the embedded Default layout reads").clone()
 }
 
 // In a module of its own, so the allow covers only what `choice_enum` adds.
@@ -68,6 +78,41 @@ mod fits {
     );
 }
 pub use fits::Fits;
+
+impl Fits {
+    /// Whether a layout made for `self` suits the row of `mode`.
+    pub fn suits(self, mode: RowMode) -> bool {
+        matches!(
+            (self, mode),
+            (Self::Both, _) | (Self::Bar, RowMode::Bar) | (Self::Window, RowMode::Window)
+        )
+    }
+}
+
+// In a module of its own, so the allow covers only what `choice_enum` adds.
+mod category {
+    #![allow(
+        dead_code,
+        reason = "choice_enum's ALL: nothing lists every category yet"
+    )]
+    crate::macros::choice_enum!(
+        /// The group a built-in layout is listed under.
+        pub enum Category {
+            Overview => "Overview",
+            Stereo => "Stereo",
+            Loudness => "Loudness",
+            Frequencies => "Frequencies",
+            Dynamics => "Dynamics",
+            Solo => "Solo",
+            Listening => "Listening",
+        }
+    );
+}
+pub use category::Category;
+
+/// Per instance of a built-in's row, the `config` fields the built-in names.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NamedFields(pub Vec<Map<String, Value>>);
 
 lossy::settings_struct! {
     /// Where the bar sits, as a layout saved from the bar holds it.
@@ -87,6 +132,12 @@ pub struct Layout {
     pub fits: Fits,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<BarPlacement>,
+    /// The group a built-in is listed under; own layouts have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<Category>,
+    /// For a built-in, the fields each instance of its row names; `None` for own layouts.
+    #[serde(skip)]
+    pub named: Option<NamedFields>,
     /// In the shape `settings.json` keeps a row in.
     pub row: VisualRow,
 }
@@ -96,6 +147,11 @@ impl Layout {
     /// keep their defaults, as in `settings.json`; a name and a row are required.
     fn from_json_lossy(raw: &[u8], scope: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_slice(raw).map_err(|err| err.to_string())?;
+        Self::from_value_lossy(value, scope)
+    }
+
+    /// As [`Self::from_json_lossy`], from a parsed value. A `category` is ignored.
+    fn from_value_lossy(value: Value, scope: &str) -> Result<Self, String> {
         if !value.is_object() {
             return Err("not a JSON object".to_owned());
         }
@@ -132,25 +188,12 @@ impl Layout {
                 name,
                 fits,
                 placement,
+                category: None,
+                named: None,
                 row,
             });
         })
         .expect("checked to be an object")
-    }
-
-    /// The built-in Default layout: each visual type once, in the default order.
-    fn default_layout() -> Self {
-        let mut next = 0;
-        let row = VisualRow::default_row(&mut || {
-            next += 1;
-            InstanceId(next)
-        });
-        Self {
-            name: LayoutName(DEFAULT_LAYOUT.to_owned()),
-            fits: Fits::Both,
-            placement: None,
-            row,
-        }
     }
 }
 
@@ -221,7 +264,7 @@ pub fn apply_layout(
 ) -> (RowMode, Applied) {
     let (mode, applied) = apply_outcome(layout, settings.bar.enabled, target, connected);
     settings.bar.enabled = mode == RowMode::Bar;
-    if is_reserved(&layout.name) {
+    if layout.named.is_some() && layout.name.key() == DEFAULT_KEY {
         // Exactly the old Reset: the row keeps one of each type with its settings.
         settings.visuals.reset_row(mode);
     } else {
@@ -252,15 +295,6 @@ pub enum LayoutSource {
 pub struct LayoutEntry {
     pub layout: Layout,
     pub source: LayoutSource,
-}
-
-impl LayoutEntry {
-    fn built_in() -> Self {
-        Self {
-            layout: Layout::default_layout(),
-            source: LayoutSource::BuiltIn,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,23 +341,47 @@ impl LayoutStore {
         }
     }
 
-    /// Default first, then the user's layouts by name.
+    /// The built-ins in their order, then the user's layouts by name. A built-in whose
+    /// name an own layout holds is hidden: the own layout wins.
     pub fn list(&self) -> Vec<LayoutEntry> {
-        let own = self.own().into_iter().map(OwnFile::into_entry);
-        std::iter::once(LayoutEntry::built_in())
-            .chain(own)
-            .collect()
+        let own = self.own();
+        let built_in = |layout: &&Layout| {
+            let key = layout.name.key();
+            let Some(file) = own.iter().find(|file| file.key == key) else {
+                return true;
+            };
+            let path = file.path.display();
+            warn!(
+                "[layouts] {path} holds \"{}\"; hiding the built-in of that name",
+                layout.name
+            );
+            false
+        };
+        let built_ins = builtin::all()
+            .iter()
+            .filter(built_in)
+            .map(|layout| LayoutEntry {
+                layout: layout.clone(),
+                source: LayoutSource::BuiltIn,
+            });
+        let built_ins: Vec<_> = built_ins.collect();
+        let own = own.into_iter().map(OwnFile::into_entry);
+        built_ins.into_iter().chain(own).collect()
     }
 
-    /// The layout called `name`, ignoring case and surrounding spaces.
+    /// The layout called `name`, ignoring case and surrounding spaces: an own layout
+    /// first, else a built-in.
     pub fn find(&self, name: &str) -> Option<LayoutEntry> {
-        let name = LayoutName::new(name)?;
-        if is_reserved(&name) {
-            return Some(LayoutEntry::built_in());
+        let key = LayoutName::new(name)?.key();
+        let own = self.own().into_iter().find(|file| file.key == key);
+        if let Some(file) = own {
+            return Some(file.into_entry());
         }
-        let key = name.key();
-        let mut own = self.own().into_iter();
-        own.find(|file| file.key == key).map(OwnFile::into_entry)
+        let layout = builtin::all().iter().find(|l| l.name.key() == key)?;
+        Some(LayoutEntry {
+            layout: layout.clone(),
+            source: LayoutSource::BuiltIn,
+        })
     }
 
     /// Writes `layout` to its file: the one already holding its name, else a new one.
@@ -345,12 +403,10 @@ impl LayoutStore {
         Ok(outcome)
     }
 
-    /// Deletes every file holding `name`, so no older copy takes its place. Every file
-    /// is tried; the first error is returned.
+    /// Deletes every file holding `name`, so no older copy takes its place; `NotFound`
+    /// when none does, whether `name` is a built-in's or not. Every file is tried; the
+    /// first error is returned.
     pub fn delete(&self, name: &LayoutName) -> Result<(), LayoutError> {
-        if is_reserved(name) {
-            return Err(LayoutError::Reserved);
-        }
         let key = name.key();
         let mut files = self.read_own();
         files.retain(|file| file.key == key);
@@ -416,10 +472,6 @@ impl LayoutStore {
             let scope = format!("{LAYOUTS_DIR}/{}", entry.file_name().to_string_lossy());
             let read = fs::read(&path).map_err(|err| err.to_string());
             match read.and_then(|raw| Layout::from_json_lossy(&raw, &scope)) {
-                // Would list a second Default that can be neither applied nor deleted.
-                Ok(layout) if is_reserved(&layout.name) => {
-                    warn!("[layouts] skipping {}: reserved name", path.display());
-                }
                 Ok(layout) => files.push(OwnFile {
                     key: layout.name.key(),
                     layout,
@@ -480,7 +532,7 @@ fn file_stem(name: &LayoutName) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::visuals::VisualKind;
+    use crate::domain::visuals::{DEFAULT_ORDER, InstanceId, VisualKind};
     use crate::persistence::visuals::{
         MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, StereometerSettings, VisualConfig, VisualInstance,
         WidthBasis,
@@ -508,6 +560,8 @@ mod tests {
                 alignment: BarAlignment::Top,
                 monitor: Some("F24G3xTF".to_owned()),
             }),
+            category: None,
+            named: None,
             row: VisualRow {
                 instances: vec![spectrum, stereometer, loudness],
             },
@@ -592,17 +646,25 @@ mod tests {
         assert!(!dir.path().join("layouts").exists());
 
         let list = store.list();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].layout.name.to_string(), DEFAULT_LAYOUT);
+        assert_eq!(list[0].layout.name.to_string(), "Default");
         assert_eq!(list[0].source, LayoutSource::BuiltIn);
         assert_eq!(list[0].layout.fits, Fits::Both);
         assert_eq!(list[0].layout.placement, None);
+        let kinds = |layout: &Layout| -> Vec<VisualKind> {
+            layout.row.instances.iter().map(|i| i.kind).collect()
+        };
         let mut next = 0;
         let default_row = VisualRow::default_row(&mut || {
             next += 1;
             InstanceId(next)
         });
-        assert_eq!(list[0].layout.row, default_row);
+        assert_eq!(
+            kinds(&list[0].layout),
+            kinds(&Layout {
+                row: default_row,
+                ..bar_layout("x")
+            })
+        );
         assert_eq!(store.find("dEfAuLt").unwrap(), list[0]);
     }
 
@@ -628,30 +690,127 @@ mod tests {
         write_layout(&store, "nameless.json", &json!({"fits": "bar"}));
 
         let list = store.list();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].source, LayoutSource::BuiltIn);
+        assert_eq!(list.len(), builtin::all().len());
+        assert!(list.iter().all(|e| e.source == LayoutSource::BuiltIn));
         assert_eq!(fs::read(&bad).unwrap(), b"{not json");
     }
 
     #[test]
-    fn an_own_file_named_default_is_skipped_and_kept() {
+    fn an_own_layout_named_like_a_built_in_wins() {
         let dir = tempfile::tempdir().unwrap();
         let store = LayoutStore::new(dir.path());
         let row = json!({"instances": [{"id": 1, "kind": "spectrum", "enabled": true}]});
         let path = write_layout(
             &store,
             "mine.json",
-            &json!({"name": " DEFAULT ", "fits": "bar", "row": row}),
+            &json!({"name": " DEFAULT MIRRORED ", "fits": "window", "row": row}),
         );
-        let bytes = fs::read(&path).unwrap();
 
         let list = store.list();
-        assert_eq!(list.len(), 1);
+        let mirrored: Vec<_> = list
+            .iter()
+            .filter(|e| e.layout.name.key() == "default mirrored")
+            .collect();
+        assert_eq!(mirrored.len(), 1);
+        assert_eq!(mirrored[0].source, LayoutSource::Own(path.clone()));
+        assert_eq!(list[0].layout.name.to_string(), "Default");
         assert_eq!(list[0].source, LayoutSource::BuiltIn);
-        assert_eq!(store.find("default").unwrap().source, LayoutSource::BuiltIn);
-        let default = LayoutName::new("Default").unwrap();
-        assert_eq!(store.delete(&default), Err(LayoutError::Reserved));
-        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let at = |key: &str| list.iter().position(|e| e.layout.name.key() == key);
+        assert!(at("default mirrored") > at("default"));
+        let found = store.find("default mirrored").unwrap();
+        assert_eq!(found.source, LayoutSource::Own(path.clone()));
+        assert_eq!(found.layout.fits, Fits::Window);
+
+        let name = LayoutName::new("Default mirrored").unwrap();
+        assert_eq!(store.delete(&name), Ok(()));
+        assert!(!path.exists());
+        let back = store.find("default mirrored").unwrap();
+        assert_eq!(back.source, LayoutSource::BuiltIn);
+    }
+
+    fn default_json() -> Value {
+        serde_json::from_str(builtin::FILES[0].1).unwrap()
+    }
+
+    #[test]
+    fn every_built_in_reads_with_a_category_and_no_placement() {
+        for &(file, raw) in builtin::FILES {
+            let layout = Layout::built_in_from_json(raw, file).unwrap();
+            assert!(layout.category.is_some(), "{file}");
+            assert_eq!(layout.placement, None, "{file}");
+            let named = layout.named.unwrap();
+            assert_eq!(named.0.len(), layout.row.instances.len(), "{file}");
+        }
+        let all = builtin::all();
+        assert_eq!(all.len(), builtin::FILES.len());
+        let mut keys: Vec<_> = all.iter().map(|l| l.name.key()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), all.len());
+    }
+
+    #[test]
+    fn the_starter_built_ins_are_default_and_default_mirrored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let reversed: Vec<_> = DEFAULT_ORDER.iter().rev().copied().collect();
+        for (name, kinds) in [
+            ("default", DEFAULT_ORDER.to_vec()),
+            (" DEFAULT MIRRORED ", reversed),
+        ] {
+            let entry = store.find(name).unwrap();
+            assert_eq!(entry.source, LayoutSource::BuiltIn, "{name}");
+            let layout = entry.layout;
+            let got: Vec<_> = layout.row.instances.iter().map(|i| i.kind).collect();
+            assert_eq!(got, kinds, "{name}");
+            assert!(
+                layout
+                    .row
+                    .instances
+                    .iter()
+                    .all(|i| i.enabled && i.width.is_none())
+            );
+            assert!(layout.named.unwrap().0.iter().all(Map::is_empty));
+            assert_eq!(layout.fits, Fits::Both);
+            assert_eq!(layout.category, Some(Category::Overview));
+        }
+    }
+
+    #[test]
+    fn categories_are_in_the_spec_order() {
+        let labels: Vec<_> = Category::ALL.iter().map(|c| c.label()).collect();
+        let spec = [
+            "Overview",
+            "Stereo",
+            "Loudness",
+            "Frequencies",
+            "Dynamics",
+            "Solo",
+            "Listening",
+        ];
+        assert_eq!(labels, spec);
+    }
+
+    #[test]
+    fn a_built_in_without_a_category_or_with_a_bad_instance_is_refused() {
+        let mut value = default_json();
+        value.as_object_mut().unwrap().remove("category");
+        let raw = value.to_string();
+        assert!(Layout::built_in_from_json(&raw, "x").is_err());
+
+        let mut value = default_json();
+        value["row"]["instances"][0]["kind"] = json!("nope");
+        let raw = value.to_string();
+        assert!(Layout::built_in_from_json(&raw, "x").is_err());
+    }
+
+    #[test]
+    fn every_built_in_name_is_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LayoutStore::new(dir.path());
+        let result = store.save(&bar_layout("default mirrored"));
+        assert_eq!(result, Err(LayoutError::Reserved));
+        assert!(!store.dir.exists());
     }
 
     #[test]
@@ -697,7 +856,7 @@ mod tests {
         let found = store.find("A").unwrap();
         assert_eq!(found.layout.fits, Fits::Window);
         assert_eq!(found.source, LayoutSource::Own(second.clone()));
-        assert_eq!(store.list().len(), 2);
+        assert_eq!(store.list().len(), 1 + builtin::all().len());
 
         set_modified(&first, later);
         set_modified(&second, earlier);
@@ -716,7 +875,10 @@ mod tests {
             .into_iter()
             .map(|entry| entry.layout.name.to_string())
             .collect();
-        assert_eq!(names, ["Default", "Alpha", "mid", "zebra"]);
+        assert_eq!(
+            names,
+            ["Default", "Default mirrored", "Alpha", "mid", "zebra"]
+        );
     }
 
     #[test]
@@ -731,7 +893,7 @@ mod tests {
         assert!(files_in(&store.dir).is_empty());
 
         let default = LayoutName::new("Default").unwrap();
-        assert_eq!(store.delete(&default), Err(LayoutError::Reserved));
+        assert_eq!(store.delete(&default), Err(LayoutError::NotFound));
         let unknown = LayoutName::new("Nope").unwrap();
         assert_eq!(store.delete(&unknown), Err(LayoutError::NotFound));
     }
@@ -1051,7 +1213,7 @@ mod tests {
 
         #[test]
         fn the_default_layout_applies_as_reset() {
-            let default = Layout::default_layout();
+            let default = default_layout();
             let mut settings = UiSettings::default();
             settings.bar.monitor = Some("B".to_owned());
             settings.visuals.bar.instances.reverse();

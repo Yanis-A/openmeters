@@ -1,0 +1,33 @@
+{
+  "name": "Default mirrored",
+  "category": "overview",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true
+      },
+      {
+        "kind": "waveform",
+        "enabled": true
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true
+      }
+    ]
+  }
+}

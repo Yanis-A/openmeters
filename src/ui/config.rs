@@ -54,19 +54,11 @@ fn page_entries(has_bar: bool) -> Vec<(&'static str, ConfigTab)> {
     entries
 }
 
-/// Whether a layout made for `fits` suits the row of `mode`.
-fn fits_mode(fits: Fits, mode: RowMode) -> bool {
-    matches!(
-        (fits, mode),
-        (Fits::Both, _) | (Fits::Bar, RowMode::Bar) | (Fits::Window, RowMode::Window)
-    )
-}
-
 /// The layouts as the page lists them: those that fit `mode` first, otherwise in the
 /// store's order.
 fn layouts_in_order(entries: &[LayoutEntry], mode: RowMode) -> Vec<&LayoutEntry> {
     let mut ordered: Vec<_> = entries.iter().collect();
-    ordered.sort_by_key(|entry| !fits_mode(entry.layout.fits, mode));
+    ordered.sort_by_key(|entry| !entry.layout.fits.suits(mode));
     ordered
 }
 
@@ -1340,6 +1332,8 @@ mod layouts_page_tests {
                 name: LayoutName::new(name).unwrap(),
                 fits,
                 placement: None,
+                category: None,
+                named: None,
                 row: VisualRow {
                     instances: vec![instance],
                 },

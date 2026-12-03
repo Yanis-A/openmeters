@@ -27,8 +27,8 @@ use crate::domain::visuals::{InstanceId, RowMode, VisualKind};
 use crate::infra::capture::{AudioReader, CaptureControl};
 use crate::meter::MeterEngine;
 use crate::persistence::layouts::{
-    Applied, ApplyTarget, BarPlacement, Fits, Layout, LayoutError, LayoutName, LayoutSource,
-    LayoutStore, apply_layout, is_reserved, monitor_absent_note,
+    Applied, ApplyTarget, BarPlacement, Fits, Layout, LayoutEntry, LayoutError, LayoutName,
+    LayoutSource, LayoutStore, apply_layout, is_reserved, monitor_absent_note,
 };
 use crate::persistence::settings::{
     BarAlignment, MAX_ROW_INSTANCES, MAX_SHOWN_INSTANCES, RowRefusal, SettingsHandle, VisualRow,
@@ -720,6 +720,8 @@ impl UiApp {
             name,
             fits,
             placement,
+            category: None,
+            named: None,
             row: data.visuals.row(mode).clone(),
         }
     }
@@ -796,11 +798,11 @@ impl UiApp {
         let Some(name) = LayoutName::new(name) else {
             return;
         };
-        if is_reserved(&name) {
-            self.show_note(format!("\"{name}\" is a built-in layout"));
-            return;
-        }
         match self.layouts.find(name.as_str()) {
+            Some(LayoutEntry {
+                source: LayoutSource::BuiltIn,
+                ..
+            }) => self.show_note(format!("\"{name}\" is a built-in layout")),
             Some(entry) => self.layout_confirm = Some(LayoutConfirm::Delete(entry.layout.name)),
             None => self.show_note(format!("layout \"{name}\" no longer exists")),
         }
