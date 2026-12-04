@@ -175,6 +175,8 @@ mod tests {
                 alignment: BarAlignment::Top,
                 monitor: Some(monitor.to_owned()),
             }),
+            category: None,
+            named: None,
             row: VisualRow {
                 instances: vec![spectrum, loudness],
             },

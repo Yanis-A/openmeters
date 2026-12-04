@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Maika Namuo
 
-use super::{RowEdit, TOAST_DISPLAY_DURATION, UiApp, windowing::AppWindow};
+use super::{RowEdit, TOAST_DISPLAY_DURATION, UiApp, dice_roll, windowing::AppWindow};
 use crate::ui::config::{ConfigMessage, ConfigTab};
 use crate::ui::outputs::BarOutputEvent;
 use crate::ui::settings::SettingsMessage;
@@ -57,6 +57,10 @@ pub(super) enum Message {
     ConfirmLayoutReplace,
     ConfirmLayoutDelete,
     CancelLayoutConfirm,
+    // A ready-made layout picked at random for the mode in use, and the row the last
+    // layout applied or restored replaced put back.
+    RandomLayout,
+    RestorePreviousLayout,
     PopOutOrDock(window::Id),
     BarResizeStart,
     BarResizeMove(iced::Point),
@@ -287,18 +291,26 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         // The screen's layout, like the menu's: the mode in use, not the row edited. It
         // applies the built-in Default layout, which is exactly a reset.
         Message::Config(ConfigMessage::ResetLayout) => {
-            return app.edit_row(app.mode_in_use(), RowEdit::Reset);
+            return app.reset_layout();
         }
         // The Layouts page's buttons, which the app carries out.
         Message::Config(ConfigMessage::ApplyLayout(name)) => {
+            app.config_page.finish_rename();
             return handle(app, Message::ApplyLayout(name));
         }
         Message::Config(ConfigMessage::SaveLayout(name)) => {
             return handle(app, Message::SaveLayout(name));
         }
         Message::Config(ConfigMessage::DeleteLayout(name)) => {
+            app.config_page.finish_rename();
             return handle(app, Message::DeleteLayout(name));
         }
+        Message::Config(ConfigMessage::RenameLayout(name)) => {
+            app.cancel_layout_confirm();
+            app.config_page.start_rename(&name);
+            return iced::widget::operation::focus(crate::ui::config::LAYOUT_NAME_INPUT);
+        }
+        Message::Config(ConfigMessage::ConfirmRename(to)) => app.rename_layout(&to),
         Message::Config(ConfigMessage::ConfirmLayoutReplace) => {
             return handle(app, Message::ConfirmLayoutReplace);
         }
@@ -307,6 +319,12 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         }
         Message::Config(ConfigMessage::CancelLayoutConfirm) => {
             return handle(app, Message::CancelLayoutConfirm);
+        }
+        Message::Config(ConfigMessage::RandomLayout) => {
+            return handle(app, Message::RandomLayout);
+        }
+        Message::Config(ConfigMessage::RestorePreviousLayout) => {
+            return handle(app, Message::RestorePreviousLayout);
         }
         Message::Config(config_msg) => app.config_page.update(config_msg),
         Message::Visuals(VisualsMessage::SettingsRequested(id)) => {
@@ -408,6 +426,8 @@ fn handle(app: &mut UiApp, msg: Message) -> Task<Message> {
         Message::ConfirmLayoutReplace => app.confirm_layout_replace(),
         Message::ConfirmLayoutDelete => app.confirm_layout_delete(),
         Message::CancelLayoutConfirm => app.cancel_layout_confirm(),
+        Message::RandomLayout => return app.roll_dice(dice_roll()),
+        Message::RestorePreviousLayout => return app.restore_previous(),
         Message::TogglePause => app.set_rendering_paused(!app.rendering_paused),
         Message::PopOutOrDock(window_id) => app.pop_out_or_dock(window_id),
         Message::BarResizeStart => app.begin_bar_resize(),
@@ -546,7 +566,8 @@ pub(super) fn view(app: &UiApp, window_id: window::Id) -> Element<'_, Message> {
                 }
                 None => {
                     let prompt = app.layout_prompt();
-                    let page = app.config_page.page(bar_outputs, prompt);
+                    let can_restore = app.can_restore_layout();
+                    let page = app.config_page.page(bar_outputs, prompt, can_restore);
                     page.map(Message::Config)
                 }
             };
@@ -2649,7 +2670,7 @@ mod instance_tests {
         let choices: Vec<_> = entries(state).into_iter().map(|(c, _)| c).collect();
         let add = choices
             .iter()
-            .position(|&c| c == MenuChoice::AddList)
+            .position(|c| *c == MenuChoice::AddList)
             .unwrap();
         let last_kind = *VisualKind::ALL.last().unwrap();
         assert_eq!(choices[add - 1], MenuChoice::AddVisual(last_kind));
@@ -2720,6 +2741,8 @@ mod instance_tests {
                 name: LayoutName::new(name).unwrap(),
                 fits: Fits::Both,
                 placement: None,
+                category: None,
+                named: None,
                 row: VisualRow {
                     instances: instances.into(),
                 },
@@ -2793,13 +2816,35 @@ mod instance_tests {
             }
 
             let _ = update(&mut applied, Message::ApplyLayout("Default".to_owned()));
-            let _ = reset.edit_row(RowMode::Window, RowEdit::Reset);
+            let _ = update(&mut reset, Message::Config(ConfigMessage::ResetLayout));
 
             assert_eq!(current_row(&applied), current_row(&reset));
             assert_eq!(
                 applied.settings_handle.borrow().data,
                 reset.settings_handle.borrow().data
             );
+        }
+
+        #[test]
+        fn reset_uses_the_built_in_even_when_shadowed() {
+            use crate::domain::visuals::DEFAULT_ORDER;
+            let (dir, mut app) = app(&four_blocks());
+            // `save` refuses the name, so the file goes straight into the folder.
+            let folder = dir.path().join("layouts");
+            std::fs::create_dir_all(&folder).unwrap();
+            let own = serde_json::to_string_pretty(&two_kinds("Default")).unwrap();
+            std::fs::write(folder.join("Default.json"), own).unwrap();
+            let kinds = |app: &UiApp| {
+                let settings = app.settings_handle.borrow();
+                let row = settings.data.current_row();
+                row.instances.iter().map(|i| i.kind).collect::<Vec<_>>()
+            };
+
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+            assert_eq!(kinds(&app), DEFAULT_ORDER);
+
+            let _ = update(&mut app, Message::ApplyLayout("Default".to_owned()));
+            assert_eq!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
         }
 
         #[test]
@@ -2838,7 +2883,7 @@ mod instance_tests {
             assert_eq!(bar.monitor, None);
 
             // A monitor chosen in the settings is named.
-            let _ = app.edit_row(RowMode::Bar, RowEdit::Reset);
+            let _ = app.reset_layout();
             app.settings_handle
                 .edit(|s| s.bar.monitor = Some("Desk".to_owned()));
             let _ = update(&mut app, Message::ApplyLayout("Away".to_owned()));
@@ -2966,7 +3011,7 @@ mod instance_tests {
             assert!(listed(&app).is_empty(), "read only when the page opens");
             let _ = app.show_tab(ConfigTab::Layouts);
             assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
-            assert_eq!(listed(&app), ["Default", "Two"]);
+            assert_eq!(listed(&app), ["Default", "Default mirrored", "Two"]);
 
             let typed = ConfigMessage::LayoutNameInput("A".to_owned());
             let _ = update(&mut app, Message::Config(typed));
@@ -2974,7 +3019,7 @@ mod instance_tests {
                 &mut app,
                 Message::Config(ConfigMessage::SaveLayout("A".into())),
             );
-            assert_eq!(listed(&app), ["Default", "A", "Two"]);
+            assert_eq!(listed(&app), ["Default", "Default mirrored", "A", "Two"]);
             assert_eq!(
                 app.config_page.layout_name(),
                 "",
@@ -3014,7 +3059,7 @@ mod instance_tests {
                 Message::Config(ConfigMessage::ConfirmLayoutDelete),
             );
             // The replace kept the name as typed then.
-            assert_eq!(listed(&app), ["Default", "a"]);
+            assert_eq!(listed(&app), ["Default", "Default mirrored", "a"]);
 
             // Apply, from the page.
             let apply = ConfigMessage::ApplyLayout("Default".to_owned());
@@ -3032,6 +3077,12 @@ mod instance_tests {
             assert!(app.config_window.is_some());
             assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
             assert_eq!(listed(&app).first().map(String::as_str), Some("Default"));
+
+            // A rename left open does not turn the menu's Save into a rename.
+            app.config_page.start_rename("Old");
+            let _ = app.on_menu_choice(InstanceId(1), MenuChoice::SaveLayout);
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.config_page.layout_name(), "");
 
             // With the settings already open: the page, and its name field focused.
             let _ = app.show_tab(ConfigTab::General);
@@ -3065,6 +3116,94 @@ mod instance_tests {
         }
 
         #[test]
+        fn rename_from_the_page() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+
+            let rename = ConfigMessage::RenameLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(rename));
+            assert_eq!(app.config_page.layout_name(), "A");
+            assert_eq!(app.config_page.renaming(), Some("A"));
+
+            let typed = ConfigMessage::LayoutNameInput("B".to_owned());
+            let _ = update(&mut app, Message::Config(typed));
+            let confirm = ConfigMessage::ConfirmRename("B".to_owned());
+            let _ = update(&mut app, Message::Config(confirm));
+
+            let found = app.layouts.find("B").unwrap();
+            assert!(matches!(found.source, LayoutSource::Own(_)));
+            assert_eq!(app.layouts.find("A"), None);
+            assert_eq!(app.config_page.layout_name(), "");
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.refusal_toast(), Some(r#"renamed "A" to "B""#));
+        }
+
+        #[test]
+        fn a_rename_ends_with_the_page_or_the_window() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let rename = || Message::Config(ConfigMessage::RenameLayout("A".to_owned()));
+
+            // Leaving the Layouts tab.
+            let _ = app.show_tab(ConfigTab::Layouts);
+            let _ = update(&mut app, rename());
+            let _ = app.show_tab(ConfigTab::General);
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.config_page.layout_name(), "");
+
+            // Applying or deleting from the page.
+            let _ = app.show_tab(ConfigTab::Layouts);
+            let _ = update(&mut app, rename());
+            let apply = ConfigMessage::ApplyLayout("Default".to_owned());
+            let _ = update(&mut app, Message::Config(apply));
+            assert_eq!(app.config_page.renaming(), None);
+            let _ = update(&mut app, rename());
+            let delete = ConfigMessage::DeleteLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(delete));
+            assert_eq!(app.config_page.renaming(), None);
+
+            // Closing the window.
+            let _ = update(&mut app, rename());
+            app.config_page.commit_edits();
+            assert_eq!(app.config_page.renaming(), None);
+            assert_eq!(app.config_page.layout_name(), "");
+        }
+
+        #[test]
+        fn starting_a_rename_drops_a_pending_confirm() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            let _ = update(&mut app, Message::DeleteLayout("A".to_owned()));
+            assert!(app.layout_confirm.is_some());
+
+            let rename = ConfigMessage::RenameLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(rename));
+
+            assert_eq!(app.layout_confirm, None);
+            assert_eq!(app.config_page.renaming(), Some("A"));
+        }
+
+        #[test]
+        fn a_taken_name_keeps_the_rename_open() {
+            let (_dir, mut app) = app(&four_blocks());
+            save(&mut app, "A");
+            save(&mut app, "B");
+            let (a, b) = (file_of(&app, "A"), file_of(&app, "B"));
+            let (a_bytes, b_bytes) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+
+            let rename = ConfigMessage::RenameLayout("A".to_owned());
+            let _ = update(&mut app, Message::Config(rename));
+            let confirm = ConfigMessage::ConfirmRename("b".to_owned());
+            let _ = update(&mut app, Message::Config(confirm));
+
+            assert_eq!(std::fs::read(&a).unwrap(), a_bytes);
+            assert_eq!(std::fs::read(&b).unwrap(), b_bytes);
+            let note = r#"a layout called "b" already exists"#;
+            assert_eq!(app.refusal_toast(), Some(note));
+            assert_eq!(app.config_page.renaming(), Some("A"));
+        }
+
+        #[test]
         fn the_built_in_layout_cannot_be_deleted() {
             let (_dir, mut app) = app(&four_blocks());
             let _ = update(&mut app, Message::DeleteLayout("Default".to_owned()));
@@ -3087,6 +3226,302 @@ mod instance_tests {
             let _ = update(&mut app, Message::Visuals(remove));
             let _ = update(&mut app, Message::ConfirmLayoutReplace);
             assert_eq!(app.layouts.find("A").unwrap().layout.row, asked);
+        }
+
+        /// Bar mode, 80 px along the top on the default monitor, with a tuned row of four.
+        fn tuned_bar() -> serde_json::Value {
+            serde_json::json!({
+                "bar": {"enabled": true, "height": 80, "alignment": "top"},
+                "visuals": {"bar": {"instances": [
+                    {"id": 1, "kind": "spectrum", "width": 300.0, "config": {"bar_count": 32}},
+                    {"id": 2, "kind": "waveform", "enabled": false},
+                    {"id": 3, "kind": "oscilloscope", "width": 150.0},
+                    {"id": 4, "kind": "spectrogram"},
+                ]}},
+            })
+        }
+
+        /// What a row keeps of a layout: all but the ids and whether a pop-out is open.
+        fn shape(row: &VisualRow) -> Vec<VisualInstance> {
+            let mut row = row.clone();
+            for instance in &mut row.instances {
+                instance.id = InstanceId(0);
+                instance.popout.popped_out = false;
+            }
+            row.instances
+        }
+
+        fn bar_shape(app: &UiApp) -> Vec<VisualInstance> {
+            shape(&app.settings_handle.borrow().data.visuals.bar)
+        }
+
+        fn placement(app: &UiApp) -> (u32, BarAlignment, Option<String>) {
+            let bar = &app.settings_handle.borrow().data.bar;
+            (bar.height.get(), bar.alignment, bar.monitor.clone())
+        }
+
+        fn shown(app: &UiApp, mode: RowMode) -> Option<&str> {
+            app.shown_in(mode).map(LayoutName::as_str)
+        }
+
+        /// A visual of the row, whose menu to open: applying a layout renumbers them.
+        #[cfg(windows)]
+        fn first_id(app: &UiApp) -> u32 {
+            app.settings_handle.borrow().data.current_row().instances[0]
+                .id
+                .0
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_menu_page_applies_a_layout_and_closes() {
+            use crate::persistence::layouts::{Category, LayoutGroup};
+            use crate::ui::app::context_menu::{MenuChoice, MenuPage};
+            let (_dir, mut app) = app(&four_blocks());
+            let _ = update(&mut app, Message::ApplyLayout("Default".to_owned()));
+            let default = kinds(&app);
+            let mut own = two_kinds("Mine");
+            own.fits = Fits::Both;
+            app.layouts.save(&own).unwrap();
+
+            let id = first_id(&app);
+            open_menu(&mut app, id);
+            pick(&mut app, id, MenuChoice::LayoutsPage);
+            let menu = |app: &UiApp| app.menu.as_ref().map(|(_, state)| state.clone());
+            let state = menu(&app).expect("the menu stays open");
+            assert_eq!(state.page, MenuPage::Layouts);
+            assert_eq!(state.open_group, None);
+            assert_eq!(state.layouts[0].0, LayoutGroup::Mine);
+
+            let overview = LayoutGroup::Category(Category::Overview);
+            pick(&mut app, id, MenuChoice::LayoutGroup(overview));
+            assert_eq!(menu(&app).unwrap().open_group, Some(overview));
+            pick(&mut app, id, MenuChoice::LayoutGroup(LayoutGroup::Mine));
+            assert_eq!(menu(&app).unwrap().open_group, Some(LayoutGroup::Mine));
+            pick(&mut app, id, MenuChoice::LayoutGroup(LayoutGroup::Mine));
+            assert_eq!(menu(&app).unwrap().open_group, None);
+            pick(&mut app, id, MenuChoice::Back);
+            assert_eq!(menu(&app).unwrap().page, MenuPage::Main);
+
+            pick(&mut app, id, MenuChoice::LayoutsPage);
+            pick(
+                &mut app,
+                2,
+                MenuChoice::ApplyLayout("Default mirrored".into()),
+            );
+            assert!(app.menu.is_none(), "applying closes the menu");
+            let mirrored: Vec<_> = default.iter().rev().copied().collect();
+            assert_eq!(kinds(&app), mirrored);
+
+            let id = first_id(&app);
+            open_menu(&mut app, id);
+            assert!(menu(&app).unwrap().can_restore);
+            pick(&mut app, id, MenuChoice::RestorePrevious);
+            assert!(app.menu.is_none());
+            assert_eq!(kinds(&app), default);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_menu_rolls_the_dice() {
+            use crate::ui::app::context_menu::MenuChoice;
+            let (_dir, mut app) = app(&four_blocks());
+            let mode = app.mode_in_use();
+            assert_eq!(app.shown_in(mode), None);
+            open_menu(&mut app, 2);
+            pick(&mut app, 2, MenuChoice::RandomLayout);
+            assert!(app.menu.is_none());
+            let name = app.shown_in(mode).expect("a layout is shown").to_string();
+            let built_in = app.layouts.list().into_iter().any(|entry| {
+                entry.source == LayoutSource::BuiltIn && entry.layout.name.as_str() == name
+            });
+            assert!(built_in, "{name}");
+        }
+
+        /// One way a layout gets applied.
+        type ApplySource = fn(&mut UiApp);
+
+        #[test]
+        fn restore_previous_undoes_each_apply_source() {
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut sources: Vec<(&str, ApplySource)> = vec![
+                ("the page", |app| {
+                    let apply = ConfigMessage::ApplyLayout("Default mirrored".to_owned());
+                    let _ = update(app, Message::Config(apply));
+                }),
+                ("the dice", |app| {
+                    let _ = update(app, Message::RandomLayout);
+                }),
+                ("reset", |app| {
+                    let _ = update(app, Message::Config(ConfigMessage::ResetLayout));
+                }),
+                ("an own layout", |app| {
+                    let mut layout = two_kinds("Placed");
+                    layout.fits = Fits::Bar;
+                    layout.placement = Some(BarPlacement {
+                        height: BarHeight::must(120),
+                        alignment: BarAlignment::Bottom,
+                        monitor: None,
+                    });
+                    app.layouts.save(&layout).unwrap();
+                    let _ = update(app, Message::ApplyLayout("Placed".to_owned()));
+                    assert_eq!(placement(app), (120, BarAlignment::Bottom, None));
+                }),
+            ];
+            #[cfg(windows)]
+            sources.push(("a handover", |app| {
+                let _ = handover::hand_over(app, "Default mirrored");
+            }));
+
+            for (source, apply) in sources {
+                let (_dir, mut app) = app(&tuned_bar());
+                let start = (bar_shape(&app), placement(&app));
+                assert_eq!(start.1, (80, BarAlignment::Top, None));
+                assert!(!app.can_restore_layout(), "{source}");
+
+                apply(&mut app);
+                assert_ne!(bar_shape(&app), start.0, "{source}");
+                assert!(app.can_restore_layout(), "{source}");
+                let _ = update(&mut app, Message::RestorePreviousLayout);
+
+                assert_eq!(app.mode_in_use(), RowMode::Bar, "{source}");
+                assert_eq!((bar_shape(&app), placement(&app)), start, "{source}");
+            }
+        }
+
+        #[test]
+        fn restoring_twice_toggles() {
+            let (_dir, mut app) = app(&tuned_bar());
+            let _ = update(
+                &mut app,
+                Message::ApplyLayout("Default mirrored".to_owned()),
+            );
+            let mirrored = bar_shape(&app);
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default mirrored"));
+
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+            assert_ne!(bar_shape(&app), mirrored);
+            assert_eq!(shown(&app, RowMode::Bar), None);
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+
+            assert_eq!(bar_shape(&app), mirrored);
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default mirrored"));
+        }
+
+        #[test]
+        fn the_page_buttons_roll_and_restore() {
+            let (_dir, mut app) = app(&tuned_bar());
+            let start = (bar_shape(&app), placement(&app));
+            assert_eq!(shown(&app, RowMode::Bar), None);
+
+            let _ = update(&mut app, Message::Config(ConfigMessage::RandomLayout));
+            assert!(app.shown_in(RowMode::Bar).is_some());
+            assert_ne!(bar_shape(&app), start.0);
+
+            let restore = ConfigMessage::RestorePreviousLayout;
+            let _ = update(&mut app, Message::Config(restore));
+            assert_eq!((bar_shape(&app), placement(&app)), start);
+        }
+
+        #[test]
+        fn nothing_to_restore_changes_nothing() {
+            let (_dir, mut app) = app(&tuned_bar());
+            assert!(!app.can_restore_layout());
+            let before = app.settings_handle.writes();
+            let row = current_row(&app);
+
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+
+            assert_eq!(app.settings_handle.writes(), before);
+            assert_eq!(current_row(&app), row);
+        }
+
+        #[test]
+        fn restore_never_switches_mode() {
+            use crate::persistence::layouts::ApplyTarget;
+            let (_dir, mut app) = app(&four_blocks());
+            assert_eq!(app.mode_in_use(), RowMode::Window);
+            let bar_before = (bar_shape(&app), placement(&app));
+            let mut layout = two_kinds("Bar only");
+            layout.fits = Fits::Bar;
+            layout.placement = Some(BarPlacement {
+                height: BarHeight::must(120),
+                alignment: BarAlignment::Top,
+                monitor: None,
+            });
+            assert_ne!(bar_before.1, (120, BarAlignment::Top, None));
+
+            let edit = RowEdit::Apply(Box::new(layout), ApplyTarget::Launch);
+            let _ = app.edit_row(RowMode::Window, edit);
+            assert_eq!(app.mode_in_use(), RowMode::Bar);
+            app.settings_handle.edit(|s| s.bar.enabled = false);
+            let window_row = app.settings_handle.borrow().data.visuals.window.clone();
+
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+
+            assert_eq!(app.mode_in_use(), RowMode::Window);
+            assert_eq!((bar_shape(&app), placement(&app)), bar_before);
+            assert_eq!(app.settings_handle.borrow().data.visuals.window, window_row);
+            // Nothing on screen changed, so the user is told.
+            assert_eq!(
+                app.refusal_toast(),
+                Some("restored the bar's previous layout")
+            );
+        }
+
+        #[test]
+        fn restoring_the_mode_in_use_adds_no_note() {
+            let (_dir, mut app) = app(&tuned_bar());
+            let apply = Message::ApplyLayout("Default mirrored".to_owned());
+            let _ = update(&mut app, apply);
+            app.refusal_toast = None;
+            let _ = update(&mut app, Message::RestorePreviousLayout);
+            assert_eq!(app.refusal_toast(), None);
+        }
+
+        #[test]
+        fn the_shown_layout_is_forgotten_by_any_other_edit() {
+            use crate::persistence::settings::SpectrumSettings;
+            let (_dir, mut app) = app(&tuned_bar());
+            assert_eq!(shown(&app, RowMode::Bar), None);
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default"));
+            assert_eq!(shown(&app, RowMode::Window), None);
+
+            let first = InstanceId(row_ids(&app)[0]);
+            let remove = VisualsMessage::RemoveRequested(first);
+            let _ = update(&mut app, Message::Visuals(remove));
+            assert_eq!(shown(&app, RowMode::Bar), None);
+
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+            assert_eq!(shown(&app, RowMode::Bar), Some("Default"));
+            app.settings_handle.edit(|s| {
+                let spectrum = (s.visuals.bar.instances.iter_mut())
+                    .find(|i| i.kind == VisualKind::Spectrum)
+                    .unwrap();
+                spectrum.config = VisualConfig::Spectrum(SpectrumSettings {
+                    bar_count: 7,
+                    ..Default::default()
+                });
+            });
+            assert_eq!(shown(&app, RowMode::Bar), None);
+        }
+
+        #[test]
+        fn the_dice_alternates_between_the_starter_built_ins() {
+            let (_dir, mut app) = app(&tuned_bar());
+            app.layouts.save(&two_kinds("Mine")).unwrap();
+            let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
+
+            let mut names = Vec::new();
+            for roll in 0..6 {
+                let _ = app.roll_dice(roll);
+                names.push(shown(&app, RowMode::Bar).unwrap().to_owned());
+                assert_ne!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+            }
+
+            let expected = ["Default mirrored", "Default"].repeat(3);
+            assert_eq!(names, expected);
         }
 
         // A launch with `--layout` handing its layout over to this instance.
@@ -3119,7 +3554,7 @@ mod instance_tests {
                 (dir, app)
             }
 
-            fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
+            pub(super) fn hand_over(app: &mut UiApp, layout: &str) -> Task<Message> {
                 let handover = Handover {
                     layout: layout.to_owned(),
                     event: EVENT.to_owned(),

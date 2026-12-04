@@ -63,7 +63,9 @@ On top of OpenMeters:
   its strip back if Explorer restarts.
 - **A right-click menu** with every action and its shortcut, opened at
   the pointer: the visual's settings, settings, bar mode, always on top,
-  pause, pop out, reset layout, shortcuts, quit.
+  pause, pop out, edit layout, the Layouts page (ready-made and saved
+  layouts, a random one, the previous one back, reset, save), shortcuts,
+  quit.
 - **Alt + drag** moves or resizes borderless windows; **Always on top**
   keeps the meters above other windows.
 - **One settings window** with a sidebar (General, Audio, Bar,
@@ -168,7 +170,7 @@ lists every shortcut and mouse gesture.
 
 | Shortcut | Action |
 | --- | --- |
-| right click on a visual | Open the menu: the visual's settings, settings, bar mode, always on top, pause, pop out, reset layout, quit. |
+| right click on a visual | Open the menu: the visual's settings, settings, bar mode, always on top, pause, pop out, edit layout, the Layouts page (layouts, random, previous, reset, save), shortcuts, quit. |
 | `ctrl+shift+h` | Open or close the settings; while they are open, drag visuals to rearrange them. |
 | `p` | Pause or resume the meters. |
 | `ctrl+space` | Pop out the hovered visual, or dock the focused pop-out. |
@@ -195,6 +197,36 @@ lists every shortcut and mouse gesture.
 | --- | --- |
 | double click | Reset integrated LUFS and its loudness range. |
 
+### Layouts
+
+A layout is a row of visuals saved by name. A layout saved from the bar
+also keeps the bar's height, edge and monitor. Ready-made layouts come
+with Sightline; your own are the ones you save.
+
+- **Layouts ›** in the right-click menu opens a page with the layout
+  tools at the top (**Random layout**, **Restore previous layout**,
+  **Reset layout**, **Save current layout as…**), then the layouts in
+  groups, one group open at a time. It lists only the layouts that fit
+  the mode in use.
+- **Random layout** applies a ready-made layout that fits the mode in
+  use, never the one on show. Your own layouts are never picked.
+- **Restore previous layout** puts back what the last layout replaced:
+  the row, and in the bar its height, edge and monitor. That last layout
+  may come from the Layouts page, the menu, Random layout, Reset layout
+  or a `--layout` sent to a running Sightline (the first launch records
+  nothing). It keeps one level: restoring again goes back and forth,
+  until Sightline closes. It never switches between bar and window.
+  `ctrl+z` while editing the layout still undoes only changes to the row.
+- **Settings → Layouts** lists **My layouts** first, then the ready-made
+  ones by category. Each layout shows a sketch of its visuals at the
+  proportions of the mode in use. Your own layouts have **Rename** and
+  **Delete**.
+- Ready-made layouts are read-only, and their names are reserved: you
+  cannot save or rename a layout to one of them. If one of your layouts
+  already holds such a name, it keeps priority, and `--layout` finds it.
+- **Reset layout** applies **Default**. It shows every visual once, in
+  the default order, and keeps each one's settings.
+
 ### Launching with a layout
 
 Save a layout from **Settings → Layouts**, then start Sightline with it:
@@ -207,7 +239,7 @@ sightline-meters.exe "--layout=Reel EDM"
 `--layout "<name>"` and `--layout=<name>` are the same; quote a name
 with spaces. The name is matched without regard to case. Your own
 layouts live in `%APPDATA%\Sightline Meters\layouts\`, one JSON file
-each; **Default** is built in.
+each; **Default** and **Default mirrored** are built in.
 
 Only one Sightline runs at a time. If one is already running, a launch
 with `--layout` hands the layout over to it and exits, so there is never

@@ -1770,7 +1770,7 @@ fn body_layout(slot: Layout<'_>) -> Layout<'_> {
 /// Widths follow the bases, held between each block's minimum and maximum.
 /// Surplus that no block can take goes to the uncapped ones, else to all in
 /// proportion to their maximums.
-fn solve_widths(
+pub(crate) fn solve_widths(
     specs: impl IntoIterator<Item = (f32, f32, Option<f32>)>,
     available: f32,
 ) -> Vec<f32> {
@@ -3045,6 +3045,8 @@ mod tests {
                     alignment: BarAlignment::Bottom,
                     monitor: None,
                 }),
+                category: None,
+                named: None,
                 row: row.clone(),
             };
             store.save(&layout).unwrap();

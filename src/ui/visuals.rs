@@ -8,7 +8,7 @@ use crate::ui::theme;
 use crate::ui::widgets::pane_grid::{
     self, Content as PaneContent, Editing, FullRow, Pane, WidthCap,
 };
-use crate::visuals::registry::{VisualContent, VisualSlot};
+use crate::visuals::registry::{VisualContent, VisualSlot, default_width_basis, min_width};
 use iced::advanced::text::Renderer as TextRenderer;
 use iced::widget::text::Wrapping;
 use iced::widget::{MouseArea, button, container, mouse_area, row, text};
@@ -85,8 +85,25 @@ fn carried_kind(kind: VisualKind, at: Option<usize>) -> VisualsMessage {
     }
 }
 
+/// The blocks `row` shows in a `frame` of that size, as the grid would lay them out: each
+/// shown instance's kind and width, in order, in frame pixels.
+pub(in crate::ui) fn schematic_blocks(
+    row: &VisualRow,
+    frame: iced::Size,
+) -> Vec<(VisualKind, f32)> {
+    let kinds: Vec<_> = row.shown().map(|instance| instance.kind).collect();
+    let specs = row.shown().map(|instance| {
+        let kind = instance.kind;
+        let basis = instance.width.unwrap_or_else(|| default_width_basis(kind));
+        let cap = width_cap(kind).map(|cap| cap.resolve(frame.height));
+        (min_width(kind), basis.get(), cap)
+    });
+    let widths = pane_grid::solve_widths(specs, frame.width);
+    kinds.into_iter().zip(widths).collect()
+}
+
 /// A kind's name on its chip, short enough for a row of six in a bar.
-fn short_label(kind: VisualKind) -> &'static str {
+pub(in crate::ui) fn short_label(kind: VisualKind) -> &'static str {
     match kind {
         VisualKind::Spectrum => "Spectrum",
         kind => kind.label(),
@@ -380,6 +397,60 @@ mod tests {
             VisualKind::Waveform,
         ] {
             assert_eq!(useful_width(kind, 100.0), None);
+        }
+    }
+
+    #[test]
+    fn schematic_blocks_leave_hidden_instances_out() {
+        use VisualKind::{Loudness, Oscilloscope, Spectrogram, Spectrum, Stereometer, Waveform};
+        let mut next = 0;
+        let mut row = VisualRow::default_row(&mut || {
+            next += 1;
+            InstanceId(next)
+        });
+        for instance in &mut row.instances {
+            instance.enabled = instance.kind != Oscilloscope;
+        }
+
+        let blocks = schematic_blocks(&row, iced::Size::new(1920.0, 100.0));
+
+        let kinds: Vec<_> = blocks.iter().map(|&(kind, _)| kind).collect();
+        assert_eq!(
+            kinds,
+            [Spectrogram, Spectrum, Waveform, Stereometer, Loudness]
+        );
+        let total: f32 = blocks.iter().map(|&(_, width)| width).sum();
+        assert!((total - 1920.0).abs() < 0.01, "{total}");
+        let width = |of| blocks.iter().find(|&&(kind, _)| kind == of).unwrap().1;
+        assert!((width(Loudness) - 140.0).abs() < 0.01, "{blocks:?}");
+        assert!((width(Stereometer) - 150.0).abs() < 0.01, "{blocks:?}");
+    }
+
+    #[test]
+    fn every_built_in_fits_a_100_px_bar_and_the_window() {
+        use crate::domain::visuals::RowMode;
+        use crate::persistence::layouts::{LayoutSource, LayoutStore};
+        let dir = tempfile::tempdir().unwrap();
+        let entries = LayoutStore::new(dir.path()).list();
+        let built_ins: Vec<_> = (entries.iter())
+            .filter(|entry| entry.source == LayoutSource::BuiltIn)
+            .collect();
+        assert!(!built_ins.is_empty());
+        let frames = [
+            (RowMode::Bar, iced::Size::new(1920.0, 100.0)),
+            (RowMode::Window, iced::Size::new(1200.0, 520.0)),
+        ];
+        for (mode, frame) in frames {
+            let suiting = built_ins.iter().filter(|e| e.layout.fits.suits(mode));
+            for entry in suiting {
+                for (kind, width) in schematic_blocks(&entry.layout.row, frame) {
+                    let name = &entry.layout.name;
+                    assert!(
+                        width >= min_width(kind) - 0.01,
+                        "{name} in {mode:?}: {kind:?} at {width} px"
+                    );
+                }
+            }
         }
     }
 

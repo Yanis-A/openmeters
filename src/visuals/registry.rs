@@ -46,9 +46,16 @@ macro_rules! visuals {
             }
         }
 
-        fn default_width_basis(kind: VisualKind) -> WidthBasis {
+        pub(crate) fn default_width_basis(kind: VisualKind) -> WidthBasis {
             match kind {
                 $(VisualKind::$variant => WidthBasis::must($default_width_basis),)*
+            }
+        }
+
+        /// The narrowest a visual of `kind` is drawn.
+        pub(crate) fn min_width(kind: VisualKind) -> f32 {
+            match kind {
+                $(VisualKind::$variant => $min_w,)*
             }
         }
 
@@ -61,7 +68,7 @@ macro_rules! visuals {
                             id,
                             enabled: false,
                             width_basis: default_width_basis(VisualKind::$variant),
-                            min_width: $min_w,
+                            min_width: min_width(VisualKind::$variant),
                             content: VisualContent::$variant(Rc::clone(&state)),
                         },
                         module: Box::new(Visual {

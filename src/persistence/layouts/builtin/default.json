@@ -1,0 +1,33 @@
+{
+  "name": "Default",
+  "category": "overview",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "spectrogram",
+        "enabled": true
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true
+      },
+      {
+        "kind": "waveform",
+        "enabled": true
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true
+      },
+      {
+        "kind": "loudness",
+        "enabled": true
+      }
+    ]
+  }
+}

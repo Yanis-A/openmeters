@@ -504,31 +504,45 @@ impl VisualSettings {
         self.row_mut(mode).instances = instances;
     }
 
-    /// Back to the default layout: each type once, in default order and widths, docked.
-    /// The first instance of each type stays, with its settings and pop-out size; copies go.
-    /// A type the row lacks comes back from [`Self::base_config`].
-    pub fn reset_row(&mut self, mode: RowMode) {
-        let old = std::mem::take(&mut self.row_mut(mode).instances);
-        let old = VisualRow { instances: old };
-        let instances = DEFAULT_ORDER
+    /// The row a built-in layout gives: `template`'s instances, each keeping its kind,
+    /// `enabled`, `width` and place, docked. Per kind, one source gives every copy its
+    /// settings and pop-out size: the first instance of the kind in the row of `mode`; else
+    /// the settings last removed, with the template's pop-out size; else the defaults. Then
+    /// the fields `named[i]` lists for instance `i` are read over it.
+    pub fn inherit_row(
+        &self,
+        mode: RowMode,
+        template: &VisualRow,
+        named: &[Map<String, Value>],
+    ) -> VisualRow {
+        let current = self.row(mode);
+        let instances = template
+            .instances
             .iter()
-            .map(|&kind| match old.first_of(kind) {
-                Some(kept) => VisualInstance {
-                    width: None,
+            .enumerate()
+            .map(|(i, instance)| {
+                let kind = instance.kind;
+                let (config, popout) = match current.first_of(kind) {
+                    Some(first) => (first.config, first.popout),
+                    None => {
+                        let config = self.last_settings.get(&kind).copied();
+                        let config = config.unwrap_or_else(|| VisualConfig::default_for(kind));
+                        (config, instance.popout)
+                    }
+                };
+                let none = Map::new();
+                let scope = format!("layout.row.instances[{i}].config");
+                VisualInstance {
+                    config: config.with_fields(named.get(i).unwrap_or(&none), &scope),
                     popout: PopoutWindowSettings {
                         popped_out: false,
-                        ..kept.popout
+                        ..popout
                     },
-                    ..kept.clone()
-                },
-                // The row is empty meanwhile, so only a removed one's settings count.
-                None => VisualInstance {
-                    config: self.base_config(mode, kind),
-                    ..VisualInstance::new(self.new_id(), kind)
-                },
+                    ..instance.clone()
+                }
             })
             .collect();
-        self.row_mut(mode).instances = instances;
+        VisualRow { instances }
     }
 }
 
@@ -685,6 +699,20 @@ macro_rules! visual_configs {
                 }
             }
 
+            /// `self` with the `named` fields read over it. A field that is unknown or does
+            /// not read keeps the inherited value, with the usual warning.
+            pub(crate) fn with_fields(self, named: &Map<String, Value>, scope: &str) -> Self {
+                if named.is_empty() {
+                    return self;
+                }
+                let value = Value::Object(named.clone());
+                match self {
+                    $(Self::$variant(settings) => Self::$variant(
+                        lossy::read(value, scope, settings, $settings::read_fields)
+                            .unwrap_or(settings),
+                    )),*
+                }
+            }
         }
     };
 }
@@ -1066,92 +1094,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_row_keeps_each_type_once_with_its_settings() {
-        let mut visuals = VisualSettings::default();
-        let bar_before = visuals.bar.clone();
-        let row = &mut visuals.window;
-        row.instances.reverse();
-        row.instances.retain(|i| i.kind != VisualKind::Waveform);
-        let spectrum = row
-            .instances
-            .iter_mut()
-            .find(|i| i.kind == VisualKind::Spectrum);
-        let spectrum = spectrum.unwrap();
-        spectrum.enabled = false;
-        spectrum.width = WidthBasis::new(300.0);
-        spectrum.popout = PopoutWindowSettings {
-            width: 640,
-            height: 360,
-            popped_out: true,
-        };
-        let tuned = StereometerSettings {
-            mode: StereometerMode::DotCloud,
-            ..Default::default()
-        };
-        let copy = VisualInstance {
-            config: VisualConfig::Stereometer(tuned),
-            ..VisualInstance::new(InstanceId(50), VisualKind::Stereometer)
-        };
-        row.instances.insert(0, copy);
-        let next = visuals.next_id;
-
-        visuals.reset_row(RowMode::Window);
-        let row = &visuals.window;
-        let kinds: Vec<_> = row.instances.iter().map(|i| i.kind).collect();
-        assert_eq!(kinds, DEFAULT_ORDER);
-        let spectrum = row.first_of(VisualKind::Spectrum).unwrap();
-        assert_eq!(spectrum.id, InstanceId(2));
-        assert!(!spectrum.enabled && spectrum.width.is_none());
-        let popout = spectrum.popout;
-        assert_eq!(
-            (popout.width, popout.height, popout.popped_out),
-            (640, 360, false)
-        );
-        // The copy was the first instance of its type, so it stays; the other goes.
-        let stereometer = row.first_of(VisualKind::Stereometer).unwrap();
-        assert_eq!(stereometer.id, InstanceId(50));
-        assert_eq!(stereometer.config, VisualConfig::Stereometer(tuned));
-        let waveform = row.first_of(VisualKind::Waveform).unwrap();
-        assert_eq!(waveform.id, InstanceId(next));
-        assert_eq!(visuals.next_id, next + 1);
-        assert_eq!(visuals.bar, bar_before);
-    }
-
-    #[test]
-    fn a_reset_after_a_removal_brings_the_type_back_with_its_settings() {
-        let mut visuals = VisualSettings::default();
-        let tuned = StereometerSettings {
-            mode: StereometerMode::DotCloud,
-            ..Default::default()
-        };
-        let stereometer = visuals
-            .window
-            .instances
-            .iter_mut()
-            .find(|i| i.kind == VisualKind::Stereometer)
-            .unwrap();
-        stereometer.config = VisualConfig::Stereometer(tuned);
-        let id = stereometer.id;
-        visuals.remove(RowMode::Window, id).unwrap();
-        visuals.reset_row(RowMode::Window);
-        let back = visuals.window.first_of(VisualKind::Stereometer).unwrap();
-        assert_ne!(back.id, id);
-        assert_eq!(back.config, VisualConfig::Stereometer(tuned));
-        // A type never seen starts from the defaults.
-        let mut fresh = VisualSettings::default();
-        fresh
-            .window
-            .instances
-            .retain(|i| i.kind != VisualKind::Loudness);
-        fresh.reset_row(RowMode::Window);
-        let loudness = fresh.window.first_of(VisualKind::Loudness).unwrap();
-        assert_eq!(
-            loudness.config,
-            VisualConfig::default_for(VisualKind::Loudness)
-        );
-    }
-
-    #[test]
     fn showing_past_eight_is_refused() {
         let mut visuals = VisualSettings::default();
         let row = &mut visuals.window;
@@ -1368,14 +1310,6 @@ mod tests {
         let none = load_settings("{}").visuals;
         assert_eq!(kinds_of(&none.window), DEFAULT_ORDER);
         assert_eq!(kinds_of(&none.bar), DEFAULT_ORDER);
-    }
-
-    #[test]
-    fn reset_row_uses_the_old_default_order() {
-        let mut visuals = VisualSettings::default();
-        visuals.window.instances.reverse();
-        visuals.reset_row(RowMode::Window);
-        assert_eq!(kinds_of(&visuals.window), DEFAULT_ORDER);
     }
 
     #[test]
