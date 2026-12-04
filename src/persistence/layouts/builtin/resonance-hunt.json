@@ -1,0 +1,56 @@
+{
+  "name": "Resonance hunt",
+  "category": "frequencies",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 900,
+        "config": {
+          "weighting_mode": "raw",
+          "secondary_source": "none",
+          "display_mode": "line",
+          "averaging": {
+            "mode": "peak_hold",
+            "decay_per_second": 12.0
+          },
+          "show_peak_label": true,
+          "fft_size": 16384,
+          "hop_size": 1024
+        }
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 400,
+        "config": {
+          "fft_size": 8192,
+          "hop_size": 512,
+          "use_reassignment": true
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 220
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 100
+      }
+    ]
+  }
+}

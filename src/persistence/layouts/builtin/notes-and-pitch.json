@@ -1,0 +1,48 @@
+{
+  "name": "Notes & pitch",
+  "category": "frequencies",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 900,
+        "config": {
+          "piano_roll_overlay": "left",
+          "fft_size": 16384,
+          "hop_size": 1024,
+          "use_reassignment": true
+        }
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 400,
+        "config": {
+          "show_peak_label": true
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 220
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 100
+      }
+    ]
+  }
+}

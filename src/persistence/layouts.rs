@@ -1082,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn own_layouts_are_listed_after_default_by_name() {
+    fn own_layouts_are_listed_after_the_built_ins_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let store = LayoutStore::new(dir.path());
         for name in ["zebra", "Alpha", "mid"] {
@@ -1093,10 +1093,13 @@ mod tests {
             .into_iter()
             .map(|entry| entry.layout.name.to_string())
             .collect();
-        assert_eq!(
-            names,
-            ["Default", "Default mirrored", "Alpha", "mid", "zebra"]
-        );
+        let built_ins: Vec<_> = (builtin::all().iter())
+            .map(|layout| layout.name.to_string())
+            .collect();
+        let (first, own) = names.split_at(built_ins.len());
+        assert_eq!(first, built_ins);
+        assert_eq!(&first[..2], ["Default", "Default mirrored"]);
+        assert_eq!(own, ["Alpha", "mid", "zebra"]);
     }
 
     #[test]
@@ -2002,13 +2005,22 @@ mod tests {
             entries.push(own("Alpha", Fits::Both));
             let groups = grouped(&entries, RowMode::Bar);
             let overview = LayoutGroup::Category(Category::Overview);
+            let listed = names(&groups);
             assert_eq!(
-                names(&groups),
+                listed[..2],
                 [
                     (LayoutGroup::Mine, "Alpha|zeta".to_owned()),
                     (overview, "Default|Default mirrored".to_owned()),
                 ]
             );
+            // Then the other categories, in their order, none of them empty.
+            let categories: Vec<_> = groups[1..].iter().map(|(group, _)| *group).collect();
+            let in_order: Vec<_> = (Category::ALL.iter())
+                .map(|c| LayoutGroup::Category(*c))
+                .filter(|g| categories.contains(g))
+                .collect();
+            assert_eq!(categories, in_order);
+            assert!(groups.iter().all(|(_, members)| !members.is_empty()));
             assert_eq!(LayoutGroup::Mine.label(), "My layouts");
             assert_eq!(overview.label(), "Overview");
             let groups = grouped(&built_ins, RowMode::Bar);

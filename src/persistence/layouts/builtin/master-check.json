@@ -1,0 +1,64 @@
+{
+  "name": "Master check",
+  "category": "loudness",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140,
+        "config": {
+          "left_mode": "lufs_integrated",
+          "right_mode": "true_peak"
+        }
+      },
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140,
+        "config": {
+          "left_mode": "lufs_short_term",
+          "right_mode": "rms_slow"
+        }
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 700,
+        "config": {
+          "averaging": {
+            "mode": "exponential",
+            "time_constant": 1.0
+          }
+        }
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150,
+        "config": {
+          "mode": "lissajous"
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 400,
+        "config": {
+          "color_mode": "loudness"
+        }
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 300
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 100
+      }
+    ]
+  }
+}

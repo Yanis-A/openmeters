@@ -1,0 +1,53 @@
+{
+  "name": "Phase & mono",
+  "category": "stereo",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150,
+        "config": {
+          "mode": "lissajous",
+          "correlation_meter": "multi_band",
+          "correlation_window": 0.125
+        }
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 500,
+        "config": {
+          "channel_1": "left",
+          "channel_2": "right",
+          "stacked": false
+        }
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 500,
+        "config": {
+          "source": "mid",
+          "secondary_source": "side"
+        }
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 350
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 220
+      }
+    ]
+  }
+}

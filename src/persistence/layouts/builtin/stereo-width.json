@@ -1,0 +1,59 @@
+{
+  "name": "Stereo width",
+  "category": "stereo",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150,
+        "config": {
+          "mode": "lissajous",
+          "correlation_meter": "single_band"
+        }
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150,
+        "config": {
+          "mode": "dot_cloud_bands",
+          "correlation_meter": "multi_band"
+        }
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 700,
+        "config": {
+          "source": "mid",
+          "secondary_source": "side"
+        }
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 400,
+        "config": {
+          "source": "side"
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 220
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 150
+      }
+    ]
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "name": "Loudness",
+  "category": "loudness",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140,
+        "config": {
+          "left_mode": "lufs_short_term",
+          "right_mode": "lufs_integrated"
+        }
+      },
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140,
+        "config": {
+          "left_mode": "lufs_momentary",
+          "right_mode": "true_peak"
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 800,
+        "config": {
+          "color_mode": "loudness",
+          "history_mode": "rms_slow"
+        }
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 300
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 300
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 100
+      }
+    ]
+  }
+}

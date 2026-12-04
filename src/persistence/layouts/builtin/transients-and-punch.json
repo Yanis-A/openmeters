@@ -1,0 +1,55 @@
+{
+  "name": "Transients & punch",
+  "category": "dynamics",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140,
+        "config": {
+          "left_mode": "true_peak",
+          "right_mode": "rms_fast"
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 600,
+        "config": {
+          "scroll_speed": 400.0
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 400,
+        "config": {
+          "scroll_speed": 50.0,
+          "history_mode": "rms_slow"
+        }
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 200
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 200
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 300
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150
+      }
+    ]
+  }
+}
