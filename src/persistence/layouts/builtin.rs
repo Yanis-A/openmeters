@@ -14,6 +14,52 @@ pub(super) const FILES: &[(&str, &str)] = &[
         "default-mirrored.json",
         include_str!("builtin/default-mirrored.json"),
     ),
+    (
+        "stereo-width.json",
+        include_str!("builtin/stereo-width.json"),
+    ),
+    (
+        "phase-and-mono.json",
+        include_str!("builtin/phase-and-mono.json"),
+    ),
+    ("loudness.json", include_str!("builtin/loudness.json")),
+    (
+        "master-check.json",
+        include_str!("builtin/master-check.json"),
+    ),
+    (
+        "resonance-hunt.json",
+        include_str!("builtin/resonance-hunt.json"),
+    ),
+    ("noise-hunt.json", include_str!("builtin/noise-hunt.json")),
+    (
+        "notes-and-pitch.json",
+        include_str!("builtin/notes-and-pitch.json"),
+    ),
+    (
+        "transients-and-punch.json",
+        include_str!("builtin/transients-and-punch.json"),
+    ),
+    (
+        "spectrogram-solo.json",
+        include_str!("builtin/spectrogram-solo.json"),
+    ),
+    (
+        "spectrum-solo.json",
+        include_str!("builtin/spectrum-solo.json"),
+    ),
+    (
+        "waveform-solo.json",
+        include_str!("builtin/waveform-solo.json"),
+    ),
+    (
+        "listening-bars.json",
+        include_str!("builtin/listening-bars.json"),
+    ),
+    (
+        "listening-flow.json",
+        include_str!("builtin/listening-flow.json"),
+    ),
 ];
 
 /// The built-ins that read, in `FILES` order. A file that does not is skipped.

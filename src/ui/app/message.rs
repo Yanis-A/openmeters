@@ -3011,7 +3011,9 @@ mod instance_tests {
             assert!(listed(&app).is_empty(), "read only when the page opens");
             let _ = app.show_tab(ConfigTab::Layouts);
             assert_eq!(app.config_page.tab(), ConfigTab::Layouts);
-            assert_eq!(listed(&app), ["Default", "Default mirrored", "Two"]);
+            let built_ins = listed(&app).len() - 1;
+            assert_eq!(listed(&app)[..2], ["Default", "Default mirrored"]);
+            assert_eq!(listed(&app)[built_ins..], ["Two"]);
 
             let typed = ConfigMessage::LayoutNameInput("A".to_owned());
             let _ = update(&mut app, Message::Config(typed));
@@ -3019,7 +3021,7 @@ mod instance_tests {
                 &mut app,
                 Message::Config(ConfigMessage::SaveLayout("A".into())),
             );
-            assert_eq!(listed(&app), ["Default", "Default mirrored", "A", "Two"]);
+            assert_eq!(listed(&app)[built_ins..], ["A", "Two"]);
             assert_eq!(
                 app.config_page.layout_name(),
                 "",
@@ -3059,7 +3061,7 @@ mod instance_tests {
                 Message::Config(ConfigMessage::ConfirmLayoutDelete),
             );
             // The replace kept the name as typed then.
-            assert_eq!(listed(&app), ["Default", "Default mirrored", "a"]);
+            assert_eq!(listed(&app)[built_ins..], ["a"]);
 
             // Apply, from the page.
             let apply = ConfigMessage::ApplyLayout("Default".to_owned());
@@ -3508,20 +3510,26 @@ mod instance_tests {
         }
 
         #[test]
-        fn the_dice_alternates_between_the_starter_built_ins() {
+        fn the_dice_never_repeats_the_layout_on_show() {
             let (_dir, mut app) = app(&tuned_bar());
             app.layouts.save(&two_kinds("Mine")).unwrap();
             let _ = update(&mut app, Message::Config(ConfigMessage::ResetLayout));
 
-            let mut names = Vec::new();
-            for roll in 0..6 {
+            let built_ins: Vec<_> = (app.layouts.list().into_iter())
+                .filter(|entry| entry.source == crate::persistence::layouts::LayoutSource::BuiltIn)
+                .map(|entry| entry.layout.name.to_string())
+                .collect();
+            let mut names = vec!["Default".to_owned()];
+            for roll in 0..40 {
                 let _ = app.roll_dice(roll);
-                names.push(shown(&app, RowMode::Bar).unwrap().to_owned());
-                assert_ne!(kinds(&app), [VisualKind::Loudness, VisualKind::Stereometer]);
+                let name = shown(&app, RowMode::Bar).unwrap().to_owned();
+                assert_ne!(Some(&name), names.last(), "roll {roll}");
+                assert!(built_ins.contains(&name), "{name} is a built-in");
+                names.push(name);
             }
-
-            let expected = ["Default mirrored", "Default"].repeat(3);
-            assert_eq!(names, expected);
+            names.sort();
+            names.dedup();
+            assert!(names.len() > 2, "the dice reaches past the starters");
         }
 
         // A launch with `--layout` handing its layout over to this instance.

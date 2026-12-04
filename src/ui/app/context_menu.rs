@@ -752,12 +752,15 @@ mod tests {
         entries.push(own("Wide", Fits::Window));
         let bar = menu_layouts(&entries, RowMode::Bar);
         assert_eq!(
-            bar,
-            [(
+            bar[0],
+            (
                 overview,
                 vec!["Default".to_owned(), "Default mirrored".to_owned()]
-            )]
+            )
         );
+        assert!(bar.iter().all(|(group, names)| {
+            *group != LayoutGroup::Mine && !names.contains(&"Wide".to_owned())
+        }));
         let window = menu_layouts(&entries, RowMode::Window);
         assert_eq!(window[0], (LayoutGroup::Mine, vec!["Wide".to_owned()]));
         entries.push(own("Both", Fits::Both));

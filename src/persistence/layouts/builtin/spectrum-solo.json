@@ -1,0 +1,17 @@
+{
+  "name": "Spectrum solo",
+  "category": "solo",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 1,
+        "config": {
+          "show_peak_label": true
+        }
+      }
+    ]
+  }
+}

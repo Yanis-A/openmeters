@@ -1,0 +1,20 @@
+{
+  "name": "Spectrogram solo",
+  "category": "solo",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 1,
+        "config": {
+          "fft_size": 8192,
+          "hop_size": 512,
+          "piano_roll_overlay": "right",
+          "use_reassignment": true
+        }
+      }
+    ]
+  }
+}

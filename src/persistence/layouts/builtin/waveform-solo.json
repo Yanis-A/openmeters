@@ -1,0 +1,14 @@
+{
+  "name": "Waveform solo",
+  "category": "solo",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 1
+      }
+    ]
+  }
+}

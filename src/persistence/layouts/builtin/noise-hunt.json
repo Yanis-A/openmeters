@@ -1,0 +1,51 @@
+{
+  "name": "Noise hunt",
+  "category": "frequencies",
+  "fits": "both",
+  "row": {
+    "instances": [
+      {
+        "kind": "loudness",
+        "enabled": true,
+        "width": 140
+      },
+      {
+        "kind": "stereometer",
+        "enabled": true,
+        "width": 150
+      },
+      {
+        "kind": "spectrogram",
+        "enabled": true,
+        "width": 800,
+        "config": {
+          "floor_db": -140.0
+        }
+      },
+      {
+        "kind": "spectrum",
+        "enabled": true,
+        "width": 500,
+        "config": {
+          "weighting_mode": "raw",
+          "secondary_source": "none",
+          "floor_db": -140.0,
+          "averaging": {
+            "mode": "exponential",
+            "time_constant": 0.5
+          }
+        }
+      },
+      {
+        "kind": "waveform",
+        "enabled": true,
+        "width": 220
+      },
+      {
+        "kind": "oscilloscope",
+        "enabled": true,
+        "width": 100
+      }
+    ]
+  }
+}

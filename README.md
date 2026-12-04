@@ -224,6 +224,23 @@ with Sightline; your own are the ones you save.
 - Ready-made layouts are read-only, and their names are reserved: you
   cannot save or rename a layout to one of them. If one of your layouts
   already holds such a name, it keeps priority, and `--layout` finds it.
+- The ready-made layouts, by category:
+  - **Overview**: *Default*, *Default mirrored* (the same row, reversed).
+  - **Stereo**: *Stereo width* (what is wide, and where in the
+    spectrum), *Phase & mono* (does the mix hold in mono).
+  - **Loudness**: *Loudness* (four readouts and a waveform coloured by
+    level), *Master check* (integrated, true peak, tonal balance, stereo).
+  - **Frequencies**: *Resonance hunt* (peak hold with the peak's
+    frequency), *Noise hunt* (down to −140 dB, for hiss and hum),
+    *Notes & pitch* (a piano roll beside a fine spectrogram).
+  - **Dynamics**: *Transients & punch* (a fast and a slow waveform, true
+    peak beside RMS).
+  - **Solo**: *Spectrogram solo*, *Spectrum solo*, *Waveform solo*.
+  - **Listening**: *Listening bars*, *Listening flow*.
+
+  A ready-made layout sets only what its question needs; every other
+  setting keeps your own tuning of that visual. The focused visuals take
+  most of the row, the others stay on screen, small.
 - **Reset layout** applies **Default**. It shows every visual once, in
   the default order, and keeps each one's settings.
 
@@ -239,7 +256,7 @@ sightline-meters.exe "--layout=Reel EDM"
 `--layout "<name>"` and `--layout=<name>` are the same; quote a name
 with spaces. The name is matched without regard to case. Your own
 layouts live in `%APPDATA%\Sightline Meters\layouts\`, one JSON file
-each; **Default** and **Default mirrored** are built in.
+each; the ready-made layouts are built in.
 
 Only one Sightline runs at a time. If one is already running, a launch
 with `--layout` hands the layout over to it and exits, so there is never
